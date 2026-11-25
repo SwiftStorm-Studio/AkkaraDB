@@ -382,7 +382,8 @@ void AkkEngine::Transaction::end() {
     auto& engine = *state.engine;
     std::unique_lock admission{engine.mutationEpochMu};
     std::unique_lock visibility{engine.transactionVisibilityMu};
-    bool reserved = false, decided = false;
+    std::optional<AkkEngine::Impl::SequenceReservation> reservation;
+    bool decided = false;
     uint64_t base = 0, seq = 0;
     try {
         state.check(); state.validate();
@@ -390,7 +391,8 @@ void AkkEngine::Transaction::end() {
         engine.applyWriteBackpressure();
         const auto count = state.writes.size();
         if (engine.memtable->lastSeq() > UINT64_MAX - count) { throw std::overflow_error("AkkEngine: transaction sequence exhausted"); }
-        base = engine.reserveWriteSeq(count); seq = base + count - 1; reserved = true;
+        reservation.emplace(engine, count);
+        base = reservation->current(); seq = base + count - 1;
         AkkEngine::Impl::TransactionDecision decision{base, seq, engine.nodeId, nowNs(), {}};
         const bool persistent = engine.transactionHasPersistence();
         if (persistent) { engine.writeTransactionWatermark("allocated.aktm", seq); }
@@ -400,6 +402,7 @@ void AkkEngine::Transaction::end() {
         engine.transactionJournalPending.store(true, std::memory_order_release);
         for (const auto& [key, value] : state.writes) {
             uint8_t flags = value ? MemHdr16::FLAG_NORMAL : MemHdr16::FLAG_TOMBSTONE;
+            if (value && engine.externalizesValue(value->size())) { reservation->beginRangeEffects(); }
             auto stored = value ? engine.maybeExternalize(blobSequence, *value, flags) : std::vector<uint8_t>{};
             ++blobSequence; decision.records.push_back({key, std::move(stored), flags});
         }
@@ -412,6 +415,7 @@ void AkkEngine::Transaction::end() {
             engine.transactionJournalPending.store(true, std::memory_order_release);
             const auto path = engine.opts.paths.transactionDir / (std::to_string(seq) + ".aktxn");
             engine.transactionJournals.reserve(engine.transactionJournals.size() + 1);
+            reservation->beginRangeEffects();
             try { writeFileAtomicallyDurable(path, bytes); }
             catch (...) { if (fs::exists(path)) { decided = true; } throw; }
             decided = true; engine.transactionJournals.push_back(path); engine.transactionJournalBytes += bytes.size();
@@ -420,7 +424,9 @@ void AkkEngine::Transaction::end() {
         // Once memory application starts, failures also require fail-stop even
         // for memory-only engines: never expose a partially applied commit.
         decided = true;
+        reservation->beginRangeEffects();
         engine.applyTransactionDecision(decision, false);
+        reservation->acknowledgePublished();
         for (const auto& record : decision.records) {
             if ((record.flags & MemHdr16::FLAG_TOMBSTONE) != 0) { engine.removesTotal.fetch_add(1, std::memory_order_relaxed); }
             else { engine.putsTotal.fetch_add(1, std::memory_order_relaxed); }
@@ -434,7 +440,6 @@ void AkkEngine::Transaction::end() {
             { std::lock_guard lock{engine.transactionFailureMu}; engine.transactionFailure = failure; }
             state.finish(); throw TransactionOutcomeUnknown("AkkEngine: transaction commit outcome requires closing and reopening the engine");
         }
-        if (reserved) { for (auto next = base; next <= seq; ++next) { engine.markWriteCommitted(next); } }
         engine.transactionJournalPending.store(!engine.transactionJournals.empty(), std::memory_order_release);
         state.finish(); std::rethrow_exception(failure);
     }

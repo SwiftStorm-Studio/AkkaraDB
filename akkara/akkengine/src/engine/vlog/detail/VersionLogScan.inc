@@ -213,18 +213,21 @@ template <typename Visitor>
     bool allowTrailingEntry,
     Visitor&& visitor,
     bool allowTrailingCorruption = false,
-    bool allowTrailingHeader = false
+    bool allowTrailingHeader = false,
+    std::optional<uint64_t> publishedBytes = std::nullopt
 ) const {
     FILE* rf = openReadFile(path);
     if (!rf) { throw std::runtime_error("VersionLog: cannot open segment for reading: " + path.string()); }
     try {
-        uint64_t maxBytes = std::numeric_limits<uint64_t>::max();
-        if (const auto tail = readTailFile(path); tail.has_value()) {
+        uint64_t maxBytes = publishedBytes.value_or(std::numeric_limits<uint64_t>::max());
+        if (!publishedBytes) { if (const auto tail = readTailFile(path); tail.has_value()) { maxBytes = *tail; } }
+        if (maxBytes != std::numeric_limits<uint64_t>::max()) {
             std::error_code error;
             const uint64_t actualBytes = fs::file_size(path, error);
-            if (error) { throwVLogError("cannot stat segment for durable tail validation: " + error.message(), path); }
-            if (*tail > actualBytes) { throwVLogError("invalid durable tail length", path, *tail); }
-            maxBytes = *tail;
+            if (error) { throwVLogError("cannot stat segment for prefix validation: " + error.message(), path); }
+            if (maxBytes > actualBytes) {
+                throwVLogError(publishedBytes ? "invalid published prefix length" : "invalid durable tail length", path, maxBytes);
+            }
         }
         auto summary = scanFile(
             rf,
@@ -242,4 +245,12 @@ template <typename Visitor>
         fclose(rf);
         throw;
     }
+}
+
+template <typename Visitor>
+[[nodiscard]] ScanSummary scanPublishedSegment(const SegmentInfo& segment, Visitor&& visitor) const {
+    // Active files may contain an in-flight append beyond this snapshot, or
+    // complete visible records beyond their last durable recovery boundary.
+    return scanSegment(segment.path, false, std::forward<Visitor>(visitor), false, false,
+                       segment.active ? std::optional<uint64_t>{segment.bytes} : std::nullopt);
 }

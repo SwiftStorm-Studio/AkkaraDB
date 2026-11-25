@@ -28,7 +28,7 @@ namespace akkaradb::engine::wal {
 
     struct AKDB_API WalSegmentHeader {
         static constexpr uint32_t MAGIC = 0x414B5741; // "AKWA"
-        static constexpr uint16_t VERSION = 0x0002;
+        static constexpr uint16_t VERSION = 0x0001;
         static constexpr uint16_t SIZE = 56;
 
         uint64_t segmentId = 0;

@@ -11,9 +11,11 @@
 #include "../smoke/detail/CollectHistory.hpp"
 #include "TestErrorHandlers.hpp"
 
+#include "akk/core/record/KeyFingerprint.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/server/ApiFraming.hpp"
 #include "akk/net/tls/TlsStream.hpp"
+#include "akk/platform/socket/Socket.hpp"
 
 #ifdef AKKARADB_TEST_HAS_GRPC
 #include "akkaradb_grpc.grpc.pb.h"
@@ -21,6 +23,7 @@
 #include <grpcpp/grpcpp.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -45,6 +48,34 @@ namespace wire = ::akkaradb::grpcapi::v1;
 namespace {
     constexpr uint32_t kSmokeIoTimeoutMs = 5000;
 
+    class PlainTestStream {
+    public:
+        explicit PlainTestStream(uint16_t port) : socket_{akkaradb::platform::Socket::connect("127.0.0.1", port)} {}
+        void close() { socket_.close(); }
+        size_t send(const void* data, size_t size) {
+            return transfer([&](size_t& sent) { return socket_.sendSome(data, size, sent); });
+        }
+        size_t recv(void* data, size_t size) {
+            return transfer([&](size_t& received) { return socket_.recvSome(data, size, received); });
+        }
+
+    private:
+        template <typename Transfer>
+        static size_t transfer(Transfer&& step) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{kSmokeIoTimeoutMs};
+            for (;;) {
+                size_t bytes = 0;
+                const auto error = step(bytes);
+                if (!error) { return bytes; }
+                if (error != std::errc::operation_would_block || std::chrono::steady_clock::now() >= deadline) {
+                    throw std::system_error(error);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+        }
+        akkaradb::platform::Socket socket_;
+    };
+
     [[nodiscard]] std::span<const uint8_t> bytes(std::string_view value) {
         return {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
     }
@@ -67,12 +98,14 @@ namespace {
         return static_cast<uint16_t>(25000 + (ticks % 10000));
     }
 
-    void tlsSendAll(akkaradb::net::TlsStream& stream, const uint8_t* data, size_t size) {
+    template <typename Stream>
+    void sendAll(Stream& stream, const uint8_t* data, size_t size) {
         size_t sent = 0;
         while (sent < size) { sent += stream.send(data + sent, size - sent); }
     }
 
-    void tlsRecvAll(akkaradb::net::TlsStream& stream, uint8_t* data, size_t size) {
+    template <typename Stream>
+    void recvAll(Stream& stream, uint8_t* data, size_t size) {
         size_t got = 0;
         while (got < size) { got += stream.recv(data + got, size - got); }
     }
@@ -158,19 +191,20 @@ namespace {
         std::vector<uint8_t> payload;
     };
 
-    [[nodiscard]] TcpResponse readResponse(akkaradb::net::TlsStream& stream) {
+    template <typename Stream>
+    [[nodiscard]] TcpResponse readResponse(Stream& stream) {
         ApiResponseHeader header{};
-        tlsRecvAll(stream, reinterpret_cast<uint8_t*>(&header), sizeof(header));
+        recvAll(stream, reinterpret_cast<uint8_t*>(&header), sizeof(header));
         AKK_TEST_CHECK(std::memcmp(header.magic, RESPONSE_MAGIC, sizeof(header.magic)) == 0);
 
         TcpResponse response;
         response.status = header.status;
         response.requestId = header.requestId;
         response.value.resize(header.valLen);
-        if (!response.value.empty()) { tlsRecvAll(stream, response.value.data(), response.value.size()); }
+        if (!response.value.empty()) { recvAll(stream, response.value.data(), response.value.size()); }
 
         uint32_t receivedCrc = 0;
-        tlsRecvAll(stream, reinterpret_cast<uint8_t*>(&receivedCrc), sizeof(receivedCrc));
+        recvAll(stream, reinterpret_cast<uint8_t*>(&receivedCrc), sizeof(receivedCrc));
         AKK_TEST_CHECK(receivedCrc == crc32c(std::span<const uint8_t>{response.value.data(), response.value.size()}));
         return response;
     }
@@ -223,10 +257,9 @@ namespace {
         return out;
     }
 
-    [[nodiscard]] std::string httpRequest(uint16_t port, std::string_view request) {
-        akkaradb::net::TlsStream stream;
-        stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
-        tlsSendAll(stream, reinterpret_cast<const uint8_t*>(request.data()), request.size());
+    template <typename Stream>
+    [[nodiscard]] std::string httpRequestOn(Stream& stream, std::string_view request) {
+        sendAll(stream, reinterpret_cast<const uint8_t*>(request.data()), request.size());
 
         std::string response;
         std::array<char, 1024> chunk{};
@@ -250,6 +283,12 @@ namespace {
             }
         }
         return response;
+    }
+
+    [[nodiscard]] std::string httpRequest(uint16_t port, std::string_view request) {
+        akkaradb::net::TlsStream stream;
+        stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        return httpRequestOn(stream, request);
     }
 
     [[nodiscard]] std::vector<uint8_t> httpBody(const std::string& response) {
@@ -353,34 +392,34 @@ namespace {
         stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
 
         auto put = makeRequest(1, ApiOp::PUT, bytes("tcp"), bytes("one"));
-        tlsSendAll(stream, put.data(), put.size());
+        sendAll(stream, put.data(), put.size());
         auto putResponse = readResponse(stream);
         AKK_TEST_CHECK(putResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(putResponse.requestId == 1);
 
         auto get = makeRequest(2, ApiOp::GET, bytes("tcp"));
-        tlsSendAll(stream, get.data(), get.size());
+        sendAll(stream, get.data(), get.size());
         auto getResponse = readResponse(stream);
         AKK_TEST_CHECK(getResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(text(getResponse.value) == "one");
 
         auto getAt = makeRequest(3, ApiOp::GET_AT, bytes("history"), u64Le(history[0].seq));
-        tlsSendAll(stream, getAt.data(), getAt.size());
+        sendAll(stream, getAt.data(), getAt.size());
         auto atResponse = readResponse(stream);
         AKK_TEST_CHECK(atResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(text(atResponse.value) == "v1");
 
         auto p1 = makeRequest(4, ApiOp::PUT, bytes("p1"), bytes("a"));
         auto p2 = makeRequest(5, ApiOp::PUT, bytes("p2"), bytes("b"));
-        tlsSendAll(stream, p1.data(), p1.size());
-        tlsSendAll(stream, p2.data(), p2.size());
+        sendAll(stream, p1.data(), p1.size());
+        sendAll(stream, p2.data(), p2.size());
         auto p1Response = readResponse(stream);
         auto p2Response = readResponse(stream);
         AKK_TEST_CHECK(p1Response.status == ApiStatus::OK);
         AKK_TEST_CHECK(p2Response.status == ApiStatus::OK);
 
         auto remove = makeRequest(6, ApiOp::REMOVE, bytes("tcp"));
-        tlsSendAll(stream, remove.data(), remove.size());
+        sendAll(stream, remove.data(), remove.size());
         auto removeResponse = readResponse(stream);
         AKK_TEST_CHECK(removeResponse.status == ApiStatus::OK);
 
@@ -390,13 +429,13 @@ namespace {
             {"b3", "z"},
         };
         auto batchPut = makeBatchPutRequest(7, std::span<const std::pair<std::string_view, std::string_view>>{batchPutItems});
-        tlsSendAll(stream, batchPut.data(), batchPut.size());
+        sendAll(stream, batchPut.data(), batchPut.size());
         auto batchPutResponse = readResponse(stream);
         AKK_TEST_CHECK(batchPutResponse.status == ApiStatus::OK);
 
         const std::string_view batchGetKeys[] = {"b1", "missing", "b2", "b3"};
         auto batchGet = makeBatchGetRequest(8, std::span<const std::string_view>{batchGetKeys});
-        tlsSendAll(stream, batchGet.data(), batchGet.size());
+        sendAll(stream, batchGet.data(), batchGet.size());
         auto batchResponse = readResponse(stream);
         AKK_TEST_CHECK(batchResponse.status == ApiStatus::OK);
         const auto decodedBatch = decodeBatchGetResponse(batchResponse.value);
@@ -407,19 +446,19 @@ namespace {
         AKK_TEST_CHECK(decodedBatch[3].status == ApiStatus::OK && text(decodedBatch[3].value) == "z");
 
         auto ping = makeRequest(17, ApiOp::PING, {});
-        tlsSendAll(stream, ping.data(), ping.size());
+        sendAll(stream, ping.data(), ping.size());
         auto pingResponse = readResponse(stream);
         AKK_TEST_CHECK(pingResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(text(pingResponse.value) == "pong");
 
         auto exists = makeRequest(18, ApiOp::EXISTS, bytes("b1"));
-        tlsSendAll(stream, exists.data(), exists.size());
+        sendAll(stream, exists.data(), exists.size());
         auto existsResponse = readResponse(stream);
         AKK_TEST_CHECK(existsResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(existsResponse.value.size() == 1 && existsResponse.value[0] == 1);
 
         auto count = makeRequest(19, ApiOp::COUNT, bytes("b"), bytes("c"));
-        tlsSendAll(stream, count.data(), count.size());
+        sendAll(stream, count.data(), count.size());
         auto countResponse = readResponse(stream);
         AKK_TEST_CHECK(countResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(countResponse.value.size() == sizeof(uint64_t));
@@ -431,7 +470,7 @@ namespace {
         appendPlain(scanPayload, static_cast<uint32_t>(2));
         appendBytes(scanPayload, bytes("c"));
         auto scan = makeRequest(20, ApiOp::SCAN, bytes("b"), std::span<const uint8_t>{scanPayload.data(), scanPayload.size()});
-        tlsSendAll(stream, scan.data(), scan.size());
+        sendAll(stream, scan.data(), scan.size());
         auto scanResponse = readResponse(stream);
         AKK_TEST_CHECK(scanResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(scanResponse.value.size() >= sizeof(uint32_t) + sizeof(uint8_t));
@@ -441,7 +480,7 @@ namespace {
         AKK_TEST_CHECK(scanResponse.value[sizeof(uint32_t)] == 1);
 
         auto scanStream = makeRequest(24, ApiOp::SCAN_STREAM, bytes("b"), std::span<const uint8_t>{scanPayload.data(), scanPayload.size()});
-        tlsSendAll(stream, scanStream.data(), scanStream.size());
+        sendAll(stream, scanStream.data(), scanStream.size());
         auto scanStreamItem1 = decodeTcpStreamFrame(readResponse(stream).value);
         auto scanStreamItem2 = decodeTcpStreamFrame(readResponse(stream).value);
         auto scanStreamEnd = decodeTcpStreamFrame(readResponse(stream).value);
@@ -455,7 +494,7 @@ namespace {
         AKK_TEST_CHECK(scanStreamEnd.payload[sizeof(uint32_t)] == 1);
 
         auto historyRequest = makeRequest(21, ApiOp::HISTORY, bytes("history"));
-        tlsSendAll(stream, historyRequest.data(), historyRequest.size());
+        sendAll(stream, historyRequest.data(), historyRequest.size());
         auto historyResponse = readResponse(stream);
         AKK_TEST_CHECK(historyResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(historyResponse.value.size() >= sizeof(uint32_t));
@@ -471,7 +510,7 @@ namespace {
             bytes("history"),
             std::span<const uint8_t>{historyStreamPayload.data(), historyStreamPayload.size()}
         );
-        tlsSendAll(stream, historyStream.data(), historyStream.size());
+        sendAll(stream, historyStream.data(), historyStream.size());
         auto historyStreamItem = decodeTcpStreamFrame(readResponse(stream).value);
         auto historyStreamEnd = decodeTcpStreamFrame(readResponse(stream).value);
         AKK_TEST_CHECK(historyStreamItem.type == 1);
@@ -483,15 +522,15 @@ namespace {
         AKK_TEST_CHECK(historyStreamEnd.payload[sizeof(uint32_t)] == 1);
 
         auto forceSync = makeRequest(23, ApiOp::FORCE_SYNC, {});
-        tlsSendAll(stream, forceSync.data(), forceSync.size());
+        sendAll(stream, forceSync.data(), forceSync.size());
         AKK_TEST_CHECK(readResponse(stream).status == ApiStatus::OK);
 
         auto runBlobGc = makeRequest(39, ApiOp::RUN_BLOB_GC, {});
-        tlsSendAll(stream, runBlobGc.data(), runBlobGc.size());
+        sendAll(stream, runBlobGc.data(), runBlobGc.size());
         AKK_TEST_CHECK(readResponse(stream).status == ApiStatus::OK);
 
         auto stats = makeRequest(40, ApiOp::STATS, {});
-        tlsSendAll(stream, stats.data(), stats.size());
+        sendAll(stream, stats.data(), stats.size());
         auto statsResponse = readResponse(stream);
         AKK_TEST_CHECK(statsResponse.status == ApiStatus::OK);
         AKK_TEST_CHECK(!statsResponse.value.empty());
@@ -501,7 +540,7 @@ namespace {
             auto request = makeRequest(requestId, ApiOp::GET, bytes("b1"));
             pipeline.insert(pipeline.end(), request.begin(), request.end());
         }
-        tlsSendAll(stream, pipeline.data(), pipeline.size());
+        sendAll(stream, pipeline.data(), pipeline.size());
         for (uint32_t requestId = 25; requestId < 33; ++requestId) {
             auto response = readResponse(stream);
             AKK_TEST_CHECK(response.status == ApiStatus::OK);
@@ -577,6 +616,33 @@ namespace {
             AKK_TEST_CHECK(sawEnd);
         }
     }
+
+    void testGrpcIndependentOfTcpLimit(AkkEngineOptions options) {
+        options.paths.dataDir /= "grpc_tcp_limit";
+        options.api.backends = {AkkEngineOptions::ApiBackend::GRPC};
+        options.api.tcpMaxPendingResponseBytes = 1;
+        auto engine = AkkEngine::open(options);
+        auto channel = ::grpc::CreateChannel("127.0.0.1:" + std::to_string(options.api.grpcPort), ::grpc::InsecureChannelCredentials());
+        AKK_TEST_CHECK(channel->WaitForConnected(std::chrono::system_clock::now() + std::chrono::seconds(5)));
+        auto stub = wire::AkkaraDB::NewStub(channel);
+        {
+            ::grpc::ClientContext context;
+            wire::PutRequest request;
+            wire::Empty response;
+            request.set_key("key");
+            request.set_value("value");
+            AKK_TEST_CHECK(stub->Put(&context, request, &response).ok());
+        }
+        {
+            ::grpc::ClientContext context;
+            wire::GetRequest request;
+            wire::GetResponse response;
+            request.set_key("key");
+            AKK_TEST_CHECK(stub->Get(&context, request, &response).ok());
+            AKK_TEST_CHECK(response.value() == "value");
+        }
+        engine->close();
+    }
 #endif
 
     void testTcpProtocolError(uint16_t port) {
@@ -584,7 +650,7 @@ namespace {
         stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
 
         auto invalidOpcode = makeRequest(100, static_cast<ApiOp>(0x7f), bytes("bad-op"));
-        tlsSendAll(stream, invalidOpcode.data(), invalidOpcode.size());
+        sendAll(stream, invalidOpcode.data(), invalidOpcode.size());
 
         auto response = readResponse(stream);
         AKK_TEST_CHECK(response.status == ApiStatus::ERROR_STATUS);
@@ -594,7 +660,7 @@ namespace {
         bool closed = false;
         try {
             auto get = makeRequest(101, ApiOp::GET, bytes("b1"));
-            tlsSendAll(stream, get.data(), get.size());
+            sendAll(stream, get.data(), get.size());
             (void)readResponse(stream);
         }
         catch (...) { closed = true; }
@@ -628,12 +694,12 @@ namespace {
         akkaradb::net::TlsStream stream;
         stream.connect("127.0.0.1", options.api.tcpPort, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
         const auto request = makeRequest(901, ApiOp::PUT, bytes("routed"), bytes("denied"));
-        tlsSendAll(stream, request.data(), request.size());
+        sendAll(stream, request.data(), request.size());
         const auto result = readResponse(stream);
         AKK_TEST_CHECK(result.status == ApiStatus::ROUTING_ERROR && result.requestId == 901);
         AKK_TEST_CHECK(text(result.value).find("\"code\":\"NOT_OWNER\"") != std::string::npos && text(result.value).find("\"nodeId\":1") != std::string::npos);
         const auto ping = makeRequest(902, ApiOp::PING, {});
-        tlsSendAll(stream, ping.data(), ping.size()); AKK_TEST_CHECK(readResponse(stream).status == ApiStatus::OK);
+        sendAll(stream, ping.data(), ping.size()); AKK_TEST_CHECK(readResponse(stream).status == ApiStatus::OK);
         AKK_TEST_CHECK(engine->stats().api.tcpProtocolErrorsTotal == 0 && !engine->exists(bytes("routed")));
         const auto http = httpRequest(options.api.httpPort,
             "POST /v1/put?key=routed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 6\r\n\r\ndenied");
@@ -684,7 +750,7 @@ namespace {
         stream.connect("127.0.0.1", static_cast<uint16_t>(port + 10), {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
         const auto exchange = [&](ApiOp op, std::span<const uint8_t> value = {}) {
             const auto request = makeRequest(950, op, bytes("query-key"), value);
-            tlsSendAll(stream, request.data(), request.size());
+            sendAll(stream, request.data(), request.size());
             auto response = readResponse(stream); AKK_TEST_CHECK(response.status == ApiStatus::OK); return response.value;
         };
         AKK_TEST_CHECK(text(exchange(ApiOp::GET_AT, u64Le(seq))) == "before");
@@ -718,6 +784,35 @@ namespace {
     }
 
     void testHttp(uint16_t port) {
+        {
+            akkaradb::net::TlsStream stream;
+            stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+            const std::string requests =
+                "POST /v1/put?key=pipeline HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\none"
+                "GET /v1/get?key=pipeline HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            sendAll(stream, reinterpret_cast<const uint8_t*>(requests.data()), requests.size());
+            std::string responses;
+            std::array<char, 1024> chunk{};
+            try {
+                for (;;) {
+                    const auto got = stream.recv(chunk.data(), chunk.size());
+                    if (got == 0) { break; }
+                    responses.append(chunk.data(), got);
+                }
+            } catch (...) {}
+            AKK_TEST_CHECK(responses.find("204 No Content") != std::string::npos);
+            AKK_TEST_CHECK(responses.find("200 OK") != std::string::npos);
+            AKK_TEST_CHECK(responses.ends_with("one"));
+        }
+        {
+            std::vector<uint8_t> body;
+            appendPlain(body, uint32_t{1});
+            appendPlain(body, uint32_t{0xffffffffu});
+            appendPlain(body, uint32_t{1});
+            const auto response = httpRequestWithBody(port,
+                "POST /v1/batchPut HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 12\r\n\r\n", body);
+            AKK_TEST_CHECK(response.find("400 Bad Request") != std::string::npos);
+        }
         const auto put = httpRequest(
             port,
             "POST /v1/put?key=http HTTP/1.1\r\n"
@@ -906,12 +1001,252 @@ namespace {
         AKK_TEST_CHECK(stats.find("200 OK") != std::string::npos);
         AKK_TEST_CHECK(!httpBody(stats).empty());
     }
+    void testStandaloneOperations(const std::filesystem::path& dir, uint16_t port) {
+        AkkEngineOptions options;
+        options.paths.dataDir = dir / "standalone-api";
+        options.components.apiEnabled = true;
+        options.components.versionLogEnabled = true;
+        options.components.blobEnabled = false;
+        options.api.bindHost = "127.0.0.1";
+        options.api.httpPort = port;
+        options.api.tcpPort = static_cast<uint16_t>(port + 1);
+        options.api.grpcPort = static_cast<uint16_t>(port + 2);
+        options.api.transportMode = AkkEngineOptions::ApiTransportMode::PLAIN;
+        options.transactions.maxOpen = 1;
+        options.transactions.maxLifetimeMs = 2000;
+        auto engine = AkkEngine::open(options);
+        PlainTestStream stream{options.api.tcpPort};
+        uint32_t requestId = 0;
+        const auto tcp = [&](ApiOp op, std::span<const uint8_t> key = {}, std::span<const uint8_t> value = {}) {
+            const auto wire = makeRequest(++requestId, op, key, value);
+            sendAll(stream, wire.data(), wire.size());
+            auto response = readResponse(stream);
+            AKK_TEST_CHECK(response.requestId == requestId);
+            return response;
+        };
+        const auto http = [port](std::string_view method, std::string_view path, std::string_view headers = {},
+                                 std::string_view body = {}) {
+            PlainTestStream connection{port};
+            return httpRequestOn(connection, std::string{method} + " " + std::string{path} + " HTTP/1.1\r\n"
+                "Host: localhost\r\nConnection: close\r\n" + std::string{headers} +
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string{body});
+        };
+        const auto begin = http("POST", "/v1/transaction/begin");
+        const auto id = httpBody(begin);
+        AKK_TEST_CHECK(begin.find("200 OK") != std::string::npos && id.size() == 16);
+        std::string txHeader = "X-Akkara-Transaction: ";
+        for (auto byte : id) {
+            constexpr std::string_view hex = "0123456789abcdef";
+            txHeader += hex[byte >> 4];
+            txHeader += hex[byte & 15];
+        }
+        txHeader += "\r\n";
+        const auto txCall = [&](ApiOp op, std::span<const uint8_t> key = {}, std::span<const uint8_t> value = {}) {
+            auto payload = id;
+            payload.push_back(static_cast<uint8_t>(op));
+            appendBytes(payload, value);
+            return tcp(ApiOp::TX_EXEC, key, payload);
+        };
+        AKK_TEST_CHECK(http("POST", "/v1/transaction/put?key=tx-a", {}, "unscoped").find("400 Bad Request") != std::string::npos);
+        AKK_TEST_CHECK(http("POST", "/v1/put?key=tx-a", txHeader, "unscoped").find("400 Bad Request") != std::string::npos);
+        AKK_TEST_CHECK(http("POST", "/v1/transaction/put?key=tx-a", txHeader, "staged").find("204 No Content") != std::string::npos);
+        AKK_TEST_CHECK(tcp(ApiOp::GET, bytes("tx-a")).status == ApiStatus::NOT_FOUND);
+        AKK_TEST_CHECK(text(txCall(ApiOp::GET, bytes("tx-a")).value) == "staged");
+        AKK_TEST_CHECK(txCall(ApiOp::PUT, bytes("tx-b"), bytes("second")).status == ApiStatus::OK);
+        AKK_TEST_CHECK(txCall(ApiOp::REMOVE, bytes("tx-b")).status == ApiStatus::OK);
+        AKK_TEST_CHECK(txCall(ApiOp::EXISTS, bytes("tx-b")).value == std::vector<uint8_t>{0});
+        AKK_TEST_CHECK(txCall(ApiOp::COUNT, bytes("tx-")).value == u64Le(1));
+        std::vector<uint8_t> batch;
+        appendPlain(batch, uint32_t{2});
+        appendPlain(batch, uint16_t{4});
+        appendBytes(batch, bytes("tx-a"));
+        appendPlain(batch, uint16_t{4});
+        appendBytes(batch, bytes("tx-b"));
+        const auto batchResults = decodeBatchGetResponse(txCall(ApiOp::BATCH_GET, {}, batch).value);
+        AKK_TEST_CHECK(batchResults.size() == 2 && text(batchResults[0].value) == "staged" &&
+                       batchResults[1].status == ApiStatus::NOT_FOUND);
+        const auto scan = httpBody(http("GET", "/v1/transaction/scan?start=tx-", txHeader));
+        AKK_TEST_CHECK(text(scan).ends_with("tx-astaged"));
+        {
+            const auto streamed = http("GET", "/v1/transaction/scan?start=tx-&stream=1", txHeader);
+            const auto frames = decodeHttpStreamFrames(decodeChunkedHttpBody(streamed), std::string_view{"AKKS\x01", 5});
+            AKK_TEST_CHECK(frames.size() == 2 && frames[0].type == 1 && text(frames[0].payload).ends_with("tx-astaged") &&
+                           frames[1].type == 2);
+        }
+
+#ifdef AKKARADB_TEST_HAS_GRPC
+        auto stub = wire::AkkaraDB::NewStub(::grpc::CreateChannel(
+            "127.0.0.1:" + std::to_string(options.api.grpcPort), ::grpc::InsecureChannelCredentials()));
+        {
+            ::grpc::ClientContext context;
+            wire::TransactionRequest request;
+            wire::TransactionResponse response;
+            request.set_transaction_id(text(id));
+            request.mutable_scan();
+            AKK_TEST_CHECK(stub->ExecuteTransaction(&context, request, &response).ok() && response.scan().items_size() == 1 &&
+                           response.scan().items(0).key() == "tx-a" && response.scan().items(0).value() == "staged");
+        }
+        {
+            ::grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds{5});
+            wire::TransactionScanRequest request;
+            request.set_transaction_id(text(id));
+            request.mutable_scan();
+            auto reader = stub->ScanTransactionStream(&context, request);
+            wire::ScanStreamFrame frame;
+            AKK_TEST_CHECK(reader->Read(&frame) && frame.has_item() && frame.item().key() == "tx-a");
+            AKK_TEST_CHECK(reader->Read(&frame) && frame.has_end() && frame.end().emitted_count() == 1);
+            AKK_TEST_CHECK(!reader->Read(&frame) && reader->Finish().ok());
+        }
+#endif
+        AKK_TEST_CHECK(tcp(ApiOp::TX_ACTIVE, {}, id).value == std::vector<uint8_t>{1});
+        AKK_TEST_CHECK(tcp(ApiOp::TX_COMMIT, {}, id).status == ApiStatus::OK);
+        AKK_TEST_CHECK(httpBody(http("GET", "/v1/transaction/active", txHeader)) == std::vector<uint8_t>{0});
+        AKK_TEST_CHECK(text(tcp(ApiOp::GET, bytes("tx-a")).value) == "staged");
+        const auto seq = engine->stats().currentSeq;
+        AKK_TEST_CHECK(tcp(ApiOp::PUT, bytes("tx-a"), bytes("new")).status == ApiStatus::OK);
+
+        auto rollback = u64Le(seq);
+        rollback.insert(rollback.end(), {0, 1});
+        const auto result = tcp(ApiOp::ROLLBACK_KEY, bytes("tx-a"), rollback);
+        AKK_TEST_CHECK(result.status == ApiStatus::OK && result.value.size() >= 29 &&
+                       result.value[16] == 1 && result.value[20] == static_cast<uint8_t>(RollbackItemStatus::APPLIED));
+        AKK_TEST_CHECK(text(tcp(ApiOp::GET, bytes("tx-a")).value) == "staged");
+        const auto deferred = http("POST", "/v1/rollbackKeyDetailed?key=tx-a&seq=0&execution=2");
+        const auto deferredBody = httpBody(deferred);
+        AKK_TEST_CHECK(deferred.find("200 OK") != std::string::npos && deferredBody.size() >= 29 &&
+                       deferredBody[20] == static_cast<uint8_t>(RollbackItemStatus::DEFERRED));
+        AKK_TEST_CHECK(text(tcp(ApiOp::GET, bytes("tx-a")).value) == "staged");
+
+        const auto json = tcp(ApiOp::STATS_JSON);
+        AKK_TEST_CHECK(json.status == ApiStatus::OK && text(json.value).find("\"config\":{") != std::string::npos);
+        AKK_TEST_CHECK(httpHeaderValue(http("GET", "/v1/stats?format=json"), "Content-Type") == "application/json");
+
+        const auto hintedKey = bytes("hinted");
+        std::vector<uint8_t> hints;
+        appendPlain(hints, akkaradb::core::computeKeyFp64(hintedKey));
+        appendPlain(hints, akkaradb::core::buildMiniKey(hintedKey));
+        auto hintedValue = hints;
+        appendBytes(hintedValue, bytes("value"));
+        AKK_TEST_CHECK(tcp(ApiOp::PUT_HINTED, hintedKey, hintedValue).status == ApiStatus::OK);
+        AKK_TEST_CHECK(text(tcp(ApiOp::GET, hintedKey).value) == "value");
+        AKK_TEST_CHECK(tcp(ApiOp::REMOVE_HINTED, hintedKey, hints).status == ApiStatus::OK);
+        AKK_TEST_CHECK(tcp(ApiOp::GET, hintedKey).status == ApiStatus::NOT_FOUND);
+
+#ifdef AKKARADB_TEST_HAS_GRPC
+        {
+            ::grpc::ClientContext beginContext, putContext, abortContext;
+            wire::BeginTransactionRequest beginRequest;
+            beginRequest.set_isolation(wire::TRANSACTION_ISOLATION_SNAPSHOT);
+            wire::TransactionHandle handle;
+            AKK_TEST_CHECK(stub->BeginTransaction(&beginContext, beginRequest, &handle).ok());
+            wire::TransactionRequest put;
+            put.set_transaction_id(handle.transaction_id());
+            put.mutable_put()->set_key("tx-aborted");
+            put.mutable_put()->set_value("abort");
+            wire::TransactionResponse result;
+            AKK_TEST_CHECK(stub->ExecuteTransaction(&putContext, put, &result).ok());
+            wire::Empty empty;
+            AKK_TEST_CHECK(stub->RollbackTransaction(&abortContext, handle, &empty).ok());
+            AKK_TEST_CHECK(!engine->exists(bytes("tx-aborted")));
+        }
+        {
+            ::grpc::ClientContext context;
+            wire::RollbackKeyDetailedRequest request;
+            request.set_key("tx-a");
+            request.set_target_seq(seq);
+            wire::RollbackResult response;
+            AKK_TEST_CHECK(stub->RollbackKeyDetailed(&context, request, &response).ok() &&
+                           response.operation_id().size() == 16 && response.items_size() == 1);
+        }
+#endif
+        const auto conflicting = tcp(ApiOp::TX_BEGIN);
+        AKK_TEST_CHECK(conflicting.status == ApiStatus::OK);
+        auto staged = conflicting.value;
+        staged.push_back(static_cast<uint8_t>(ApiOp::PUT));
+        appendBytes(staged, bytes("loser"));
+        AKK_TEST_CHECK(tcp(ApiOp::TX_EXEC, bytes("collision"), staged).status == ApiStatus::OK);
+        AKK_TEST_CHECK(tcp(ApiOp::PUT, bytes("collision"), bytes("winner")).status == ApiStatus::OK);
+        AKK_TEST_CHECK(tcp(ApiOp::TX_COMMIT, {}, conflicting.value).status == ApiStatus::TX_CONFLICT);
+        AKK_TEST_CHECK(tcp(ApiOp::TX_ACTIVE, {}, conflicting.value).value == std::vector<uint8_t>{0});
+        AKK_TEST_CHECK(text(tcp(ApiOp::GET, bytes("collision")).value) == "winner");
+
+        const auto abandoned = tcp(ApiOp::TX_BEGIN);
+        AKK_TEST_CHECK(abandoned.status == ApiStatus::OK);
+        stream.close();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{6};
+        PlainTestStream replacement{options.api.tcpPort};
+        const auto beginFrame = makeRequest(1, ApiOp::TX_BEGIN, {});
+        for (;;) {
+            sendAll(replacement, beginFrame.data(), beginFrame.size());
+            const auto next = readResponse(replacement);
+            if (next.status == ApiStatus::OK) { break; }
+            AKK_TEST_CHECK(next.status == ApiStatus::TX_UNAVAILABLE && std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        replacement.close();
+        // The final session is still live and its snapshot must not block close.
+        engine->close();
+    }
+
+    void testSstScanResponses(const std::filesystem::path& dir, uint16_t httpPort, uint16_t tcpPort) {
+        AkkEngineOptions options;
+        options.paths.dataDir = dir / "sst-scan";
+        options.components.blobEnabled = false;
+        options.components.apiEnabled = true;
+        options.api.bindHost = "127.0.0.1";
+        options.api.httpPort = httpPort;
+        options.api.tcpPort = tcpPort;
+        options.api.backends = {AkkEngineOptions::ApiBackend::HTTP, AkkEngineOptions::ApiBackend::TCP};
+        auto engine = AkkEngine::open(options);
+        constexpr std::string_view keys[] = {"scan-key-0001", "scan-key-0002"};
+        constexpr std::string_view values[] = {"scan-value-0001", "scan-value-0002"};
+        for (size_t i = 0; i < std::size(keys); ++i) { engine->put(bytes(keys[i]), bytes(values[i])); }
+        engine->forceFlush();
+
+        const auto expected = [&](uint32_t count, bool truncated) {
+            std::vector<uint8_t> payload;
+            appendPlain(payload, count);
+            appendPlain(payload, static_cast<uint8_t>(truncated));
+            for (uint32_t i = 0; i < count; ++i) {
+                appendPlain(payload, static_cast<uint16_t>(keys[i].size()));
+                appendPlain(payload, static_cast<uint32_t>(values[i].size()));
+                appendBytes(payload, bytes(keys[i]));
+                appendBytes(payload, bytes(values[i]));
+            }
+            return payload;
+        };
+
+        akkaradb::net::TlsStream tcp;
+        tcp.connect("127.0.0.1", tcpPort, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        for (uint32_t limit : {0u, 1u, 2u, 3u}) {
+            const uint32_t count = limit == 0 ? 2u : std::min(limit, 2u);
+            const auto want = expected(count, limit != 0 && limit < 2);
+            const auto http = httpRequest(httpPort, "GET /v1/scan?start=scan-key-&limit=" + std::to_string(limit) +
+                " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            AKK_TEST_CHECK(http.find("200 OK") != std::string::npos);
+            AKK_TEST_CHECK(httpBody(http) == want);
+            std::vector<uint8_t> payload;
+            appendPlain(payload, limit);
+            const auto request = makeRequest(1100 + limit, ApiOp::SCAN, bytes("scan-key-"), payload);
+            sendAll(tcp, request.data(), request.size());
+            const auto response = readResponse(tcp);
+            AKK_TEST_CHECK(response.status == ApiStatus::OK);
+            AKK_TEST_CHECK(response.value == want);
+        }
+        tcp.close();
+        engine->close();
+    }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     akkaradb::test::installMsvcTestErrorHandlers();
 
     const uint16_t httpPort = basePort();
+    if (argc == 2 && std::string_view{argv[1]} == "--standalone") {
+        testStandaloneOperations(tempDir(), httpPort);
+        return 0;
+    }
     const uint16_t tcpPort = static_cast<uint16_t>(httpPort + 1);
     const uint16_t grpcPort = static_cast<uint16_t>(httpPort + 2);
 
@@ -949,6 +1284,11 @@ int main() try {
     AKK_TEST_CHECK(stats.api.tcpProtocolErrorsTotal >= 1);
 
     engine->close();
+    testSstScanResponses(options.paths.dataDir, static_cast<uint16_t>(httpPort + 20), static_cast<uint16_t>(httpPort + 21));
+    testStandaloneOperations(options.paths.dataDir, static_cast<uint16_t>(httpPort + 70));
+#ifdef AKKARADB_TEST_HAS_GRPC
+    testGrpcIndependentOfTcpLimit(options);
+#endif
     testClusterRoutingErrors(options.paths.dataDir, static_cast<uint16_t>(httpPort + 30));
     testClusterPublicQueries(options.paths.dataDir, static_cast<uint16_t>(httpPort + 50));
     return 0;

@@ -12,6 +12,7 @@
 struct AppendCompletion;
 fs::path logPath_;
 VersionLogOptions opts_;
+bool engineOwned_ = false;
 mutable std::mutex writeMu_;
 // forceSync()/close() temporarily stop asynchronous writers. Keep an append
 // admitted for its complete enqueue operation so that this transition cannot
@@ -105,6 +106,7 @@ struct SegmentInfo {
     uint64_t entryCount = 0;
     uint64_t rollbackCount = 0;
     bool hasEntries = false;
+    bool active = false;
 };
 
 // Only entries that have not reached the log file live here. Historical
@@ -112,7 +114,6 @@ struct SegmentInfo {
 std::unordered_map<std::string, std::vector<VersionEntry>, StringViewHash, std::equal_to<>> residentIndex_;
 SegmentKeyIndex activeSegmentIndex_;
 std::vector<std::unique_ptr<ParallelLane>> parallelLanes_;
-std::unordered_set<uint64_t> parallelActiveSegmentIds_;
 uint64_t nextParallelSegmentId_ = 1;
 mutable std::unordered_map<std::string, ValidatedIndexPayload> validatedIndexPayloads_;
 uint64_t activeIndexSegmentId_ = 0;

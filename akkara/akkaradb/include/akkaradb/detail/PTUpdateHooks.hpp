@@ -10,10 +10,18 @@
 // akkaradb/include/akkaradb/detail/PTUpdateHooks.hpp
 #pragma once
 
-void runUpdateFieldHooks(const Entity& oldEntity, Entity& newEntity) {
+void runUpdateFieldHooks(const Entity& oldEntity, Entity& newEntity, const PK& expectedKey) {
+    if (updateFieldHooks_.empty()) { return; }
     for (const auto& hook : updateFieldHooks_) {
         if (hook.unchanged(oldEntity, newEntity)) { continue; }
         hook.callback(oldEntity, newEntity);
+    }
+    ArenaByteBuffer expected{tempArena_.get()};
+    ArenaByteBuffer actual{tempArena_.get()};
+    encodePrimaryKeyBytes(expectedKey, expected);
+    encodePrimaryKeyBytes(newEntity.*PrimaryKeyPtr, actual);
+    if (!std::equal(expected.begin(), expected.end(), actual.begin(), actual.end())) {
+        throw std::runtime_error("AkkaraDB onUpdate: field hooks cannot change the requested primary key");
     }
 }
 

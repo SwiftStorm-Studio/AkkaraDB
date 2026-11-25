@@ -25,9 +25,11 @@
 #include "akk/engine/server/ApiTransport.hpp"
 
 #include <atomic>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -53,6 +55,7 @@ namespace akkaradb::engine::server {
                 std::string method;
                 std::string path;
                 std::string query;
+                std::optional<std::array<uint8_t, 16>> transactionId;
                 std::vector<uint8_t> body;
                 bool keepAlive = true;
             };
@@ -61,7 +64,8 @@ namespace akkaradb::engine::server {
 
             void acceptLoop();
             void handleConnection(detail::Connection& connection);
-            bool readRequest(detail::Connection& connection, ParsedRequest& request, bool& protocolError);
+            bool readRequest(detail::Connection& connection, ParsedRequest& request, bool& protocolError,
+                std::vector<uint8_t>& buffer, size_t& pos, size_t& len);
             bool route(detail::Connection& connection, const ParsedRequest& request, std::vector<uint8_t>& valueBuffer);
             bool sendResponse(detail::Connection& connection, int statusCode, std::span<const uint8_t> body,
                 std::string_view contentType = "application/octet-stream");

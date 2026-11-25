@@ -230,6 +230,10 @@ namespace {
         auto options = parallelOptions();
         options.recoveryMode = vlog::VLogRecoveryMode::BACKGROUND;
         auto log = vlog::VersionLog::create(path, std::move(options));
+        log->waitUntilReady();
+        auto indexPath = lanePath;
+        indexPath.replace_extension(".akvidx");
+        fs::remove(indexPath);
         const auto observed = log->getAt(bytes(key), 1);
         require(observed.has_value() && observed->value == std::vector<uint8_t>{'v', 'a', 'l', 'u', 'e', '-', '1'},
                 "parallel VLog recovery must ignore bytes beyond the durable tail");
@@ -238,6 +242,91 @@ namespace {
         require(snapshot.recoveredSegmentCount != 0, "recovery stats must report recovered segments");
         require(snapshot.recoveredEntryCount == 1, "recovery stats must report entries bounded by the durable tail");
         log->close();
+    }
+
+    void verifyParallelRetentionRecovery(const fs::path& dir) {
+        for (const auto recovery : {vlog::VLogRecoveryMode::EAGER, vlog::VLogRecoveryMode::BACKGROUND}) {
+            for (const auto admission : {vlog::VLogWriteAdmissionMode::SERIAL, vlog::VLogWriteAdmissionMode::PARALLEL}) {
+                const auto path = dir / ("retention-" + std::to_string(static_cast<int>(recovery)) + "-" +
+                                        std::to_string(static_cast<int>(admission)) + ".akvlog");
+                auto options = parallelOptions();
+                options.parallelWriteLanes = 1;
+                options.segmentBytes = 1;
+                {
+                    auto seedOptions = options;
+                    seedOptions.writeAdmission = admission;
+                    if (admission == vlog::VLogWriteAdmissionMode::SERIAL) { seedOptions.syncMode = vlog::VLogSyncMode::SYNC; }
+                    auto log = vlog::VersionLog::create(path, seedOptions);
+                    log->append(bytes("carry"), 1, 0, 0, 0, bytes("carried-value"));
+                    log->append(bytes("keep"), 2, 0, 0, 0, bytes("retained-value"));
+                    log->append(bytes("driver"), 3, 0, 0, 0, bytes("driver-value"));
+                    log->close();
+                }
+
+                options.recoveryMode = recovery;
+                options.retentionMinCommitSeq = 2;
+                {
+                    auto log = vlog::VersionLog::create(path, options);
+                    const auto carried = log->getAt(bytes("carry"), 2);
+                    require(carried.has_value() && carried->seq == 2 && (carried->flags & vlog::VLOG_FLAG_RETENTION_BASE) != 0 &&
+                                std::ranges::equal(carried->value, bytes("carried-value")),
+                            "parallel recovery retention must preserve the synthetic boundary state");
+                    const auto retained = log->getAt(bytes("keep"), 3);
+                    const auto driver = log->getAt(bytes("driver"), 3);
+                    require(retained.has_value() && retained->seq == 2 && std::ranges::equal(retained->value, bytes("retained-value")) &&
+                                driver.has_value() && driver->seq == 3 && std::ranges::equal(driver->value, bytes("driver-value")),
+                            "parallel recovery retention must not overwrite retained segments");
+                    log->append(bytes("keep"), 4, 0, 0, 0, bytes("new-value"));
+                    log->close();
+                }
+                auto recovered = vlog::VersionLog::create(path, options);
+                const auto retained = recovered->getAt(bytes("keep"), 4);
+                require(retained.has_value() && retained->seq == 4 && std::ranges::equal(retained->value, bytes("new-value")) &&
+                            akk_test::collectHistory(recovered->history(bytes("carry"))).size() == 1,
+                        "segment allocation after retention must remain safe across subsequent recovery");
+                recovered->close();
+            }
+        }
+    }
+
+    void verifyLiveReadsBeyondDurableTail(const fs::path& dir) {
+        for (const auto mode : {vlog::VLogSyncMode::SYNC, vlog::VLogSyncMode::BATCHED_SYNC, vlog::VLogSyncMode::ASYNC}) {
+            for (const auto admission : {vlog::VLogWriteAdmissionMode::SERIAL, vlog::VLogWriteAdmissionMode::PARALLEL}) {
+                if (admission == vlog::VLogWriteAdmissionMode::PARALLEL && mode != vlog::VLogSyncMode::ASYNC) { continue; }
+                for (const uint64_t segmentBytes : {uint64_t{0}, uint64_t{64 * 1024 * 1024}}) {
+                    const auto path = dir / ("live-" + std::to_string(static_cast<int>(mode)) + "-" +
+                        std::to_string(static_cast<int>(admission)) + "-" + std::to_string(segmentBytes) + ".akvlog");
+                    auto options = serialOptions();
+                    options.syncMode = mode;
+                    options.writeAdmission = admission;
+                    options.parallelWriteLanes = 1;
+                    options.segmentBytes = segmentBytes;
+                    options.groupMicros = 0;
+                    auto log = vlog::VersionLog::create(path, options);
+                    log->append(bytes("live-key"), 1, 0, 10, 0, bytes("old"));
+                    log->forceSync();
+                    log->append(bytes("live-key"), 2, 0, 20, 0, bytes("new"));
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+                    while (log->snapshot().indexedKeys != 0 && std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                    }
+                    require(log->snapshot().indexedKeys == 0, "live-read test must drain the resident overlay without forceSync");
+                    const auto observed = log->getAt(bytes("live-key"), 2);
+                    require(observed.has_value() && observed->seq == 2 && observed->value == std::vector<uint8_t>{'n', 'e', 'w'},
+                            "live getAt must read flushed records beyond the last durable tail");
+                    const auto history = akk_test::collectHistory(log->history(bytes("live-key")));
+                    require(history.size() == 2 && history.back().seq == 2, "live history must include post-sync flushed records");
+                    const auto since = log->collectSince(1);
+                    require(since.size() == 1 && since.front().entry.seq == 2, "collectSince must scan the published live prefix");
+                    const auto targets = log->collectRollbackTargets(1);
+                    require(targets.size() == 1 && targets.front().second.has_value() && targets.front().second->seq == 1,
+                            "rollback planning must include keys changed beyond the durable tail");
+                    require(log->containsStoredRecord(bytes("live-key"), 2, 0, 20, 0),
+                            "stored-record lookup must find flushed records beyond the durable tail");
+                    log->close();
+                }
+            }
+        }
     }
 
     void verifySidecarCorruptionFallsBack(const fs::path& dir) {
@@ -395,6 +484,8 @@ int main() {
 
     try {
         TempDir dir{"akkaradb-vlog-recovery-concurrency"};
+        verifyParallelRetentionRecovery(dir.path());
+        verifyLiveReadsBeyondDurableTail(dir.path());
         verifyCorruptEntryFailsRecovery(dir.path());
         verifyTruncatedEntryFailsRecovery(dir.path());
         verifyAppendAfterCloseFails(dir.path());

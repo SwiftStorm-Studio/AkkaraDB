@@ -1,0 +1,340 @@
+/*
+ * AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
+ * Copyright (C) 2026 Swift Storm Studio
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+#include "TestErrorHandlers.hpp"
+#include "akkaradb/AkkaraDB.hpp"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+struct Parent {
+    uint64_t id;
+    uint64_t code;
+};
+struct Child {
+    uint64_t id;
+    uint64_t parent;
+    uint64_t group;
+    std::string name;
+};
+struct OptionalChild {
+    uint64_t id;
+    std::optional<uint64_t> parent;
+};
+struct SelfReference {
+    uint64_t id;
+    uint64_t code;
+    std::optional<uint64_t> parent;
+};
+AKKARADB_ENTITY(Parent, id, code)
+AKKARADB_ENTITY(Child, id, parent, group, name)
+AKKARADB_ENTITY(OptionalChild, id, parent)
+AKKARADB_ENTITY(SelfReference, id, code, parent)
+
+struct NarrowParent { uint32_t id; uint64_t code; };
+struct MixedChild { uint64_t id; uint64_t parent; uint32_t code; };
+struct SharedKeyChild { uint64_t id; uint64_t group; };
+AKKARADB_ENTITY(NarrowParent, id, code)
+AKKARADB_ENTITY(MixedChild, id, parent, code)
+AKKARADB_ENTITY(SharedKeyChild, id, group)
+
+namespace {
+    template <typename F>
+    void expectRejected(F&& fn) {
+        bool rejected = false;
+        try { fn(); }
+        catch (const std::runtime_error&) { rejected = true; }
+        AKK_TEST_CHECK(rejected);
+    }
+
+    void testPutUpdatesOnlyChangedIndexes() {
+        using akkaradb::query::ScanMode;
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Child::id>("put_index_changes");
+        table.indexed<&Child::group>().prefixIndexed<&Child::name>();
+        const std::string beforeName{"a\0old", 5};
+        const std::string afterName{"a\0new", 5};
+        table.put({10, 1, 42, beforeName});
+        const auto rowId = table.rowIdOf(10);
+        AKK_TEST_CHECK(rowId.has_value());
+
+        const auto update = [&](const Child& row, uint64_t expectedPuts, uint64_t expectedRemoves) {
+            const auto before = db->engine().stats();
+            table.put(row);
+            const auto after = db->engine().stats();
+            AKK_TEST_CHECK(after.putsTotal - before.putsTotal == expectedPuts);
+            AKK_TEST_CHECK(after.removesTotal - before.removesTotal == expectedRemoves);
+            const auto updated = table.getByRowId(*rowId);
+            AKK_TEST_CHECK(updated && updated->id == row.id && updated->parent == row.parent &&
+                           updated->group == row.group && updated->name == row.name);
+            AKK_TEST_CHECK(table.rowIdOf(row.id) == rowId);
+        };
+        const auto prefixCount = [&](const std::string& name) {
+            return table.query(akkaradb::query::Column<&Child::name>{}.startsWith(name)).scanMode(ScanMode::FORCE_INDEX).count();
+        };
+        update({10, 2, 42, beforeName}, 1, 0);
+        AKK_TEST_CHECK(table.findBy<&Child::group>(42).has_value());
+        AKK_TEST_CHECK(prefixCount(beforeName) == 1);
+
+        update({10, 2, 43, beforeName}, 2, 1);
+        AKK_TEST_CHECK(!table.findBy<&Child::group>(42).has_value());
+        AKK_TEST_CHECK(table.findBy<&Child::group>(43).has_value());
+        AKK_TEST_CHECK(prefixCount(beforeName) == 1);
+
+        update({10, 2, 43, afterName}, 2, 1);
+        AKK_TEST_CHECK(table.findBy<&Child::group>(43).has_value());
+        AKK_TEST_CHECK(prefixCount(beforeName) == 0 && prefixCount(afterName) == 1);
+
+        table.put({20, 1, 44, "next"});
+        AKK_TEST_CHECK(table.rowIdOf(20) == *rowId + 1);
+    }
+
+    void testPutKeepsAndRepairsRowIdMapping() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Parent::id>("row_id_repair");
+        auto& engine = db->engine();
+        table.put({1, 10});
+        const auto rowId = table.rowIdOf(1);
+        AKK_TEST_CHECK(rowId.has_value());
+
+        const auto update = [&](uint64_t code, uint64_t expectedPuts) {
+            const auto before = engine.stats();
+            table.put({1, code});
+            const auto after = engine.stats();
+            AKK_TEST_CHECK(after.getsTotal - before.getsTotal == 2);
+            AKK_TEST_CHECK(after.putsTotal - before.putsTotal == expectedPuts);
+            AKK_TEST_CHECK(table.rowIdOf(1) == rowId && table.primaryKeyOf(*rowId) == 1);
+            const auto row = table.getByRowId(*rowId);
+            AKK_TEST_CHECK(row && row->id == 1 && row->code == code);
+        };
+        update(11, 1);
+
+        std::array<uint8_t, 16> reverseKey{};
+        akkaradb::detail::writeLe64(akkaradb::detail::fnv1a64("row_id_repair:sys:row2pk"), reverseKey.data());
+        for (size_t i = 0; i < 8; ++i) { reverseKey[8 + i] = static_cast<uint8_t>(*rowId >> (8 * (7 - i))); }
+        engine.remove(reverseKey);
+        AKK_TEST_CHECK(!table.primaryKeyOf(*rowId));
+        update(12, 2);
+
+        const std::array<uint8_t, 8> wrongPk{0, 0, 0, 0, 0, 0, 0, 9};
+        engine.put(reverseKey, wrongPk);
+        AKK_TEST_CHECK(table.primaryKeyOf(*rowId) == 9);
+        update(13, 2);
+        update(14, 1);
+    }
+
+    void testUpdateHookCanReenterTable() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Parent::id>("row_id_reentrant_hook");
+        table.put({1, 10});
+        const auto rowId = table.rowIdOf(1);
+        AKK_TEST_CHECK(rowId.has_value());
+        table.onUpdate<&Parent::code>([&](const Parent& oldRow, Parent&) { table.remove(oldRow.id); });
+        table.put({1, 20});
+        AKK_TEST_CHECK(table.rowIdOf(1) == rowId && table.primaryKeyOf(*rowId) == 1);
+        const auto row = table.getByRowId(*rowId);
+        AKK_TEST_CHECK(row && row->code == 20);
+    }
+
+    void testPutAddsLateRegisteredIndexes() {
+        using akkaradb::query::ScanMode;
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Child::id>("put_late_indexes");
+        table.put({1, 1, 42, "before"});
+        table.indexed<&Child::group>().prefixIndexed<&Child::name>();
+        const auto prefix = table.query(akkaradb::query::Column<&Child::name>{}.startsWith(std::string{"bef"}))
+                                .scanMode(ScanMode::FORCE_INDEX);
+        AKK_TEST_CHECK(!table.findBy<&Child::group>(42).has_value() && !prefix.any());
+        table.put({1, 2, 42, "before"});
+        const auto row = table.findBy<&Child::group>(42);
+        AKK_TEST_CHECK(row && row->id == 1 && row->parent == 2);
+        AKK_TEST_CHECK(prefix.count() == 1);
+    }
+
+    void testMixedWidthForeignKeys() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&NarrowParent::id>("mixed_parents").table<&MixedChild::id>("mixed_children")
+            .foreignKey<&MixedChild::parent, &NarrowParent::id>()
+            .foreignKey<&MixedChild::code, &NarrowParent::code>({}, akkaradb::OnUpdate::Cascade).open();
+        auto& parents = schema.table<NarrowParent>();
+        auto& children = schema.table<MixedChild>();
+        constexpr auto high = uint64_t{1} << 32;
+        parents.put({1, 42});
+        children.put({10, 1, 42});
+        AKK_TEST_CHECK(children.exists(10));
+        expectRejected([&] { children.put({11, high + 1, 42}); });
+        expectRejected([&] { children.put({12, 1, 43}); });
+        AKK_TEST_CHECK(!children.exists(11) && !children.exists(12));
+        expectRejected([&] { parents.put({1, high + 42}); });
+        AKK_TEST_CHECK(parents.get(1)->code == 42 && children.get(10)->code == 42);
+        parents.put({1, 43});
+        AKK_TEST_CHECK(children.get(10)->code == 43);
+    }
+
+    void testCascadeMovesChildPrimaryKey() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&Parent::id>("shared_parents").table<&SharedKeyChild::id>("shared_children")
+            .foreignKey<&SharedKeyChild::id, &Parent::code>({}, akkaradb::OnUpdate::Cascade).open();
+        auto& parents = schema.table<Parent>();
+        auto& children = schema.table<SharedKeyChild>();
+        children.indexed<&SharedKeyChild::group>();
+        parents.put({1, 42});
+        parents.put({2, 44});
+        children.put({42, 5});
+        children.put({44, 6});
+        const auto rowId = children.rowIdOf(42);
+        AKK_TEST_CHECK(rowId.has_value());
+
+        expectRejected([&] { parents.put({1, 44}); });
+        AKK_TEST_CHECK(parents.get(1)->code == 42 && children.rowIdOf(42) == rowId);
+        parents.put({1, 43});
+        AKK_TEST_CHECK(!children.exists(42) && !children.rowIdOf(42));
+        AKK_TEST_CHECK(children.rowIdOf(43) == rowId && children.primaryKeyOf(*rowId) == 43);
+        AKK_TEST_CHECK(children.findBy<&SharedKeyChild::group>(5)->id == 43);
+        AKK_TEST_CHECK(children.get(44)->group == 6);
+    }
+
+    void testUpdateHookCannotRewritePrimaryKey() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Parent::id>("hook_pk");
+        table.indexed<&Parent::code>();
+        table.put({1, 10});
+        const auto rowId = table.rowIdOf(1);
+        table.onUpdate<&Parent::code>([](const Parent&, Parent& row) {
+            if (row.code == 20) { row.id = 2; }
+        });
+        expectRejected([&] { table.put({1, 20}); });
+        expectRejected([&] { table.updatePrimaryKey(1, {3, 20}); });
+        AKK_TEST_CHECK(table.get(1)->id == 1 && table.rowIdOf(1) == rowId);
+        AKK_TEST_CHECK(!table.exists(2) && !table.rowIdOf(2) && !table.exists(3) && !table.rowIdOf(3));
+        AKK_TEST_CHECK(table.findBy<&Parent::code>(10)->id == 1);
+        table.updatePrimaryKey(1, {3, 30});
+        AKK_TEST_CHECK(table.get(3)->id == 3 && table.rowIdOf(3) == rowId);
+    }
+
+    void testRejectedPutPreservesIndexes() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto parents = db->table<&Parent::id>("parents");
+        auto children = db->table<&Child::id>("children");
+        children.indexed<&Child::group>().prefixIndexed<&Child::name>().foreignKey<&Child::parent>(parents);
+        parents.put({1, 10});
+        children.put({1, 1, 42, "before"});
+        const auto beforePrefix = akkaradb::query::Column<&Child::name>{}.startsWith(std::string{"bef"});
+        AKK_TEST_CHECK(children.findBy<&Child::group>(42).has_value());
+        AKK_TEST_CHECK(children.query(beforePrefix).toVector().size() == 1);
+
+        bool rejected = false;
+        try { children.put({1, 999, 43, "after"}); }
+        catch (const std::runtime_error&) { rejected = true; }
+        AKK_TEST_CHECK(rejected);
+        const auto row = children.get(1);
+        AKK_TEST_CHECK(row && row->parent == 1 && row->group == 42 && row->name == "before");
+        AKK_TEST_CHECK(children.findBy<&Child::group>(42).has_value());
+        AKK_TEST_CHECK(children.query(beforePrefix).toVector().size() == 1);
+
+        children.put({1, 1, 43, "after"});
+        AKK_TEST_CHECK(!children.findBy<&Child::group>(42).has_value());
+        AKK_TEST_CHECK(children.findBy<&Child::group>(43).has_value());
+        AKK_TEST_CHECK(children.query(beforePrefix).toVector().empty());
+        const auto afterPrefix = akkaradb::query::Column<&Child::name>{}.startsWith(std::string{"aft"});
+        AKK_TEST_CHECK(children.query(afterPrefix).toVector().size() == 1);
+    }
+
+    void testCascadeNonPrimaryKeyUpdate() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&Parent::id>("parents").table<&Child::id>("children")
+            .foreignKey<&Child::parent, &Parent::code>({}, akkaradb::OnUpdate::Cascade).open();
+        auto& parents = schema.table<Parent>();
+        auto& children = schema.table<Child>();
+        parents.put({1, 10});
+        parents.put({2, 30});
+        children.put({1, 10, 42, "one"});
+        children.put({2, 10, 43, "two"});
+        children.put({3, 30, 44, "other"});
+        const auto rowId = parents.rowIdOf(1);
+
+        parents.put({1, 20});
+        AKK_TEST_CHECK(parents.get(1)->code == 20);
+        AKK_TEST_CHECK(parents.rowIdOf(1) == rowId);
+        AKK_TEST_CHECK(children.get(1)->parent == 20);
+        AKK_TEST_CHECK(children.get(2)->parent == 20);
+        AKK_TEST_CHECK(children.get(3)->parent == 30);
+        children.put({4, 20, 45, "new"});
+        bool rejected = false;
+        try { children.put({5, 10, 46, "old"}); }
+        catch (const std::runtime_error&) { rejected = true; }
+        AKK_TEST_CHECK(rejected);
+    }
+
+    void testRestrictNonPrimaryKeyUpdate() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&Parent::id>("parents").table<&Child::id>("children")
+            .foreignKey<&Child::parent, &Parent::code>({}, akkaradb::OnUpdate::Restrict).open();
+        auto& parents = schema.table<Parent>();
+        auto& children = schema.table<Child>();
+        parents.put({1, 10});
+        children.put({1, 10, 42, "child"});
+        parents.put({1, 10});
+        bool rejected = false;
+        try { parents.put({1, 20}); }
+        catch (const std::runtime_error&) { rejected = true; }
+        AKK_TEST_CHECK(rejected);
+        AKK_TEST_CHECK(parents.get(1)->code == 10);
+        AKK_TEST_CHECK(parents.findBy<&Parent::code>(10).has_value());
+        AKK_TEST_CHECK(!parents.findBy<&Parent::code>(20).has_value());
+        AKK_TEST_CHECK(children.get(1)->parent == 10);
+    }
+
+    void testSetNullNonPrimaryKeyUpdate() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&Parent::id>("parents").table<&OptionalChild::id>("children")
+            .foreignKey<&OptionalChild::parent, &Parent::code>({}, akkaradb::OnUpdate::SetNull).open();
+        auto& parents = schema.table<Parent>();
+        auto& children = schema.table<OptionalChild>();
+        parents.put({1, 10});
+        children.put({1, 10});
+        parents.put({1, 20});
+        AKK_TEST_CHECK(parents.get(1)->code == 20);
+        AKK_TEST_CHECK(!children.get(1)->parent.has_value());
+    }
+
+    void testSelfReferencingCascade() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&SelfReference::id>("nodes")
+            .foreignKey<&SelfReference::parent, &SelfReference::code>({}, akkaradb::OnUpdate::Cascade).open();
+        auto& nodes = schema.table<SelfReference>();
+        nodes.put({1, 10, std::nullopt});
+        nodes.put({2, 30, 10});
+        nodes.put({1, 20, std::nullopt});
+        AKK_TEST_CHECK(nodes.get(1)->code == 20);
+        AKK_TEST_CHECK(nodes.get(2)->parent == 20);
+    }
+}
+
+int main() {
+    akkaradb::test::installMsvcTestErrorHandlers();
+    testPutUpdatesOnlyChangedIndexes();
+    testPutKeepsAndRepairsRowIdMapping();
+    testUpdateHookCanReenterTable();
+    testPutAddsLateRegisteredIndexes();
+    testRejectedPutPreservesIndexes();
+    testCascadeNonPrimaryKeyUpdate();
+    testRestrictNonPrimaryKeyUpdate();
+    testSetNullNonPrimaryKeyUpdate();
+    testSelfReferencingCascade();
+    testMixedWidthForeignKeys();
+    testCascadeMovesChildPrimaryKey();
+    testUpdateHookCannotRewritePrimaryKey();
+    std::printf("AkkaraDB packed table mutation smoke test passed\n");
+    return 0;
+}

@@ -36,6 +36,7 @@
 #include <vector>
 
 namespace akkaradb::engine {
+    namespace server::detail { struct ApiEngineAccess; }
     namespace detail { struct BulkPutEntry; class ProtocolBulkWriter; }
     using VersionEntry = vlog::VersionEntry;
 
@@ -182,14 +183,10 @@ namespace akkaradb::engine {
             TLS = 0, PLAIN = 1,
         };
 
-        enum class WriteAdmissionMode : uint8_t {
-            AUTO = 0, SERIAL = 1, PARALLEL = 2,
-        };
-
         enum class ParallelWriteOrderMode : uint8_t {
-            // Reserve sequences without a per-key ordering lock. SST-backed
-            // reads choose the largest visible retained sequence; memory-only
-            // reads observe the last applied write.
+            // Without Blob, reserve sequences without a per-key ordering lock.
+            // SST-backed reads choose the largest visible retained sequence.
+            // Memory-only reads observe the last applied write.
             APPLY_ORDER = 0,
             // Serialize writes that route to the same ordering stripe before
             // sequence allocation. Different stripes still insert concurrently.
@@ -326,7 +323,6 @@ namespace akkaradb::engine {
             bool forceSyncOnClose = true;
             bool sstPromoteReads = false;
             WritePolicyPreset writePolicy = WritePolicyPreset::CUSTOM;
-            WriteAdmissionMode writeAdmission = WriteAdmissionMode::AUTO;
             ParallelWriteOrderMode parallelWriteOrder = ParallelWriteOrderMode::APPLY_ORDER;
             WriteDurabilityMode writeDurability = WriteDurabilityMode::SYNCED;
             // Legacy alias for visibility.readVisibility. Kept for source compatibility.
@@ -335,9 +331,6 @@ namespace akkaradb::engine {
             ScanConsistencyMode scanConsistency = ScanConsistencyMode::WEAK_ORDERED;
             SequenceOptions sequence;
             BackpressureOptions backpressure;
-            // Enables the concurrent write path when WAL, blob, and cluster are disabled. VersionLog chooses its own admission mode.
-            // Concurrent readers may observe relaxed cross-writer visibility while writes are in flight.
-            bool relaxedConcurrentWrites = false;
             // Store mutable engine files under an active generation directory.
             // Disabled by default so existing data directories retain their layout.
             bool generationLayoutEnabled = false;
@@ -525,6 +518,7 @@ namespace akkaradb::engine {
 
         private:
             friend class detail::ProtocolBulkWriter;
+            friend struct server::detail::ApiEngineAccess;
             void applyProtocolBulk(std::span<const detail::BulkPutEntry> entries);
             AkkEngine();
 

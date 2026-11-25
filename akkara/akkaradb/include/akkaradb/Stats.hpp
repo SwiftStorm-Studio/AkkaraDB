@@ -88,7 +88,6 @@ namespace akkaradb::engine {
         uint64_t blobPutsTotal = 0;
 
         struct ConfigStats {
-            uint32_t writeAdmission = 0;
             uint32_t writeDurability = 0;
             uint32_t writeVisibility = 0;
             uint32_t readVisibility = 0;

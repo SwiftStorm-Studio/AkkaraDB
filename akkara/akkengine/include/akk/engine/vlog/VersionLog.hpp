@@ -22,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+namespace akkaradb::engine { class AkkEngine; }
+
 namespace akkaradb::engine::vlog {
     inline constexpr uint64_t ROLLBACK_NODE = UINT64_MAX;
     inline constexpr uint8_t VLOG_FLAG_ZSTD = 0x80;
@@ -187,6 +189,8 @@ namespace akkaradb::engine::vlog {
             // Entry references expire on advancement; consume to normal end for a complete result.
             [[nodiscard]] core::ArenaGenerator<VersionEntry> history(std::span<const uint8_t> key) const;
             [[nodiscard]] std::vector<VersionRecord> collectSince(uint64_t afterSeq) const;
+            // WAL recovery must replay compensating rollback mutations as well.
+            [[nodiscard]] std::vector<VersionRecord> collectRecoverySince(uint64_t afterSeq) const;
 
             // The caller excludes append admission while capturing this fixed cut.
             // Replay holds one record at a time and pins retention, not a thread-owned lock.
@@ -210,7 +214,14 @@ namespace akkaradb::engine::vlog {
             void close();
 
         private:
+            friend class akkaradb::engine::AkkEngine;
+
             VersionLog();
+            static std::unique_ptr<VersionLog> createImpl(std::filesystem::path logPath, VersionLogOptions opts, bool engineOwned);
+            void markCommitted(uint64_t seq, void (*publishEngine)(void*), void* context);
+            // Only for reservations that have never started a VersionLog append.
+            void markAbortedRange(uint64_t first, uint64_t last);
+            [[nodiscard]] std::vector<VersionRecord> collectSinceImpl(uint64_t afterSeq, bool includeRollback) const;
 
             class Impl;
             std::shared_ptr<Impl> impl_;

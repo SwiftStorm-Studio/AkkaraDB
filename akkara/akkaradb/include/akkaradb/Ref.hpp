@@ -18,6 +18,10 @@
 #include <typeindex>
 #include <utility>
 
+namespace akkaradb::binpack {
+    template <typename T> struct TypeAdapter;
+}
+
 namespace akkaradb {
     using RowId = uint64_t;
 
@@ -27,6 +31,8 @@ namespace akkaradb {
             using ValueType = T;
 
             Immutable() = default;
+            Immutable(const Immutable&) = default;
+            Immutable(Immutable&&) = default;
 
             template <typename U> requires std::constructible_from<T, U&&>
             Immutable(U&& value) : value_{std::forward<U>(value)} {}
@@ -43,7 +49,29 @@ namespace akkaradb {
                 return out;
             }
 
-            template <typename U> requires std::constructible_from<T, U&&>
+            Immutable& operator=(const Immutable& other) {
+                if (this == &other) { return *this; }
+                if (sealed_) {
+                    if (!(value_ == other.value_)) { throw std::runtime_error("AkkaraDB Immutable: persisted field cannot be modified"); }
+                    return *this;
+                }
+                value_ = other.value_;
+                sealed_ = other.sealed_;
+                return *this;
+            }
+
+            Immutable& operator=(Immutable&& other) {
+                if (this == &other) { return *this; }
+                if (sealed_) {
+                    if (!(value_ == other.value_)) { throw std::runtime_error("AkkaraDB Immutable: persisted field cannot be modified"); }
+                    return *this;
+                }
+                value_ = std::move(other.value_);
+                sealed_ = other.sealed_;
+                return *this;
+            }
+
+            template <typename U> requires (!std::same_as<std::remove_cvref_t<U>, Immutable> && std::constructible_from<T, U&&>)
             Immutable& operator=(U&& value) {
                 T next{std::forward<U>(value)};
                 if (sealed_ && !(value_ == next)) { throw std::runtime_error("AkkaraDB Immutable: persisted field cannot be modified"); }
@@ -78,14 +106,16 @@ namespace akkaradb {
             void seal() const noexcept { sealed_ = true; }
             [[nodiscard]] bool sealed() const noexcept { return sealed_; }
 
+            [[nodiscard]] friend bool operator==(const Immutable&, const Immutable&) = default;
+
+        private:
+            friend struct binpack::TypeAdapter<Immutable<T>>;
+
             void replacePersisted(T value) noexcept(std::is_nothrow_move_assignable_v<T>) {
                 value_ = std::move(value);
                 sealed_ = true;
             }
 
-            [[nodiscard]] friend bool operator==(const Immutable&, const Immutable&) = default;
-
-        private:
             T value_{};
             mutable bool sealed_ = false;
     };

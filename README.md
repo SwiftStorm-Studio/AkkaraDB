@@ -76,6 +76,14 @@ users.index<&User::email>();
 users.put({1, "alice@example.test", "Alice"});
 
 auto alice = users.get(1ULL);
+
+using akkaradb::query::ScanMode;
+users.analyzeQueryStatistics();  // Refresh after large data or distribution changes.
+auto query = users.query([](auto user) { return user.email == "alice@example.test"; });
+auto plan = query.explain();  // Describes the plan without reading rows.
+auto firstPlan = query.limit(1).explain();  // The row goal used by first().
+auto withIndex = query.scanMode(ScanMode::FORCE_INDEX).count();
+auto withTableScan = query.scanMode(ScanMode::FORCE_TABLE_SCAN).count();
 ```
 
 Minimal low-level engine example:

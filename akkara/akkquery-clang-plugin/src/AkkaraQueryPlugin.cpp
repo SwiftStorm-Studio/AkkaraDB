@@ -14,6 +14,7 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Basic/Diagnostic.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "clang/Lex/Lexer.h"
@@ -104,6 +105,10 @@ namespace akkara::query_plugin {
         [[nodiscard]] const clang::Expr* ignoreNoise(const clang::Expr* expr) {
             if (expr == nullptr) { return nullptr; }
             return expr->IgnoreParenImpCasts();
+        }
+
+        [[nodiscard]] const clang::Expr* ignoreSourceWrappers(const clang::Expr* expr) {
+            return expr == nullptr ? nullptr : expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
         }
 
         [[nodiscard]] std::string sourceText(const clang::ASTContext& context, const clang::Expr* expr) {
@@ -279,6 +284,32 @@ namespace akkara::query_plugin {
             return std::nullopt;
         }
 
+        [[nodiscard]] bool isReadOnlyProxyMethod(llvm::StringRef name) {
+            return methodQueryOp(name).has_value() || name == "field" || name == "mapGet" || name == "get" ||
+                name == "in" || name == "notIn" || name == "isNull" || name == "isNotNull";
+        }
+
+        [[nodiscard]] bool isStandardCharacterAllocator(const clang::CXXRecordDecl* record) {
+            const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(record);
+            return spec != nullptr && spec->isInStdNamespace() && spec->getName() == "allocator" &&
+                spec->getTemplateArgs().get(0).getAsType()->isAnyCharacterType();
+        }
+
+        [[nodiscard]] bool isStandardString(const clang::CXXRecordDecl* record) {
+            const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(record);
+            if (spec == nullptr || !spec->isInStdNamespace()) { return false; }
+            const auto name = spec->getName();
+            if (name != "basic_string" && name != "basic_string_view") { return false; }
+
+            // Custom traits and allocators can execute user code.
+            const auto args = spec->getTemplateArgs().asArray();
+            if (!args[0].getAsType()->isAnyCharacterType()) { return false; }
+            const auto* traits = args[1].getAsType()->getAsCXXRecordDecl();
+            if (traits == nullptr || !traits->isInStdNamespace() || traits->getName() != "char_traits") { return false; }
+            if (name == "basic_string_view") { return true; }
+            return isStandardCharacterAllocator(args[2].getAsType()->getAsCXXRecordDecl());
+        }
+
         [[nodiscard]] const clang::FunctionDecl* canonicalFunctionDecl(const clang::FunctionDecl* function) {
             return function == nullptr ? nullptr : function->getCanonicalDecl();
         }
@@ -356,20 +387,30 @@ namespace akkara::query_plugin {
             public:
                 explicit LambdaAnalyzer(LambdaContext context) : context_{std::move(context)} {}
 
-                [[nodiscard]] IrNode analyze(const clang::LambdaExpr* lambda) const {
-                    if (lambda == nullptr) { return unsupported("<missing lambda>"); }
-
-                    const clang::Stmt* body = lambda->getBody();
-                    if (const auto* compound = llvm::dyn_cast_or_null<clang::CompoundStmt>(body)) {
-                        for (const clang::Stmt* stmt : compound->body()) {
-                            if (const auto* ret = llvm::dyn_cast_or_null<clang::ReturnStmt>(stmt)) { return parseExpr(ret->getRetValue()); }
-                        }
-                        return unsupported("<lambda without return>");
-                    }
-
-                    if (const auto* expr = llvm::dyn_cast_or_null<clang::Expr>(body)) { return parseExpr(expr); }
-                    return unsupported("<unsupported lambda body>");
+                [[nodiscard]] static const clang::Expr* predicate(const clang::LambdaExpr* lambda) {
+                    const auto* body = llvm::dyn_cast<clang::CompoundStmt>(lambda->getBody());
+                    if (body == nullptr || body->size() != 1) { return nullptr; }
+                    const auto* ret = llvm::dyn_cast<clang::ReturnStmt>(body->body_front());
+                    return ret == nullptr ? nullptr : ret->getRetValue();
                 }
+
+                [[nodiscard]] const clang::Expr* firstUnsupportedEffect(const clang::Expr* expr) const {
+                    if (!isReadOnlyExpression(expr)) { return expr; }
+                    // These operands are unevaluated.
+                    if (llvm::isa<clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr>(expr)) { return nullptr; }
+                    if (const auto* arg = llvm::dyn_cast<clang::CXXDefaultArgExpr>(expr)) {
+                        return firstUnsupportedEffect(arg->getExpr()) == nullptr ? nullptr : arg;
+                    }
+                    for (const auto* child : expr->children()) {
+                        if (child == nullptr) { continue; }
+                        const auto* subExpr = llvm::dyn_cast<clang::Expr>(child);
+                        if (subExpr == nullptr) { return expr; }
+                        if (const auto* effect = firstUnsupportedEffect(subExpr)) { return effect; }
+                    }
+                    return nullptr;
+                }
+
+                [[nodiscard]] IrNode analyze(const clang::Expr* expr) const { return parseExpr(expr); }
 
                 [[nodiscard]] PlanSummary plan(const IrNode& node) const { return planNode(node); }
 
@@ -384,8 +425,18 @@ namespace akkara::query_plugin {
                         return result;
                     }
 
-                    auto expression = renderBytecodeDescriptor(lambda, node, result.reason, allowHostFallback);
+                    const auto entity = entityTypeText(lambda);
+                    if (!entity.has_value()) {
+                        result.reason = "bytecode rewrite requires a non-generic typed lambda parameter";
+                        return result;
+                    }
+
+                    auto expression = renderBytecodeDescriptor(*entity, node, result.reason);
                     if (!expression.has_value()) {
+                        if (allowHostFallback) {
+                            auto host = renderHostCallDescriptor(lambda, *entity, result.reason);
+                            if (host.has_value()) { return {.replacementSource = std::move(*host), .ok = true}; }
+                        }
                         if (result.reason.empty()) {
                             result.reason = containsRefCrossing(node)
                                                 ? "field path crosses akkaradb::Ref<T>; use an explicit join or resolved field"
@@ -696,7 +747,7 @@ namespace akkara::query_plugin {
                     }
 
                     [[nodiscard]] static std::optional<std::string> hintOpForCompare(std::string_view op, bool reversed) {
-                        if (op == "eq") { return "Eq"; }
+                        if (op == "eq") { return "RequiredEq"; }
                         if (op == "starts_with" && !reversed) { return "StartsWith"; }
                         if (op == "ne") { return std::nullopt; }
                         if (!reversed) {
@@ -715,7 +766,7 @@ namespace akkara::query_plugin {
                     }
 
                     [[nodiscard]] static int hintScore(std::string_view op) {
-                        if (op == "Eq") { return 100; }
+                        if (op == "RequiredEq") { return 100; }
                         if (op == "StartsWith") { return 95; }
                         if (op == "Gt" || op == "Ge" || op == "Lt" || op == "Le") { return 80; }
                         return 0;
@@ -772,7 +823,7 @@ namespace akkara::query_plugin {
                                     return false;
                                 }
                                 if (!addCustomOpcode(node)) { return false; }
-                                for (const auto& child : node.children) { if (!compile(child, allowPlanHints)) { return false; } }
+                                for (const auto& child : node.children) { if (!compile(child, false)) { return false; } }
                                 emitOp("CallCustom");
                                 emitU16Expr(node.customOpcodeExpression);
                                 return true;
@@ -798,7 +849,7 @@ namespace akkara::query_plugin {
                                     fail("unsupported arithmetic bytecode operation");
                                     return false;
                                 }
-                                if (!compile(node.children[0], allowPlanHints) || !compile(node.children[1], allowPlanHints)) {
+                                if (!compile(node.children[0], false) || !compile(node.children[1], false)) {
                                     return false;
                                 }
                                 emitOp(*op);
@@ -844,7 +895,7 @@ namespace akkara::query_plugin {
                                 }
                                 if (allowPlanHints) { maybeAddPlanHint(node); }
                                 if (!ok()) { return false; }
-                                if (!compile(node.children[0], allowPlanHints) || !compile(node.children[1], allowPlanHints)) {
+                                if (!compile(node.children[0], false) || !compile(node.children[1], false)) {
                                     return false;
                                 }
                                 emitOp(*op);
@@ -880,57 +931,16 @@ namespace akkara::query_plugin {
                     return out;
                 }
 
-                [[nodiscard]] std::optional<std::string> renderBytecodeDescriptor(
-                    const clang::LambdaExpr* lambda,
-                    const IrNode& node,
-                    std::string& reason,
-                    bool allowHostFallback
-                ) const {
-                    auto entity = entityTypeText(lambda);
-                    if (!entity.has_value()) {
-                        reason = "bytecode rewrite requires a non-generic typed lambda parameter";
-                        return std::nullopt;
-                    }
-
-                    BytecodeBuild build;
-                    if (!build.compile(node) || !build.ok()) {
-                        if (!allowHostFallback) {
-                            reason = build.reason.empty() ? "lambda cannot be emitted as composable bytecode" : build.reason;
-                            return std::nullopt;
-                        }
-                        return renderHostCallDescriptor(lambda, *entity, reason);
-                    }
-                    build.emitOp("Return");
+                static void sortPlanHints(BytecodeBuild& build) {
                     std::stable_sort(
                         build.hints.begin(),
                         build.hints.end(),
                         [](const BytecodePlanHint& lhs, const BytecodePlanHint& rhs) { return lhs.score > rhs.score; }
                     );
+                }
 
-                    std::ostringstream out;
-                    out << "([&]() { ";
-                    out << "using __AkkEntity = " << *entity << "; ";
-
-                    out << "static constexpr ::std::array<::akkaradb::query::bytecode::CustomOpcodeBinding, " << build.customOpcodes.size()
-                        << "> __akk_custom_opcodes{";
-                    for (size_t i = 0; i < build.customOpcodes.size(); ++i) {
-                        if (i != 0) { out << ", "; }
-                        out << build.customOpcodes[i].bindingExpression;
-                    }
-                    out << "}; ";
-                    out << "static constexpr ::std::array<const void*, " << build.customOpcodes.size() << "> __akk_custom_opcode_captures{";
-                    for (size_t i = 0; i < build.customOpcodes.size(); ++i) {
-                        if (i != 0) { out << ", "; }
-                        out << "nullptr";
-                    }
-                    out << "}; ";
-
-                    out << "static constexpr ::std::array<::std::uint8_t, " << build.code.size() << "> __akk_code{";
-                    out << joinComma(build.code);
-                    out << "}; ";
-
-                    const bool dynamicConstants = build.hasDynamicConstants();
-                    if (!dynamicConstants) {
+                static void renderPlanMetadata(std::ostream& out, const BytecodeBuild& build, bool hostCall) {
+                    if (!build.hasDynamicConstants()) {
                         out << "static constexpr ::std::array<::akkaradb::query::bytecode::Value, " << build.constants.size() <<
                             "> __akk_constants{";
                         for (size_t i = 0; i < build.constants.size(); ++i) {
@@ -945,7 +955,10 @@ namespace akkara::query_plugin {
                     for (size_t i = 0; i < build.fields.size(); ++i) {
                         if (i != 0) { out << ", "; }
                         const auto& field = build.fields[i];
-                        if (field.topLevel) {
+                        if (hostCall) {
+                            out << "::akkaradb::query::bytecode::makeFieldBinding<&" << field.pointer << ">(\"" << field.name << "\")";
+                        }
+                        else if (field.topLevel) {
                             out << "::akkaradb::query::bytecode::makeTopLevelFieldBinding<&" << field.pointer << ", " << field.index <<
                                 ">(\"" << field.name << "\")";
                         }
@@ -968,7 +981,43 @@ namespace akkara::query_plugin {
                             field << ", " << hint.constant << "}";
                     }
                     out << "}; ";
+                }
 
+                [[nodiscard]] static std::optional<std::string> renderBytecodeDescriptor(
+                    const std::string& entity, const IrNode& node, std::string& reason
+                ) {
+                    BytecodeBuild build;
+                    if (!build.compile(node) || !build.ok()) {
+                        reason = build.reason.empty() ? "lambda cannot be emitted as composable bytecode" : build.reason;
+                        return std::nullopt;
+                    }
+                    build.emitOp("Return");
+                    sortPlanHints(build);
+
+                    std::ostringstream out;
+                    out << "([&]() { ";
+                    out << "using __AkkEntity = " << entity << "; ";
+
+                    out << "static constexpr ::std::array<::akkaradb::query::bytecode::CustomOpcodeBinding, " << build.customOpcodes.size()
+                        << "> __akk_custom_opcodes{";
+                    for (size_t i = 0; i < build.customOpcodes.size(); ++i) {
+                        if (i != 0) { out << ", "; }
+                        out << build.customOpcodes[i].bindingExpression;
+                    }
+                    out << "}; ";
+                    out << "static constexpr ::std::array<const void*, " << build.customOpcodes.size() << "> __akk_custom_opcode_captures{";
+                    for (size_t i = 0; i < build.customOpcodes.size(); ++i) {
+                        if (i != 0) { out << ", "; }
+                        out << "nullptr";
+                    }
+                    out << "}; ";
+
+                    out << "static constexpr ::std::array<::std::uint8_t, " << build.code.size() << "> __akk_code{";
+                    out << joinComma(build.code);
+                    out << "}; ";
+                    renderPlanMetadata(out, build, false);
+
+                    const bool dynamicConstants = build.hasDynamicConstants();
                     if (dynamicConstants) {
                         out << "struct __AkkCaptures { ";
                         for (size_t i = 0; i < build.constants.size(); ++i) {
@@ -1031,6 +1080,62 @@ namespace akkara::query_plugin {
                     return out.str();
                 }
 
+                [[nodiscard]] bool addHostComparisonHint(
+                    BytecodeBuild& build, std::string_view op, const clang::Expr* column, const clang::Expr* bound, bool reversed
+                ) const {
+                    const auto* member = llvm::dyn_cast_or_null<clang::MemberExpr>(ignoreNoise(column));
+                    if (member == nullptr || member->isArrow()) { return false; }
+                    const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+                    const auto* row = llvm::dyn_cast_or_null<clang::DeclRefExpr>(ignoreNoise(member->getBase()));
+                    if (field == nullptr || field->isBitField() || row == nullptr || !isRowParam(row->getDecl(), context_)) { return false; }
+                    const auto* rowType = row->getType()->getAsRecordDecl();
+                    if (rowType == nullptr || rowType->getCanonicalDecl() != field->getParent()->getCanonicalDecl()) { return false; }
+
+                    const auto fieldType = field->getType();
+                    const auto comparisonType = column->getType();
+                    if (!fieldType->isIntegerType() || !comparisonType->isIntegerType() || !bound->getType()->isIntegerType()) {
+                        return false;
+                    }
+                    const auto width = context_.ast.getIntWidth(fieldType);
+                    const auto comparisonWidth = context_.ast.getIntWidth(comparisonType);
+                    const bool fieldSigned = fieldType->isSignedIntegerType();
+                    const bool comparisonSigned = comparisonType->isSignedIntegerType();
+                    // The built-in comparison must preserve every value of the stored field.
+                    if (width > 64 || comparisonWidth < width || (fieldSigned && !comparisonSigned) ||
+                        (!fieldSigned && comparisonSigned && comparisonWidth == width)) { return false; }
+
+                    auto hintOp = BytecodeBuild::hintOpForCompare(op, reversed);
+                    if (!hintOp.has_value() || (fieldType->isBooleanType() && op != "eq")) { return false; }
+                    const auto value = bound->getIntegerConstantExpr(context_.ast);
+                    if (!value.has_value()) { return false; }
+                    auto normalized = value->extOrTrunc(width);
+                    normalized.setIsUnsigned(!fieldSigned);
+                    if (llvm::APSInt::compareValues(normalized, *value) != 0) { return false; }
+                    // The index encoder currently converts through long double, which has 53 bits on Windows.
+                    if (fieldSigned ? normalized.getSignificantBits() > 54 : normalized.getActiveBits() > 53) { return false; }
+
+                    const auto columnIndex = build.addField(parseExpr(member));
+                    if (!columnIndex.has_value()) { return false; }
+                    const auto constantText = fieldType->isBooleanType() ? (normalized.isZero() ? "false" : "true") :
+                        std::to_string(normalized.getExtValue()) + (fieldSigned ? "LL" : "ULL");
+                    const auto constantIndex = build.addConstant(IrNode{.kind = IrKind::Literal, .text = constantText});
+                    if (!constantIndex.has_value()) { return false; }
+                    build.hints.push_back({*hintOp, *columnIndex, *constantIndex, BytecodeBuild::hintScore(*hintOp)});
+                    return true;
+                }
+
+                bool collectHostGuardHints(BytecodeBuild& build, const clang::Expr* expr) const {
+                    const auto* bin = llvm::dyn_cast_or_null<clang::BinaryOperator>(ignoreNoise(expr));
+                    if (bin == nullptr) { return false; }
+                    if (bin->getOpcode() == clang::BO_LAnd) {
+                        // A later guard must not suppress an earlier C++ expression that can throw.
+                        return collectHostGuardHints(build, bin->getLHS()) && collectHostGuardHints(build, bin->getRHS());
+                    }
+                    const auto op = binaryCompareOp(bin->getOpcode());
+                    return op.has_value() && (addHostComparisonHint(build, *op, bin->getLHS(), bin->getRHS(), false) ||
+                                              addHostComparisonHint(build, *op, bin->getRHS(), bin->getLHS(), true));
+                }
+
                 [[nodiscard]] std::optional<std::string> renderHostCallDescriptor(
                     const clang::LambdaExpr* lambda,
                     const std::string& entity,
@@ -1045,6 +1150,13 @@ namespace akkara::query_plugin {
                         return std::nullopt;
                     }
 
+                    BytecodeBuild plan;
+                    const auto rowType = lambda->getCallOperator()->getParamDecl(0)->getType();
+                    if (rowType->isLValueReferenceType() && rowType.getNonReferenceType().isConstQualified()) {
+                        collectHostGuardHints(plan, predicate(lambda));
+                    }
+                    sortPlanHints(plan);
+
                     std::ostringstream out;
                     out << "([&]() { ";
                     out << "using __AkkEntity = " << entity << "; ";
@@ -1058,12 +1170,69 @@ namespace akkara::query_plugin {
                     out << "static constexpr ::std::array<::akkaradb::query::bytecode::HostCallThunk<__AkkEntity>, 1> __akk_host_calls{";
                     out <<
                         "+[](const __AkkEntity& __akk_entity, const void* __akk_raw) -> bool { return static_cast<const __AkkCaptures*>(__akk_raw)->lambda(__akk_entity); }}; ";
+                    renderPlanMetadata(out, plan, true);
                     out << "return ::akkaradb::query::bytecode::CompiledQueryDescriptor<__AkkEntity>{";
                     out <<
-                        ".code = __akk_code, .constants = {}, .fields = {}, .hostCalls = __akk_host_calls, .customOpcodes = {}, .planHints = {}, ";
+                        ".code = __akk_code, .constants = __akk_constants, .fields = __akk_fields, .hostCalls = __akk_host_calls, .customOpcodes = {}, .planHints = __akk_hints, ";
                     out << ".captures = __akk_captures.get(), .capturesOwner = __akk_captures}; ";
                     out << "}())";
                     return out.str();
+                }
+
+                [[nodiscard]] bool isReadOnlyCall(const clang::CallExpr* call) const {
+                    const auto* callee = call->getDirectCallee();
+                    if (callee == nullptr) {
+                        const auto* member = llvm::dyn_cast_or_null<clang::CXXDependentScopeMemberExpr>(ignoreNoise(call->getCallee()));
+                        return member != nullptr && !member->isImplicitAccess() && dependsOnRow(member->getBase(), context_) &&
+                            isReadOnlyProxyMethod(member->getMemberNameInfo().getAsString());
+                    }
+                    if (findCustomOpcode(callee) != nullptr) { return true; }
+
+                    const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
+                    if (method != nullptr && !method->isConst()) { return false; }
+                    const auto* record = method == nullptr ? nullptr :
+                        llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(method->getParent());
+                    if (record != nullptr && record->getSpecializedTemplate()->getQualifiedNameAsString() == "akkaradb::Ref") {
+                        const std::string name = method->getNameAsString();
+                        return name == "operator->" || name == "operator*" || name == "value" || name == "id" || name == "rowId";
+                    }
+
+                    if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call)) {
+                        if (!callee->isInStdNamespace()) { return false; }
+                        if (!overloadedCompareOp(op->getOperator()) && op->getOperator() != clang::OO_Spaceship) { return false; }
+                        return std::any_of(call->arg_begin(), call->arg_end(), [](const clang::Expr* arg) {
+                            return isStandardString(arg->getType()->getAsCXXRecordDecl());
+                        });
+                    }
+                    if (method == nullptr || !isStandardString(method->getParent())) { return false; }
+                    if (const auto* conversion = llvm::dyn_cast<clang::CXXConversionDecl>(method)) {
+                        return isStandardString(conversion->getConversionType()->getAsCXXRecordDecl());
+                    }
+                    if (method->getIdentifier() == nullptr) { return false; }
+                    const auto name = method->getName();
+                    return methodQueryOp(name).has_value() || name == "size" || name == "length" || name == "empty";
+                }
+
+                [[nodiscard]] bool isReadOnlyExpression(const clang::Expr* expr) const {
+                    if (expr->containsErrors() || expr->getType().isVolatileQualified()) { return false; }
+                    if (const auto* call = llvm::dyn_cast<clang::CallExpr>(expr)) { return isReadOnlyCall(call); }
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) { return !binary->isAssignmentOp(); }
+                    if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) { return !unary->isIncrementDecrementOp(); }
+                    if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
+                        const auto* constructor = ctor->getConstructor();
+                        const auto* record = constructor->getParent();
+                        return constructor->isTrivial() || isStandardString(record) || isStandardCharacterAllocator(record);
+                    }
+                    if (const auto* temporary = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(expr)) {
+                        const auto* destructor = temporary->getTemporary()->getDestructor();
+                        const auto* record = destructor->getParent();
+                        return destructor->isTrivial() || isStandardString(record) || isStandardCharacterAllocator(record);
+                    }
+                    if (llvm::isa<clang::CastExpr, clang::ParenExpr, clang::MemberExpr, clang::CXXDependentScopeMemberExpr,
+                            clang::AbstractConditionalOperator, clang::ArraySubscriptExpr, clang::CXXRewrittenBinaryOperator,
+                            clang::ExprWithCleanups, clang::MaterializeTemporaryExpr, clang::InitListExpr,
+                            clang::CXXStdInitializerListExpr, clang::CXXDefaultArgExpr>(expr)) { return true; }
+                    return !expr->HasSideEffects(context_.ast);
                 }
 
                 [[nodiscard]] IrNode parseExpr(const clang::Expr* expr) const {
@@ -1118,7 +1287,7 @@ namespace akkara::query_plugin {
                     }
 
                     if (const auto* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr)) {
-                        if (const auto* callee = call->getMethodDecl()) {
+                        if (const auto* callee = call->getMethodDecl(); callee != nullptr && callee->getIdentifier() != nullptr) {
                             if (auto op = methodQueryOp(callee->getName())) {
                                 IrNode out{.kind = IrKind::Compare, .op = *op, .rowDependent = dependsOnRow(expr, context_)};
                                 out.children.push_back(parseExpr(call->getImplicitObjectArgument()));
@@ -1389,7 +1558,7 @@ namespace akkara::query_plugin {
         [[nodiscard]] const clang::LambdaExpr* findLambdaArgument(const clang::CallExpr* expr) {
             if (expr == nullptr) { return nullptr; }
             for (const clang::Expr* arg : expr->arguments()) {
-                arg = ignoreNoise(arg);
+                arg = ignoreSourceWrappers(arg);
                 if (const auto* lambda = llvm::dyn_cast_or_null<clang::LambdaExpr>(arg)) { return lambda; }
             }
             return nullptr;
@@ -1453,7 +1622,7 @@ namespace akkara::query_plugin {
             const auto* memberCall = llvm::dyn_cast_or_null<clang::CXXMemberCallExpr>(expr);
             if (memberCall == nullptr) { return false; }
 
-            const clang::Expr* object = ignoreNoise(memberCall->getImplicitObjectArgument());
+            const clang::Expr* object = ignoreSourceWrappers(memberCall->getImplicitObjectArgument());
             if (object == nullptr) { return false; }
 
             if (containsAkkaraBytecodeQueryView(canonicalTypeName(object->getType()))) { return true; }
@@ -1491,15 +1660,30 @@ namespace akkara::query_plugin {
 
                     if (!isAkkaraQueryApiCall(expr, callee)) { return true; }
 
+                    const clang::LambdaExpr* lambda = findLambdaArgument(expr);
+                    if (lambda == nullptr) { return true; }
                     const auto name = callee->getNameAsString();
+
+                    LambdaContext lambdaContext{context_, {}, &customOpcodes_};
+                    for (const clang::ParmVarDecl* param : lambda->getCallOperator()->parameters()) {
+                        lambdaContext.rowParams.push_back(param);
+                    }
+                    LambdaAnalyzer analyzer{std::move(lambdaContext)};
+                    const auto* predicate = LambdaAnalyzer::predicate(lambda);
+                    if (predicate == nullptr) {
+                        diagnose(lambda->getBody()->getBeginLoc(), "body must contain exactly one `return <predicate>;` statement");
+                        return true;
+                    }
+                    if (const auto* effect = analyzer.firstUnsupportedEffect(predicate)) {
+                        diagnose(effect->getExprLoc(), "predicate must be read-only; mutation and unrecognized calls are unsupported");
+                        return true;
+                    }
+
                     if (rewrite_ && name == "where" && !whereReceiverCanUseBytecodeDescriptor(expr) && !
                         whereReceiverCanBecomeBytecodeView(expr)) {
                         if (dump_) { llvm::errs() << "  rewrite skipped: where receiver is not bytecode-composable\n"; }
                         return true;
                     }
-
-                    const clang::LambdaExpr* lambda = findLambdaArgument(expr);
-                    if (lambda == nullptr) { return true; }
 
                     const auto loc = expr->getBeginLoc();
                     if (!loc.isValid()) { return true; }
@@ -1510,12 +1694,7 @@ namespace akkara::query_plugin {
                             sourceManager.getSpellingLineNumber(loc) << ':' << sourceManager.getSpellingColumnNumber(loc) << '\n';
                     }
 
-                    LambdaContext lambdaContext{context_, {}, &customOpcodes_};
-                    for (const clang::ParmVarDecl* param : lambda->getCallOperator()->parameters()) {
-                        lambdaContext.rowParams.push_back(param);
-                    }
-                    LambdaAnalyzer analyzer{std::move(lambdaContext)};
-                    const IrNode ir = analyzer.analyze(lambda);
+                    const IrNode ir = analyzer.analyze(predicate);
                     const PlanSummary plan = analyzer.plan(ir);
                     if (dump_) { analyzer.print(ir, plan); }
 
@@ -1560,6 +1739,12 @@ namespace akkara::query_plugin {
                 std::vector<CustomOpcodeDecl> customOpcodes_;
                 std::unordered_set<const clang::ValueDecl*> bytecodeComposableViews_;
 
+                void diagnose(clang::SourceLocation location, llvm::StringRef message) const {
+                    auto& diagnostics = context_.getDiagnostics();
+                    const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error, "AkkaraDB query lambda: %0");
+                    diagnostics.Report(location, id) << message;
+                }
+
                 [[nodiscard]] static const clang::ValueDecl* canonicalValueDecl(const clang::ValueDecl* decl) {
                     if (decl == nullptr) { return nullptr; }
                     return llvm::dyn_cast_or_null<clang::ValueDecl>(decl->getCanonicalDecl());
@@ -1567,17 +1752,20 @@ namespace akkara::query_plugin {
 
                 [[nodiscard]] bool lambdaCanRewriteAsComposableWhereBytecode(const clang::LambdaExpr* lambda) const {
                     if (!lambdaHasTypedSingleParam(lambda)) { return false; }
+                    const auto* predicate = LambdaAnalyzer::predicate(lambda);
+                    if (predicate == nullptr) { return false; }
                     LambdaContext lambdaContext{context_, {}, &customOpcodes_};
                     for (const clang::ParmVarDecl* param : lambda->getCallOperator()->parameters()) {
                         lambdaContext.rowParams.push_back(param);
                     }
                     LambdaAnalyzer analyzer{std::move(lambdaContext)};
-                    const IrNode ir = analyzer.analyze(lambda);
+                    if (analyzer.firstUnsupportedEffect(predicate) != nullptr) { return false; }
+                    const IrNode ir = analyzer.analyze(predicate);
                     return analyzer.rewrite(lambda, ir, false).ok;
                 }
 
                 [[nodiscard]] bool initializerCanBecomeBytecodeView(const clang::Expr* expr) const {
-                    expr = ignoreNoise(expr);
+                    expr = ignoreSourceWrappers(expr);
                     if (expr == nullptr) { return false; }
 
                     if (containsAkkaraBytecodeQueryView(canonicalTypeName(expr->getType()))) { return true; }
@@ -1589,6 +1777,13 @@ namespace akkara::query_plugin {
                     const auto* call = llvm::dyn_cast<clang::CallExpr>(expr);
                     if (call == nullptr) { return false; }
                     const clang::FunctionDecl* callee = call->getDirectCallee();
+                    if (const auto* member = llvm::dyn_cast<clang::CXXMemberCallExpr>(call);
+                        member != nullptr && (callNameIs(call, "scanMode") || callNameIs(call, "limit"))) {
+                        const auto* receiver = member->getImplicitObjectArgument();
+                        if (receiver != nullptr && containsAkkaraQueryView(canonicalTypeName(receiver->getType()))) {
+                            return initializerCanBecomeBytecodeView(receiver);
+                        }
+                    }
                     if (!isAkkaraQueryApiCall(call, callee)) { return false; }
 
                     const llvm::StringRef name = callee->getName();
@@ -1624,7 +1819,7 @@ namespace akkara::query_plugin {
                 void HandleTranslationUnit(clang::ASTContext& context) override {
                     QueryCallVisitor visitor{context, rewrite_ ? &rewriter_ : nullptr, dump_, rewrite_};
                     visitor.TraverseDecl(context.getTranslationUnitDecl());
-                    if (!rewrite_) { return; }
+                    if (!rewrite_ || context.getDiagnostics().hasErrorOccurred()) { return; }
                     if (rewriteInPlace_) { overwriteChangedFiles(visitor.rewriteCount()); }
                     else { writeRewrittenMainFile(context, visitor.rewriteCount()); }
                 }

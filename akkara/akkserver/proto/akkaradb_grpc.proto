@@ -20,6 +20,14 @@ service AkkaraDB {
   rpc HistoryStream(HistoryRequest) returns (stream HistoryStreamFrame);
   rpc RollbackTo(RollbackToRequest) returns (Empty);
   rpc RollbackKey(RollbackKeyRequest) returns (Empty);
+  rpc RollbackToDetailed(RollbackToDetailedRequest) returns (RollbackResult);
+  rpc RollbackKeyDetailed(RollbackKeyDetailedRequest) returns (RollbackResult);
+  rpc BeginTransaction(BeginTransactionRequest) returns (TransactionHandle);
+  rpc CommitTransaction(TransactionHandle) returns (Empty);
+  rpc RollbackTransaction(TransactionHandle) returns (Empty);
+  rpc TransactionActive(TransactionHandle) returns (TransactionActiveResponse);
+  rpc ExecuteTransaction(TransactionRequest) returns (TransactionResponse);
+  rpc ScanTransactionStream(TransactionScanRequest) returns (stream ScanStreamFrame);
   rpc BatchPut(BatchPutRequest) returns (Empty);
   rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
   rpc ForceSync(Empty) returns (Empty);
@@ -154,6 +162,98 @@ message RollbackKeyRequest {
   uint64 target_seq = 2;
 }
 
+enum TransactionIsolation {
+  TRANSACTION_ISOLATION_SERIALIZABLE = 0;
+  TRANSACTION_ISOLATION_SNAPSHOT = 1;
+}
+
+message BeginTransactionRequest {
+  TransactionIsolation isolation = 1;
+}
+
+message TransactionHandle {
+  bytes transaction_id = 1;
+}
+
+message TransactionActiveResponse {
+  bool active = 1;
+}
+
+message TransactionRequest {
+  bytes transaction_id = 1;
+  oneof operation {
+    PutRequest put = 2;
+    GetRequest get = 3;
+    RemoveRequest remove = 4;
+    ExistsRequest exists = 5;
+    BatchGetRequest batch_get = 6;
+    CountRequest count = 7;
+    ScanRequest scan = 8;
+  }
+}
+
+message TransactionResponse {
+  oneof result {
+    Empty put = 1;
+    GetResponse get = 2;
+    Empty remove = 3;
+    ExistsResponse exists = 4;
+    BatchGetResponse batch_get = 5;
+    CountResponse count = 6;
+    ScanResponse scan = 7;
+  }
+}
+
+message TransactionScanRequest {
+  bytes transaction_id = 1;
+  ScanRequest scan = 2;
+}
+
+enum RollbackExecution {
+  ROLLBACK_EXECUTION_IMMEDIATE = 0;
+  ROLLBACK_EXECUTION_IMMEDIATE_AND_DEFER_FAILED = 1;
+  ROLLBACK_EXECUTION_NEXT_STARTUP = 2;
+}
+
+enum RollbackConflictPolicy {
+  ROLLBACK_CONFLICT_FAIL_IF_CHANGED = 0;
+  ROLLBACK_CONFLICT_OVERWRITE_LATEST = 1;
+}
+
+message RollbackOptions {
+  RollbackExecution execution = 1;
+  RollbackConflictPolicy conflict = 2;
+}
+
+message RollbackToDetailedRequest {
+  uint64 target_seq = 1;
+  RollbackOptions options = 2;
+}
+
+message RollbackKeyDetailedRequest {
+  bytes key = 1;
+  uint64 target_seq = 2;
+  RollbackOptions options = 3;
+}
+
+enum RollbackItemStatus {
+  ROLLBACK_ITEM_APPLIED = 0;
+  ROLLBACK_ITEM_DEFERRED = 1;
+  ROLLBACK_ITEM_CONFLICT = 2;
+  ROLLBACK_ITEM_PERMANENT_FAILURE = 3;
+}
+
+message RollbackItemResult {
+  bytes key = 1;
+  RollbackItemStatus status = 2;
+  bytes message = 3;
+}
+
+message RollbackResult {
+  bytes operation_id = 1;
+  repeated RollbackItemResult items = 2;
+}
+
 message BatchPutItem {
   bytes key = 1;
   bytes value = 2;
@@ -182,7 +282,9 @@ message BatchGetResponse {
   repeated BatchGetItem items = 1;
 }
 
-message StatsRequest {}
+message StatsRequest {
+  bool include_standalone_json = 1;
+}
 
 message LevelStats {
   int32 level = 1;
@@ -353,4 +455,5 @@ message EngineStats {
 
 message StatsResponse {
   EngineStats engine = 1;
+  string standalone_json = 2;
 }

@@ -22,49 +22,68 @@
                ? replicationStorageSeq.load(std::memory_order_acquire) : snapshotSeq();
 }
 
-void markWriteCommitted(uint64_t seq, bool knownContiguous = false) {
+void notifyFlushResolution() noexcept {
+    if (sstManager) {
+        flushResolutionEvent.fetch_add(1, std::memory_order_release);
+        flushResolutionEvent.notify_all();
+    }
+}
+
+void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = false) {
     // APPLIED reads can see out of order writes, but WAL retirement still
     // requires the contiguous publication frontier maintained here.
-    if (knownContiguous && seq == committedSeq.load(std::memory_order_acquire) + 1u) {
-        committedSeq.store(seq, std::memory_order_release);
-        if (opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE) { commitCv.notify_all(); }
+    if (knownContiguous && opts.runtime.parallelWriteOrder != AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE &&
+        first == committedSeq.load(std::memory_order_acquire) + 1u) {
+        committedSeq.store(last, std::memory_order_release);
+        notifyFlushResolution();
         return;
     }
     auto advanced = false;
     {
         std::lock_guard lock{commitMu};
         uint64_t current = committedSeq.load(std::memory_order_relaxed);
-        if (seq <= current) { return; }
+        if (last <= current) { return; }
 
-        ensureCompletedSeqRing();
-        const size_t mask = completedSeqRing.size() - 1u;
-        const uint64_t distance = seq - current;
-        if (distance <= completedSeqRing.size()) {
-            const size_t slot = seq & mask;
-            if (completedSeqRing[slot] == 0 || completedSeqRing[slot] <= current) { completedSeqRing[slot] = seq; }
-            else if (completedSeqRing[slot] != seq) { completedSeqOverflow.insert(seq); }
+        if (first <= current + 1u) {
+            // A reservation owns its unresolved range, so no members have
+            // previously been inserted into the ring or overflow.
+            current = last;
+            if (!completedSeqRing.empty()) {
+                const size_t mask = completedSeqRing.size() - 1u;
+                while (true) {
+                    const uint64_t next = current + 1u;
+                    const size_t slot = next & mask;
+                    if (completedSeqRing[slot] == next) { completedSeqRing[slot] = 0; }
+                    else if (completedSeqOverflow.erase(next) == 0) { break; }
+                    current = next;
+                }
+            }
+            committedSeq.store(current, std::memory_order_release);
+            advanced = true;
         }
-        else { completedSeqOverflow.insert(seq); }
+        else {
+            ensureCompletedSeqRing();
+            const size_t mask = completedSeqRing.size() - 1u;
+            for (auto seq = first;; ++seq) {
+                if (seq - current <= completedSeqRing.size()) { completedSeqRing[seq & mask] = seq; }
+                else { completedSeqOverflow.insert(seq); }
+                if (seq == last) { break; }
+            }
+        }
 
-        while (true) {
-            const uint64_t next = current + 1u;
-            const size_t slot = next & mask;
-            if (completedSeqRing[slot] == next) {
-                completedSeqRing[slot] = 0;
-                current = next;
-                advanced = true;
-                continue;
-            }
-            if (completedSeqOverflow.erase(next) != 0) {
-                current = next;
-                advanced = true;
-                continue;
-            }
-            break;
-        }
-        if (advanced) { committedSeq.store(current, std::memory_order_release); }
     }
-    if (advanced) { commitCv.notify_all(); }
+    if (advanced && opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE) {
+        commitCv.notify_all();
+    }
+    notifyFlushResolution();
+}
+
+[[nodiscard]] bool sequenceFailed() const noexcept {
+    return (lifecycleState.load(std::memory_order_acquire) & LIFECYCLE_SEQUENCE_FAILED) != 0;
+}
+
+[[noreturn]] static void throwSequenceFailure() {
+    throw std::runtime_error("AkkEngine: write outcome is uncertain; close and reopen for recovery");
 }
 
 void waitForKeySequenceReadVisibility() const {
@@ -78,27 +97,72 @@ void waitForKeySequenceReadVisibility() const {
     commitCv.wait(
         lock,
         [this, target] {
-            return committedSeq.load(std::memory_order_acquire) >= target || keySequenceFailure || closed.load(std::memory_order_acquire);
+            return committedSeq.load(std::memory_order_acquire) >= target || sequenceFailed() || closed.load(std::memory_order_acquire);
         }
     );
-    const auto failure = keySequenceFailure;
-    lock.unlock();
-    if (failure) { std::rethrow_exception(failure); }
+    if (sequenceFailed()) { throwSequenceFailure(); }
 }
 
-void markKeySequenceFailure(const std::exception_ptr& failure) {
+[[nodiscard]] fs::path sequenceRecoveryDirectory() const {
+    if (!opts.paths.dataDir.empty()) { return opts.paths.dataDir / "sequence-recovery"; }
+    if (opts.components.blobEnabled) { return opts.paths.blobDir / "sequence-recovery"; }
+    if (opts.components.versionLogEnabled) {
+        auto path = opts.paths.versionLogPath;
+        path += ".sequence-recovery";
+        return path;
+    }
+    return {};
+}
+
+void markSequenceFailed(uint64_t needsRecovery = 0) noexcept {
     {
         std::lock_guard lock{commitMu};
-        if (!keySequenceFailure) { keySequenceFailure = failure; }
+        lifecycleState.fetch_or(LIFECYCLE_SEQUENCE_FAILED, std::memory_order_release);
     }
     commitCv.notify_all();
+    notifyFlushResolution();
+    if (needsRecovery != 0) {
+        try {
+            // WAL recovery must prove a complete mutation before an uncertain
+            // Blob id or VersionLog record can be published or reused.
+            const std::array<uint8_t, 1> marker{'1'};
+            writeFileAtomicallyDurable(sequenceRecoveryDirectory() / std::to_string(needsRecovery), marker);
+        }
+        catch (...) {
+            std::lock_guard lock{commitMu};
+            if (!sequenceFenceWriteFailure) { sequenceFenceWriteFailure = std::current_exception(); }
+        }
+    }
 }
 
 void resetCommittedSeq(uint64_t seq) {
-    std::lock_guard lock{commitMu};
-    committedSeq.store(seq, std::memory_order_release);
-    std::ranges::fill(completedSeqRing, 0);
-    completedSeqOverflow.clear();
+    {
+        std::lock_guard lock{commitMu};
+        committedSeq.store(seq, std::memory_order_release);
+        std::ranges::fill(completedSeqRing, 0);
+        completedSeqOverflow.clear();
+    }
+    notifyFlushResolution();
+}
+
+void waitForFlushResolution(uint64_t seq) {
+    while (true) {
+        const uint64_t event = flushResolutionEvent.load(std::memory_order_acquire);
+        if (sequenceFailed()) { throwSequenceFailure(); }
+        if (seq <= committedSeq.load(std::memory_order_acquire)) { return; }
+        // A later, individually resolved record may be flushed across a gap.
+        // Reads, compaction and WAL retirement still use their existing bounds.
+        {
+            std::lock_guard lock{commitMu};
+            if (seq <= committedSeq.load(std::memory_order_relaxed) || completedSeqOverflow.contains(seq) ||
+                (!completedSeqRing.empty() && completedSeqRing[seq & (completedSeqRing.size() - 1u)] == seq)) { return; }
+        }
+        const uint64_t state = lifecycleState.load(std::memory_order_acquire);
+        if ((state & LIFECYCLE_CLOSED) != 0 && (state & LIFECYCLE_OPERATION_MASK) == 0) {
+            throw std::runtime_error("AkkEngine: cannot flush an unresolved sequence during close");
+        }
+        flushResolutionEvent.wait(event, std::memory_order_acquire);
+    }
 }
 
 void publishRaftAppliedSequence(uint64_t sequence) {
@@ -115,17 +179,10 @@ void publishRaftAppliedSequence(uint64_t sequence) {
 void ensureCompletedSeqRing() { if (completedSeqRing.empty()) { completedSeqRing.resize(commitWindowSize); } }
 
 void throwIfBackgroundFailed() const {
+    if (sequenceFailed()) { throwSequenceFailure(); }
     {
         std::lock_guard lock{transactionFailureMu};
         if (transactionFailure) { std::rethrow_exception(transactionFailure); }
-    }
-    if (opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE) {
-        std::exception_ptr failure;
-        {
-            std::lock_guard lock{commitMu};
-            failure = keySequenceFailure;
-        }
-        if (failure) { std::rethrow_exception(failure); }
     }
     if (walWriter) { walWriter->throwIfFailed(); }
     if (sstManager) { sstManager->throwIfBackgroundFailed(); }
@@ -147,30 +204,99 @@ void throwIfBackgroundFailed() const {
     }
 
     struct SeqRangeCache {
-        const Impl* owner = nullptr;
+        std::weak_ptr<StorageState> owner;
         uint64_t next = 0;
         uint64_t end = 0;
     };
     thread_local SeqRangeCache cache;
 
-    if (cache.owner != this || cache.next >= cache.end) {
+    // A reopened engine can reuse an address but must allocate from its recovered sequence.
+    if (cache.next >= cache.end || cache.owner.owner_before(storage) || storage.owner_before(cache.owner)) {
         const uint32_t rangeSize = std::max<uint32_t>(2, opts.runtime.sequence.threadLocalRangeSize);
         const uint64_t base = memtable->reserveSeq(rangeSize);
-        cache.owner = this;
+        cache.owner = storage;
         cache.next = base;
         cache.end = base + rangeSize;
     }
     return cache.next++;
 }
 
+// The cursor is the first unresolved member of the reservation. A batch
+// advances it record by record; a transaction can start effects for the range.
+class SequenceReservation {
+    public:
+        SequenceReservation(Impl& engine, uint64_t count, uint64_t suppliedSequence = 0)
+            : engine_{engine}, next_{count == 0 ? suppliedSequence : engine.reserveWriteSeq(count)}, remaining_{count} {}
+
+        SequenceReservation(const SequenceReservation&) = delete;
+        SequenceReservation& operator=(const SequenceReservation&) = delete;
+
+        ~SequenceReservation() noexcept {
+            if (mayHaveEffects_) {
+                engine_.markSequenceFailed(persistentEffects_ && ownsSequence() ? next_ : 0);
+                if (wholeRange_ || remaining_ == 0) { return; }
+                ++next_;
+                --remaining_;
+            }
+            if (remaining_ != 0) {
+                try {
+                    const auto last = next_ + remaining_ - 1u;
+                    if (engine_.versionLog) { engine_.versionLog->markAbortedRange(next_, last); }
+                    engine_.markWriteResolved(next_, last);
+                }
+                catch (...) { engine_.markSequenceFailed(); }
+            }
+        }
+
+        [[nodiscard]] uint64_t current() const noexcept { return next_; }
+        [[nodiscard]] bool ownsSequence() const noexcept { return remaining_ != 0; }
+        void beginEffects() noexcept { mayHaveEffects_ = true; }
+        void beginPersistentEffects() noexcept { mayHaveEffects_ = persistentEffects_ = true; }
+        void beginRangeEffects() noexcept { mayHaveEffects_ = wholeRange_ = true; }
+
+        void commit(bool knownContiguous) {
+            if (engine_.versionLog) {
+                struct Context {
+                    SequenceReservation& reservation;
+                    bool knownContiguous;
+                } context{*this, knownContiguous};
+                engine_.versionLog->markCommitted(next_, [](void* opaque) {
+                    const auto& state = *static_cast<Context*>(opaque);
+                    auto& reservation = state.reservation;
+                    reservation.engine_.markWriteResolved(reservation.next_, reservation.next_, state.knownContiguous);
+                }, &context);
+            }
+            else { engine_.markWriteResolved(next_, next_, knownContiguous); }
+            if (remaining_ != 0) {
+                ++next_;
+                --remaining_;
+            }
+            mayHaveEffects_ = persistentEffects_ = false;
+        }
+
+        void acknowledgePublished() noexcept {
+            remaining_ = 0;
+            mayHaveEffects_ = persistentEffects_ = false;
+        }
+
+    private:
+        Impl& engine_;
+        uint64_t next_;
+        uint64_t remaining_;
+        bool mayHaveEffects_ = false;
+        bool wholeRange_ = false;
+        bool persistentEffects_ = false;
+};
+
 [[nodiscard]] std::shared_ptr<StorageState> pinStorage() const {
     std::shared_lock lock{storageMu};
     return storage;
 }
 
-[[nodiscard]] bool tryBeginOperation() {
+[[nodiscard]] bool tryBeginOperation(bool allowFailed) {
     uint64_t state = lifecycleState.load(std::memory_order_acquire);
     while ((state & LIFECYCLE_CLOSED) == 0) {
+        if (!allowFailed && (state & LIFECYCLE_SEQUENCE_FAILED) != 0) { throwSequenceFailure(); }
         if ((state & LIFECYCLE_OPERATION_MASK) == LIFECYCLE_OPERATION_MASK) {
             throw std::runtime_error("AkkEngine: too many in-flight operations");
         }
@@ -181,7 +307,10 @@ void throwIfBackgroundFailed() const {
 
 void endOperation() noexcept {
     const uint64_t previous = lifecycleState.fetch_sub(1u, std::memory_order_acq_rel);
-    if ((previous & LIFECYCLE_OPERATION_MASK) == 1u) { lifecycleCv.notify_all(); }
+    if ((previous & LIFECYCLE_OPERATION_MASK) == 1u) {
+        lifecycleState.notify_all();
+        if ((previous & LIFECYCLE_CLOSED) != 0) { notifyFlushResolution(); }
+    }
 }
 
 [[nodiscard]] bool beginClose() {
@@ -194,12 +323,23 @@ void endOperation() noexcept {
     closed.store(true, std::memory_order_release);
     closing = true;
     lock.unlock();
+    notifyFlushResolution();
+    // Synchronize with the transition from the predicate to sleeping.
+    { std::lock_guard commitLock{commitMu}; }
     commitCv.notify_all();
     if (clusterRuntime) { clusterRuntime->cancelMirrorRecovery(); }
     if (walWriter) { walWriter->requestClose(); }
-    lock.lock();
-    lifecycleCv.wait(lock, [this]() { return (lifecycleState.load(std::memory_order_acquire) & LIFECYCLE_OPERATION_MASK) == 0; });
+    // Idle remote sessions hold operation guards until rolled back.
+    apiTransactions.stop();
     return true;
+}
+
+void waitForOperations() {
+    auto state = lifecycleState.load(std::memory_order_acquire);
+    while ((state & LIFECYCLE_OPERATION_MASK) != 0) {
+        lifecycleState.wait(state, std::memory_order_acquire);
+        state = lifecycleState.load(std::memory_order_acquire);
+    }
 }
 
 void finishClose() noexcept {

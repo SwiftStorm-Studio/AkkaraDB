@@ -38,6 +38,12 @@ namespace akkaradb::binpack {
 
         inline constexpr uint32_t aggregateOffsetTableMagic = 0x314F4B41u; // AKO1
 
+        template <typename T>
+        void readFieldInto(std::span<const uint8_t>& in, T& out) {
+            if constexpr (requires { TypeAdapter<T>::readInto(in, out); }) { TypeAdapter<T>::readInto(in, out); }
+            else { out = TypeAdapter<T>::read(in); }
+        }
+
         template <typename Out>
         void writeU32At(Out& out, size_t offset, uint32_t value) {
             if (offset + 4 > out.size()) { throw std::runtime_error("BinPack: internal offset patch out of range"); }
@@ -92,32 +98,8 @@ namespace akkaradb::binpack {
             }
             else if constexpr (std::is_aggregate_v<T> && !std::is_array_v<T>) {
                 static_assert(std::is_default_constructible_v<T>, "BinPack aggregate read requires default construction");
-                constexpr size_t fieldCount = boost::pfr::tuple_size_v<T>;
-                const uint32_t magic = detail::readU32(in);
-                if (magic != detail::aggregateOffsetTableMagic) {
-                    throw std::runtime_error("BinPack: invalid aggregate offset table magic");
-                }
-                const uint32_t payloadSize = detail::readU32(in);
-                std::array<uint32_t, fieldCount> offsets{};
-                for (size_t i = 0; i < fieldCount; ++i) { offsets[i] = detail::readU32(in); }
-                if (in.size() < payloadSize) { throw std::runtime_error("BinPack: buffer underflow (aggregate payload)"); }
-                const std::span<const uint8_t> payload{in.data(), payloadSize};
-                in = in.subspan(payloadSize);
-
                 T out{};
-                size_t fieldIndex = 0;
-                boost::pfr::for_each_field(
-                    out,
-                    [&](auto& field) {
-                        const uint32_t begin = offsets[fieldIndex];
-                        const uint32_t end = fieldIndex + 1 < fieldCount ? offsets[fieldIndex + 1] : payloadSize;
-                        if (begin > end || end > payloadSize) { throw std::runtime_error("BinPack: invalid aggregate field offset"); }
-                        std::span<const uint8_t> fieldBytes{payload.data() + begin, end - begin};
-                        field = TypeAdapter<std::remove_cvref_t<decltype(field)>>::read(fieldBytes);
-                        if (!fieldBytes.empty()) { throw std::runtime_error("BinPack: aggregate field decoder left trailing bytes"); }
-                        ++fieldIndex;
-                    }
-                );
+                readAggregateInto(in, out);
                 return out;
             }
             else { static_assert(detail::alwaysFalse<T>, "BinPack: no TypeAdapter for this type"); }
@@ -130,12 +112,46 @@ namespace akkaradb::binpack {
                 in = in.subspan(sizeof(T));
                 return true;
             }
+            else if constexpr (std::is_aggregate_v<T> && !std::is_array_v<T>) {
+                readAggregateInto(in, out);
+                return true;
+            }
             else {
                 out = read(in);
                 return true;
             }
         }
 
+        private:
+            static void readAggregateInto(std::span<const uint8_t>& in, T& out) {
+                constexpr size_t fieldCount = boost::pfr::tuple_size_v<T>;
+                const uint32_t magic = detail::readU32(in);
+                if (magic != detail::aggregateOffsetTableMagic) {
+                    throw std::runtime_error("BinPack: invalid aggregate offset table magic");
+                }
+                const uint32_t payloadSize = detail::readU32(in);
+                std::array<uint32_t, fieldCount> offsets{};
+                for (size_t i = 0; i < fieldCount; ++i) { offsets[i] = detail::readU32(in); }
+                if (in.size() < payloadSize) { throw std::runtime_error("BinPack: buffer underflow (aggregate payload)"); }
+                const std::span<const uint8_t> payload{in.data(), payloadSize};
+                in = in.subspan(payloadSize);
+
+                size_t fieldIndex = 0;
+                boost::pfr::for_each_field(
+                    out,
+                    [&](auto& field) {
+                        const uint32_t begin = offsets[fieldIndex];
+                        const uint32_t end = fieldIndex + 1 < fieldCount ? offsets[fieldIndex + 1] : payloadSize;
+                        if (begin > end || end > payloadSize) { throw std::runtime_error("BinPack: invalid aggregate field offset"); }
+                        std::span<const uint8_t> fieldBytes{payload.data() + begin, end - begin};
+                        detail::readFieldInto(fieldBytes, field);
+                        if (!fieldBytes.empty()) { throw std::runtime_error("BinPack: aggregate field decoder left trailing bytes"); }
+                        ++fieldIndex;
+                    }
+                );
+            }
+
+        public:
         static size_t estimateSize(const T& v) {
             if constexpr (std::is_enum_v<T>) { return sizeof(std::underlying_type_t<T>); }
             else if constexpr (detail::aggregateMemcpyFastPath<T>) {
@@ -350,7 +366,9 @@ namespace akkaradb::binpack {
         }
 
         static bool readInto(std::span<const uint8_t>& in, std::optional<T>& out) {
-            out = read(in);
+            auto decoded = read(in);
+            out.reset();
+            if (decoded) { out.emplace(std::move(*decoded)); }
             return true;
         }
 
@@ -397,7 +415,7 @@ namespace akkaradb::binpack {
         }
 
         static bool readInto(std::span<const uint8_t>& in, std::array<T, N>& out) {
-            out = read(in);
+            for (auto& e : out) { detail::readFieldInto(in, e); }
             return true;
         }
 
@@ -492,7 +510,8 @@ namespace akkaradb::binpack {
         }
 
         static bool readInto(std::span<const uint8_t>& in, std::pair<A, B>& out) {
-            out = read(in);
+            detail::readFieldInto(in, out.first);
+            detail::readFieldInto(in, out.second);
             return true;
         }
 
@@ -513,7 +532,7 @@ namespace akkaradb::binpack {
         static Tuple read(std::span<const uint8_t>& in) { return readImpl(in, std::index_sequence_for < Ts...>{}); }
 
         static bool readInto(std::span<const uint8_t>& in, Tuple& out) {
-            out = read(in);
+            readIntoImpl(in, out, std::index_sequence_for<Ts...>{});
             return true;
         }
 
@@ -527,6 +546,11 @@ namespace akkaradb::binpack {
         }
 
         private:
+            template <size_t... Is>
+            static void readIntoImpl(std::span<const uint8_t>& in, Tuple& out, std::index_sequence<Is...>) {
+                (detail::readFieldInto(in, std::get<Is>(out)), ...);
+            }
+
             template <size_t... Is>
             static Tuple readImpl(std::span<const uint8_t>& in, std::index_sequence<Is...>) {
                 Tuple out{};

@@ -23,6 +23,10 @@
 #include "akk/engine/server/tcp/detail/TcpApiFrameReader.hpp"
 #include "akk/engine/server/tcp/detail/TcpApiPayloadCodec.hpp"
 #include "akk/engine/server/ApiFraming.hpp"
+#include "akk/engine/server/detail/ApiRollback.hpp"
+#include "akk/engine/detail/ApiTransactions.hpp"
+#include "akk/engine/server/detail/StandaloneStats.hpp"
+#include "akk/engine/server/detail/ScanResponse.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -51,7 +55,6 @@ namespace akkaradb::engine::server::tcp {
         std::vector<std::span<const uint8_t>> batchGetKeys;
         std::vector<AkkEngine::BatchGetResult> engineGetResults;
         std::vector<ApiBatchGetResult> wireGetResults;
-        std::vector<AkkEngine::ScanRecordView> scanRecords;
 
         const auto flushPending = [&]() -> bool {
             if (writeBuffer.empty()) { return true; }
@@ -97,7 +100,7 @@ namespace akkaradb::engine::server::tcp {
             return appendResponse(responseBuffer);
         };
 
-        const auto processFrame = [&](const RequestFrame& frame) -> bool {
+        const auto processFrame = [&](RequestFrame frame, bool& containsScan) -> bool {
             counters_.requestsTotal.fetch_add(1, std::memory_order_relaxed);
             counters_.bytesReceivedTotal.fetch_add(frame.wireSize, std::memory_order_relaxed);
             responseBuffer.clear();
@@ -109,12 +112,77 @@ namespace akkaradb::engine::server::tcp {
             }
 
             try {
-                switch (frame.header.opcode) {
-                    case ApiOp::PUT: engine_.put(frame.key, frame.value);
+                using server::detail::ApiEngineAccess;
+                using server::detail::ApiTransactions;
+                const auto invalid = [&]() {
+                    counters_.protocolErrorsTotal.fetch_add(1, std::memory_order_relaxed);
+                    encodeError(frame.header.requestId, responseBuffer);
+                    return false;
+                };
+                auto op = frame.header.opcode;
+                ApiTransactions::Lease transaction = [&]() -> ApiTransactions::Lease {
+                    if (op != ApiOp::TX_EXEC) { return {}; }
+                    constexpr auto idSize = ApiTransactions::Id{}.size();
+                    if (frame.value.size() <= idSize) { throw std::invalid_argument("missing transaction ID or operation"); }
+                    const auto id = frame.value.first(idSize);
+                    op = static_cast<ApiOp>(frame.value[idSize]);
+                    switch (op) {
+                        case ApiOp::GET: case ApiOp::PUT: case ApiOp::REMOVE: case ApiOp::EXISTS:
+                        case ApiOp::BATCH_GET: case ApiOp::COUNT: case ApiOp::SCAN: case ApiOp::SCAN_STREAM:
+                            break;
+                        default: throw std::invalid_argument("unsupported transaction operation");
+                    }
+                    frame.value = frame.value.subspan(idSize + 1);
+                    return ApiEngineAccess::transactions(engine_).acquire(id);
+                }();
+                switch (op) {
+                    case ApiOp::TX_BEGIN: {
+                        if (!frame.key.empty() || frame.value.size() > 1 ||
+                            (!frame.value.empty() && frame.value.front() > 1)) { return invalid(); }
+                        const auto isolation = frame.value.empty() ? TransactionIsolation::SERIALIZABLE :
+                            static_cast<TransactionIsolation>(frame.value.front());
+                        const auto id = ApiEngineAccess::begin(engine_, {isolation});
+                        encodeResponse(ApiStatus::OK, frame.header.requestId, id, responseBuffer);
+                        break;
+                    }
+                    case ApiOp::TX_COMMIT: case ApiOp::TX_ROLLBACK: case ApiOp::TX_ACTIVE: {
+                        if (!frame.key.empty()) { return invalid(); }
+                        auto session = ApiEngineAccess::transactions(engine_).acquire(frame.value);
+                        if (op == ApiOp::TX_COMMIT) { session->end(); }
+                        if (op == ApiOp::TX_ROLLBACK) { session->rollback(); }
+                        if (op == ApiOp::TX_ACTIVE) {
+                            encodeBoolPayload(true, outputBuffer);
+                            encodeResponse(ApiStatus::OK, frame.header.requestId, outputBuffer, responseBuffer);
+                        }
+                        else { encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer); }
+                        break;
+                    }
+                    case ApiOp::PUT_HINTED: case ApiOp::REMOVE_HINTED: {
+                        uint64_t fp64 = 0, miniKey = 0;
+                        const size_t prefixSize = sizeof(fp64) + sizeof(miniKey);
+                        if (frame.value.size() < prefixSize || (op == ApiOp::REMOVE_HINTED && frame.value.size() != prefixSize)) {
+                            return invalid();
+                        }
+                        std::memcpy(&fp64, frame.value.data(), sizeof(fp64));
+                        std::memcpy(&miniKey, frame.value.data() + sizeof(fp64), sizeof(miniKey));
+                        if (op == ApiOp::PUT_HINTED) { engine_.putHinted(frame.key, frame.value.subspan(prefixSize), fp64, miniKey); }
+                        else { engine_.removeHinted(frame.key, fp64, miniKey); }
                         encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer);
                         break;
-                    case ApiOp::GET: outputBuffer.clear();
-                        if (engine_.getInto(frame.key, outputBuffer)) {
+                    }
+                    case ApiOp::PUT:
+                        if (transaction) { transaction->put(frame.key, frame.value); }
+                        else { engine_.put(frame.key, frame.value); }
+                        encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer);
+                        break;
+                    case ApiOp::GET: {
+                        outputBuffer.clear();
+                        bool found = false;
+                        if (transaction) {
+                            if (auto value = transaction->get(frame.key)) { outputBuffer = std::move(*value); found = true; }
+                        }
+                        else { found = engine_.getInto(frame.key, outputBuffer); }
+                        if (found) {
                             encodeResponse(
                                 ApiStatus::OK,
                                 frame.header.requestId,
@@ -124,7 +192,10 @@ namespace akkaradb::engine::server::tcp {
                         }
                         else { encodeResponse(ApiStatus::NOT_FOUND, frame.header.requestId, {}, responseBuffer); }
                         break;
-                    case ApiOp::REMOVE: engine_.remove(frame.key);
+                    }
+                    case ApiOp::REMOVE:
+                        if (transaction) { transaction->remove(frame.key); }
+                        else { engine_.remove(frame.key); }
                         encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer);
                         break;
                     case ApiOp::GET_AT: {
@@ -180,9 +251,7 @@ namespace akkaradb::engine::server::tcp {
                             return false;
                         }
 
-                        engineGetResults = engine_.getBatch(
-                            std::span<const std::span<const uint8_t>>{batchGetKeys.data(), batchGetKeys.size()}
-                        );
+                        engineGetResults = transaction ? transaction->getBatch(batchGetKeys) : engine_.getBatch(batchGetKeys);
                         wireGetResults.clear();
                         wireGetResults.reserve(engineGetResults.size());
                         for (const auto& result : engineGetResults) {
@@ -207,10 +276,11 @@ namespace akkaradb::engine::server::tcp {
                         );
                         break;
                     }
-                    case ApiOp::EXISTS: encodeBoolPayload(engine_.exists(frame.key), outputBuffer);
+                    case ApiOp::EXISTS: encodeBoolPayload(transaction ? transaction->exists(frame.key) : engine_.exists(frame.key), outputBuffer);
                         encodeResponse(ApiStatus::OK, frame.header.requestId, {outputBuffer.data(), outputBuffer.size()}, responseBuffer);
                         break;
-                    case ApiOp::COUNT: encodeU64Payload(static_cast<uint64_t>(engine_.count(frame.key, frame.value)), outputBuffer);
+                    case ApiOp::COUNT: encodeU64Payload(static_cast<uint64_t>(
+                            transaction ? transaction->count(frame.key, frame.value) : engine_.count(frame.key, frame.value)), outputBuffer);
                         encodeResponse(ApiStatus::OK, frame.header.requestId, {outputBuffer.data(), outputBuffer.size()}, responseBuffer);
                         break;
                     case ApiOp::SCAN: {
@@ -223,19 +293,11 @@ namespace akkaradb::engine::server::tcp {
                         }
 
                         core::BufferArena arena;
-                        scanRecords.clear();
-                        bool truncated = false;
-                        uint32_t emitted = 0;
-                        for (const auto& record : engine_.scan(arena, frame.key, endKey)) {
-                            if (limit != 0 && emitted >= limit) {
-                                truncated = true;
-                                break;
-                            }
-                            scanRecords.push_back(record);
-                            ++emitted;
-                        }
-                        encodeScanPayload({scanRecords.data(), scanRecords.size()}, truncated, outputBuffer);
-                        encodeResponse(ApiStatus::OK, frame.header.requestId, {outputBuffer.data(), outputBuffer.size()}, responseBuffer);
+                        auto records = transaction ? transaction->scan(arena, frame.key, endKey) : engine_.scan(arena, frame.key, endKey);
+                        containsScan = true;
+                        std::vector<uint8_t> scanResponse;
+                        server::detail::encodeScanResponse(records, limit, scanResponse);
+                        encodeResponse(ApiStatus::OK, frame.header.requestId, {scanResponse.data(), scanResponse.size()}, responseBuffer);
                         break;
                     }
                     case ApiOp::HISTORY: {
@@ -255,7 +317,8 @@ namespace akkaradb::engine::server::tcp {
                         core::BufferArena arena;
                         uint32_t emitted = 0;
                         bool truncated = false;
-                        for (const auto& record : engine_.scan(arena, frame.key, endKey)) {
+                        auto records = transaction ? transaction->scan(arena, frame.key, endKey) : engine_.scan(arena, frame.key, endKey);
+                        for (const auto& record : records) {
                             if (limit != 0 && emitted >= limit) {
                                 truncated = true;
                                 break;
@@ -307,28 +370,22 @@ namespace akkaradb::engine::server::tcp {
                         responseBuffer.clear();
                         break;
                     }
-                    case ApiOp::ROLLBACK_TO: {
+                    case ApiOp::ROLLBACK_TO: case ApiOp::ROLLBACK_KEY: {
                         uint64_t targetSeq = 0;
-                        if (!readU64(frame.value, targetSeq)) {
-                            counters_.protocolErrorsTotal.fetch_add(1, std::memory_order_relaxed);
-                            encodeError(frame.header.requestId, responseBuffer);
-                            return false;
+                        const bool detailed = frame.value.size() == sizeof(targetSeq) + 2;
+                        if (!detailed && frame.value.size() != sizeof(targetSeq)) { return invalid(); }
+                        std::memcpy(&targetSeq, frame.value.data(), sizeof(targetSeq));
+                        const auto options = detailed ? server::detail::parseRollbackOptions(frame.value[8], frame.value[9]) : RollbackOptions{};
+                        const auto result = op == ApiOp::ROLLBACK_TO ? engine_.rollbackTo(targetSeq, options) :
+                            engine_.rollbackKey(frame.key, targetSeq, options);
+                        if (detailed) {
+                            server::detail::encodeRollbackResult(result, outputBuffer);
+                            encodeResponse(ApiStatus::OK, frame.header.requestId, outputBuffer, responseBuffer);
                         }
-                        const auto result = engine_.rollbackTo(targetSeq);
-                        if (!result.complete()) { throw std::runtime_error("rollbackTo did not complete"); }
-                        encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer);
-                        break;
-                    }
-                    case ApiOp::ROLLBACK_KEY: {
-                        uint64_t targetSeq = 0;
-                        if (!readU64(frame.value, targetSeq)) {
-                            counters_.protocolErrorsTotal.fetch_add(1, std::memory_order_relaxed);
-                            encodeError(frame.header.requestId, responseBuffer);
-                            return false;
+                        else {
+                            if (!result.complete()) { throw std::runtime_error("rollback did not complete"); }
+                            encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer);
                         }
-                        const auto result = engine_.rollbackKey(frame.key, targetSeq);
-                        if (!result.complete()) { throw std::runtime_error("rollbackKey did not complete"); }
-                        encodeResponse(ApiStatus::OK, frame.header.requestId, {}, responseBuffer);
                         break;
                     }
                     case ApiOp::FORCE_SYNC: engine_.forceSync();
@@ -348,10 +405,43 @@ namespace akkaradb::engine::server::tcp {
                     case ApiOp::STATS: encodeStatsPayload(engine_.stats(), outputBuffer);
                         encodeResponse(ApiStatus::OK, frame.header.requestId, {outputBuffer.data(), outputBuffer.size()}, responseBuffer);
                         break;
+                    case ApiOp::STATS_JSON: {
+                        if (!frame.key.empty() || !frame.value.empty()) { return invalid(); }
+                        const auto json = server::detail::standaloneStatsJson(engine_.stats());
+                        encodeResponse(ApiStatus::OK, frame.header.requestId,
+                            {reinterpret_cast<const uint8_t*>(json.data()), json.size()}, responseBuffer);
+                        break;
+                    }
                     default: counters_.protocolErrorsTotal.fetch_add(1, std::memory_order_relaxed);
                         encodeError(frame.header.requestId, responseBuffer);
                         return false;
                 }
+            }
+            catch (const server::detail::TransactionError& error) {
+                using Code = server::detail::TransactionErrorCode;
+                if (frame.header.opcode == ApiOp::TX_ACTIVE && error.code == Code::NOT_FOUND) {
+                    encodeBoolPayload(false, outputBuffer);
+                    encodeResponse(ApiStatus::OK, frame.header.requestId, outputBuffer, responseBuffer);
+                }
+                else {
+                    const auto status = error.code == Code::NOT_FOUND ? ApiStatus::TX_NOT_FOUND :
+                        error.code == Code::BUSY ? ApiStatus::TX_BUSY : error.code == Code::UNAVAILABLE ?
+                        ApiStatus::TX_UNAVAILABLE : ApiStatus::ERROR_STATUS;
+                    encodeResponse(status, frame.header.requestId, {}, responseBuffer);
+                }
+                return true;
+            }
+            catch (const TransactionConflict&) {
+                encodeResponse(ApiStatus::TX_CONFLICT, frame.header.requestId, {}, responseBuffer);
+                return true;
+            }
+            catch (const TransactionSnapshotUnavailable&) {
+                encodeResponse(ApiStatus::TX_UNAVAILABLE, frame.header.requestId, {}, responseBuffer);
+                return true;
+            }
+            catch (const TransactionOutcomeUnknown&) {
+                encodeResponse(ApiStatus::TX_OUTCOME_UNKNOWN, frame.header.requestId, {}, responseBuffer);
+                return true;
             }
             catch (const cluster::ClusterRoutingError& error) {
                 const auto json = cluster::routingErrorJson(error);
@@ -384,7 +474,8 @@ namespace akkaradb::engine::server::tcp {
                 break;
             }
 
-            bool keepConnection = processFrame(frame);
+            bool containsScan = false;
+            bool keepConnection = processFrame(frame, containsScan);
             reader.consume(frame.wireSize);
             if (!appendResponse(responseBuffer)) { break; }
 
@@ -404,14 +495,19 @@ namespace akkaradb::engine::server::tcp {
                     break;
                 }
 
-                keepConnection = processFrame(pipelined);
+                keepConnection = processFrame(pipelined, containsScan);
                 reader.consume(pipelined.wireSize);
                 if (!appendResponse(responseBuffer)) { return; }
                 ++framesInBatch;
             }
 
             if (framesInBatch > 1) { counters_.pipelineBatchesTotal.fetch_add(1, std::memory_order_relaxed); }
-            if (!flushPending() || !keepConnection) { break; }
+            const bool flushed = flushPending();
+            if (containsScan) {
+                std::vector<uint8_t>{}.swap(responseBuffer);
+                std::vector<uint8_t>{}.swap(writeBuffer);
+            }
+            if (!flushed || !keepConnection) { break; }
         }
     }
 }

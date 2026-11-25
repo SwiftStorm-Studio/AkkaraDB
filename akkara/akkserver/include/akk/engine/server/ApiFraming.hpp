@@ -45,10 +45,21 @@ namespace akkaradb::engine::server {
         STATS = 0x10,
         SCAN_STREAM = 0x11,
         HISTORY_STREAM = 0x12,
-        RUN_BLOB_GC = 0x13, };
+        RUN_BLOB_GC = 0x13,
+        PUT_HINTED = 0x14,
+        REMOVE_HINTED = 0x15,
+        TX_BEGIN = 0x16,
+        TX_COMMIT = 0x17,
+        TX_ROLLBACK = 0x18,
+        TX_ACTIVE = 0x19,
+        TX_EXEC = 0x1A,
+        STATS_JSON = 0x1B,
+    };
 
     enum class ApiStatus : uint8_t {
-        OK = 0x00, NOT_FOUND = 0x01, ROUTING_ERROR = 0x02, ERROR_STATUS = 0xFF,
+        OK = 0x00, NOT_FOUND = 0x01, ROUTING_ERROR = 0x02,
+        TX_NOT_FOUND = 0x03, TX_BUSY = 0x04, TX_CONFLICT = 0x05, TX_OUTCOME_UNKNOWN = 0x06,
+        TX_UNAVAILABLE = 0x07, ERROR_STATUS = 0xFF,
     };
 
     #pragma pack(push, 1)

@@ -230,12 +230,14 @@ PackedTable& cascadeUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     cascadeUpdates_.push_back(
         UpdateCascadeDef{
             &source,
-            this,
             std::string(fieldName),
             std::string(binpack::detail::memberName<TargetFieldPtr>()),
-            [](const Entity& oldTargetEntity, const Entity& newTargetEntity, void* rawSource, void* rawTarget) {
+            [](const Entity& oldTargetEntity, const Entity& newTargetEntity, void* rawSource, bool validateOnly) {
                 auto* sourceTable = static_cast<SourceTable*>(rawSource);
-                (void)rawTarget;
+                constexpr bool movesPrimaryKey = sameMemberPointer<RefFieldPtr, SourcePrimaryKeyPtr>();
+                constexpr bool integerKeys = std::is_integral_v<ComparableField> && std::is_integral_v<ComparableTargetField>;
+                constexpr bool mixedIntegers = integerKeys && !std::is_same_v<ComparableField, ComparableTargetField>;
+                if (validateOnly && !movesPrimaryKey && !mixedIntegers) { return; }
                 const auto oldTargetValue = [&]() -> ComparableTargetField {
                     return foreignKeyComparable(oldTargetEntity.*TargetFieldPtr);
                 }();
@@ -244,19 +246,47 @@ PackedTable& cascadeUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
                 }();
                 if (oldTargetValue == newTargetValue) { return; }
 
+                bool fitsSource = true;
+                if constexpr (mixedIntegers) { fitsSource = query::integerFits<ComparableField>(newTargetValue); }
+                if (validateOnly && !movesPrimaryKey && fitsSource) { return; }
+
                 std::vector<typename SourceTable::PK> updateKeys;
-                auto scan = sourceTable->scanAll();
-                while (scan.hasNext()) {
-                    auto entry = scan.next();
-                    const auto& fieldValue = entry.value.*RefFieldPtr;
-                    if (!foreignKeyHasValue(fieldValue)) { continue; }
-                    if (foreignKeyComparable(fieldValue) == oldTargetValue) { updateKeys.push_back(entry.id); }
+                if constexpr (movesPrimaryKey && integerKeys) {
+                    if (!query::integerFits<ComparableField>(oldTargetValue)) { return; }
+                    const auto key = static_cast<ComparableField>(oldTargetValue);
+                    if (sourceTable->exists(key)) { updateKeys.push_back(key); }
+                }
+                else {
+                    auto scan = sourceTable->scanAll();
+                    while (scan.hasNext()) {
+                        auto entry = scan.next();
+                        const auto& field = entry.value.*RefFieldPtr;
+                        if (foreignKeyHasValue(field) && query::valueEq(foreignKeyComparable(field), oldTargetValue)) {
+                            updateKeys.push_back(std::move(entry.id));
+                        }
+                    }
+                }
+
+                if (updateKeys.empty()) { return; }
+                if (!fitsSource) { throw std::runtime_error("AkkaraDB foreign key: cascade value is out of range"); }
+                if (validateOnly) {
+                    if constexpr (movesPrimaryKey) {
+                        auto newKey = updateKeys.front();
+                        newKey = newTargetEntity.*TargetFieldPtr;
+                        if (updateKeys.size() > 1 || sourceTable->exists(newKey)) {
+                            throw std::runtime_error("AkkaraDB foreign key: cascade destination primary key already exists");
+                        }
+                    }
+                    return;
                 }
                 for (const auto& key : updateKeys) {
                     auto entity = sourceTable->get(key);
                     if (!entity) { continue; }
                     (*entity).*RefFieldPtr = newTargetEntity.*TargetFieldPtr;
-                    sourceTable->put(*entity);
+                    if constexpr (movesPrimaryKey) {
+                        sourceTable->updatePrimaryKey(key, *entity);
+                    }
+                    else { sourceTable->put(*entity); }
                 }
             }
         }
@@ -401,9 +431,9 @@ void runSetNullDeletes(const Entity& entity) {
     for (const auto& setNullDelete : setNullDeletes_) { setNullDelete.setNullDelete(entity, setNullDelete.source, setNullDelete.target); }
 }
 
-void runCascadeUpdates(const Entity& oldEntity, const Entity& newEntity) {
+void runCascadeUpdates(const Entity& oldEntity, const Entity& newEntity, bool validateOnly = false) {
     for (const auto& cascadeUpdate : cascadeUpdates_) {
-        cascadeUpdate.cascadeUpdate(oldEntity, newEntity, cascadeUpdate.source, cascadeUpdate.target);
+        cascadeUpdate.cascadeUpdate(oldEntity, newEntity, cascadeUpdate.source, validateOnly);
     }
 }
 

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -243,13 +245,76 @@ namespace {
         log->close();
         require(fs::file_size(path) == validBytes, "missing tail recovery must truncate interrupted bytes");
     }
+
+    [[nodiscard]] vlog::VersionLogOptions postSyncOptions(std::string_view mode) {
+        auto options = serialSyncOptions();
+        if (mode == "async") { options.syncMode = vlog::VLogSyncMode::ASYNC; }
+        else if (mode == "batched") { options.syncMode = vlog::VLogSyncMode::BATCHED_SYNC; }
+        else { require(mode == "sync", "unknown crash-writer sync mode"); }
+        options.groupMicros = 0;
+        options.segmentBytes = 0;
+        return options;
+    }
+
+    [[noreturn]] void runPostSyncCrashWriter(const fs::path& path, std::string_view mode) {
+        auto log = vlog::VersionLog::create(path, postSyncOptions(mode));
+        log->append(bytes("crash-key"), 1, 0, 0, 0, bytes("old"));
+        log->forceSync();
+        log->append(bytes("crash-key"), 2, 0, 0, 0, bytes("new"));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (log->snapshot().indexedKeys != 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        require(log->snapshot().indexedKeys == 0, "crash writer must finish the queued append before exiting");
+        // Bypass VersionLog::close(), which would otherwise repair a stale tail.
+        std::_Exit(86);
+    }
+
+    [[nodiscard]] std::string quoteArgument(const fs::path& path) {
+        #ifdef _WIN32
+        return "\"" + path.string() + "\"";
+        #else
+        std::string quoted{"'"};
+        for (const char ch : path.string()) { quoted += ch == '\'' ? "'\\''" : std::string(1, ch); }
+        return quoted + "'";
+        #endif
+    }
+
+    void verifyPostSyncCrashRecovery(const fs::path& executable, const fs::path& dir) {
+        for (const std::string_view mode : {"sync", "batched", "async"}) {
+            const auto path = dir / (std::string{mode} + "-after-force-sync.akvlog");
+            std::string command = quoteArgument(executable) + " --post-sync-crash-writer " +
+                std::string{mode} + " " + quoteArgument(path);
+            #ifdef _WIN32
+            command = "\"" + command + "\"";
+            constexpr int expectedStatus = 86;
+            #else
+            constexpr int expectedStatus = 86 << 8;
+            #endif
+            require(std::system(command.c_str()) == expectedStatus, "post-sync crash-writer subprocess failed");
+
+            auto log = vlog::VersionLog::create(path, postSyncOptions(mode));
+            const uint64_t expectedSeq = mode == "async" ? 1 : 2;
+            const auto observed = log->getAt(bytes("crash-key"), 2);
+            require(observed.has_value() && observed->seq == expectedSeq &&
+                        std::ranges::equal(observed->value, bytes(mode == "async" ? "old" : "new")),
+                    "recovery must preserve synced appends after forceSync and discard unsynced ASYNC appends");
+            require(akk_test::collectHistory(log->history(bytes("crash-key"))).size() == expectedSeq,
+                    "post-sync crash recovery must expose exactly the durable history");
+            log->close();
+        }
+    }
 }
 
-int main() {
+int main(int argc, char** argv) {
     akkaradb::test::installMsvcTestErrorHandlers();
 
     try {
+        if (argc == 4 && std::string_view{argv[1]} == "--post-sync-crash-writer") {
+            runPostSyncCrashWriter(fs::path{argv[3]}, argv[2]);
+        }
         TempDir dir;
+        verifyPostSyncCrashRecovery(fs::absolute(argv[0]), dir.path());
         verifyCorruptTailFailsRecovery(dir.path());
         verifyInvalidTailBeyondSegmentFailsRecovery(dir.path());
         verifyStaleTailTempIsIgnored(dir.path());

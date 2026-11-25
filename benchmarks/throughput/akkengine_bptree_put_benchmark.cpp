@@ -133,13 +133,6 @@ namespace {
         throw std::invalid_argument("invalid --sst-compaction-mode: expected auto, background, or disabled");
     }
 
-    [[nodiscard]] AkkEngineOptions::WriteAdmissionMode writeAdmissionMode(std::string_view value) {
-        if (value == "auto") { return AkkEngineOptions::WriteAdmissionMode::AUTO; }
-        if (value == "serial") { return AkkEngineOptions::WriteAdmissionMode::SERIAL; }
-        if (value == "parallel") { return AkkEngineOptions::WriteAdmissionMode::PARALLEL; }
-        throw std::invalid_argument("invalid --write-admission: expected auto, serial, or parallel");
-    }
-
     [[nodiscard]] AkkEngineOptions::WritePolicyPreset writePolicyPreset(std::string_view value) {
         if (value == "custom") { return AkkEngineOptions::WritePolicyPreset::CUSTOM; }
         if (value == "safe") { return AkkEngineOptions::WritePolicyPreset::SAFE; }
@@ -306,7 +299,6 @@ namespace {
         AkkEngineOptions::SequenceAllocationMode sequenceAllocation,
         uint32_t sequenceRangeSize,
         uint32_t commitWindowSize,
-        AkkEngineOptions::WriteAdmissionMode writeAdmission,
         AkkEngineOptions::WritePolicyPreset writePolicy,
         AkkEngineOptions::WriteDurabilityMode writeDurability,
         AkkEngineOptions::WriteVisibilityMode writeVisibility,
@@ -333,7 +325,6 @@ namespace {
         options.runtime.forceFlushOnClose = forceFlushOnClose;
         options.runtime.forceSyncOnClose = forceSyncOnClose;
         options.runtime.writePolicy = writePolicy;
-        options.runtime.writeAdmission = writeAdmission;
         options.runtime.writeDurability = writeDurability;
         options.runtime.writeVisibility = writeVisibility;
         options.runtime.visibility.readVisibility = readVisibility;
@@ -346,7 +337,6 @@ namespace {
         options.runtime.backpressure.maxSstL0Files = maxSstL0Files;
         options.runtime.backpressure.waitMicros = backpressureWaitMicros;
         options.runtime.backpressure.timeoutMs = backpressureTimeoutMs;
-        options.runtime.relaxedConcurrentWrites = true;
         options.runtime.writerThreads = static_cast<uint32_t>(writers);
         options.wal.syncMode = syncMode;
         options.wal.execution = walExecution;
@@ -395,7 +385,6 @@ int main(int argc, char** argv) {
     const std::string sequenceAllocation = stringArg(argc, argv, "--sequence-allocation", "global-atomic");
     const uint32_t sequenceRangeSize = static_cast<uint32_t>(sizeArg(argc, argv, "--sequence-range-size", 1));
     const uint32_t commitWindowSize = static_cast<uint32_t>(sizeArg(argc, argv, "--commit-window-size", 0));
-    const std::string writeAdmission = stringArg(argc, argv, "--write-admission", "auto");
     const std::string writePolicy = stringArg(argc, argv, "--write-policy", "custom");
     const std::string writeDurability = stringArg(argc, argv, "--write-durability", "synced");
     const std::string writeVisibility = stringArg(argc, argv, "--write-visibility", "commit-order");
@@ -464,7 +453,6 @@ int main(int argc, char** argv) {
         sequenceAllocationMode(sequenceAllocation),
         sequenceRangeSize,
         commitWindowSize,
-        writeAdmissionMode(writeAdmission),
         parsedWritePolicy,
         parsedWriteDurability,
         parsedWriteVisibility,
@@ -541,7 +529,6 @@ int main(int argc, char** argv) {
     std::cout << "sequenceRangeSize = " << sequenceRangeSize << '\n';
     std::cout << "commitWindowSize = " << commitWindowSize << '\n';
     std::cout << "writePolicy = " << writePolicy << '\n';
-    std::cout << "writeAdmission = " << writeAdmission << '\n';
     std::cout << "writeDurability = " << writeDurability << '\n';
     std::cout << "writeVisibility = " << writeVisibility << '\n';
     std::cout << "readVisibility = " << readVisibility << '\n';

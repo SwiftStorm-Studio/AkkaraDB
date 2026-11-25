@@ -88,6 +88,19 @@ namespace akkaradb::engine {
         if (!beginClose()) { return; }
 
         std::exception_ptr closeFailure;
+        const auto closeStep = [&closeFailure](const auto& operation) {
+            try { operation(); }
+            catch (...) { if (!closeFailure) { closeFailure = std::current_exception(); } }
+        };
+        // A scan can hold an operation open while the client is no longer reading.
+        closeStep([&] { if (apiServer) { apiServer->close(); } });
+        waitForOperations();
+        {
+            std::lock_guard lock{commitMu};
+            if (!closeFailure) { closeFailure = sequenceFenceWriteFailure; }
+        }
+        apiServer.reset();
+
         if (rollbackRecoveryThread.joinable()) { rollbackRecoveryThread.join(); }
         if (stripeGcThread.joinable()) { stripeGcThread.join(); }
         if (queryReaper.joinable()) { queryReaper.join(); }
@@ -96,19 +109,6 @@ namespace akkaradb::engine {
         partitionQueryExecutor.reset();
         batchReadExecutor.reset();
         clearQuerySessions();
-        const auto closeStep = [&closeFailure](const auto& operation) {
-            try { operation(); }
-            catch (...) { if (!closeFailure) { closeFailure = std::current_exception(); } }
-        };
-
-        closeStep(
-            [&] {
-                if (apiServer) {
-                    apiServer->close();
-                    apiServer.reset();
-                }
-            }
-        );
         closeStep(
             [&] {
                 if (clusterRuntime) {
@@ -127,14 +127,14 @@ namespace akkaradb::engine {
                     failed = static_cast<bool>(transactionFailure);
                 }
                 // Durable Raft install intent may still name this staging file.
-                resetReplicaSnapshotStagingLocked(failed && clusterConfig.usesDataConsensus());
+                resetReplicaSnapshotStagingLocked((failed || sequenceFailed()) && clusterConfig.usesDataConsensus());
             }
         );
         closeStep([&] { if (localRequestApplications) { localRequestApplications->close(); } });
         closeStep([&] { if (distributedDecisions) { distributedDecisions->close(); } });
         closeStep([&] { if (distributedCompletions) { distributedCompletions->close(); } });
-        closeStep([&] { checkpointTransactions(); });
-        closeStep([&] { if (memtable && opts.runtime.forceFlushOnClose) { memtable->forceFlush(); } });
+        closeStep([&] { if (!sequenceFailed()) { checkpointTransactions(); } });
+        closeStep([&] { if (memtable && opts.runtime.forceFlushOnClose && !sequenceFailed()) { memtable->forceFlush(); } });
         // Flush callbacks borrow SST/Manifest/WAL/Blob state. Even when active
         // tables are not flushed, or forceFlush failed, drain their queued work
         // before destroying any of those dependencies.
@@ -142,7 +142,7 @@ namespace akkaradb::engine {
         closeStep(
             [&] {
                 if (blobManager) {
-                    if (opts.blob.gcOnClose) { runBlobGcIfSafe(); }
+                    if (opts.blob.gcOnClose && !sequenceFailed()) { runBlobGcIfSafe(); }
                     blobManager->close();
                     blobManager.reset();
                 }

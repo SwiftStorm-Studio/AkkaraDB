@@ -395,12 +395,16 @@ namespace akkaradb::engine::memtable {
     }
 
     ArenaGenerator<RecordView> SkipListMemTable::iterator(ByteView startKey, ByteView endKey, uint64_t snapshotSeq) const {
+        constexpr size_t defaultScanArenaInitialBlockSize = 4 * 1024;
+        const size_t initialBlockSize = generatorArenaInitialBlockSize_ == 0
+                                            ? defaultScanArenaInitialBlockSize
+                                            : generatorArenaInitialBlockSize_;
         const std::span<const uint8_t> start = asU8(startKey);
         const std::span<const uint8_t> end = asU8(endKey);
         const bool frozen = frozen_.load(std::memory_order_acquire);
         if (start.empty() && end.empty()) {
             return ArenaGenerator<RecordView>::withOwnedArena(
-                generatorArenaInitialBlockSize_,
+                initialBlockSize,
                 generatorArenaMaxBlockSize_,
                 [this, snapshotSeq, frozen] { return iterateSnapshot(snapshotSeq, frozen); }
             );
@@ -408,7 +412,7 @@ namespace akkaradb::engine::memtable {
         std::vector<uint8_t> startOwned(start.begin(), start.end());
         std::vector<uint8_t> endOwned(end.begin(), end.end());
         return ArenaGenerator<RecordView>::withOwnedArena(
-            generatorArenaInitialBlockSize_,
+            initialBlockSize,
             generatorArenaMaxBlockSize_,
             [this, snapshotSeq, frozen, startOwned = std::move(startOwned), endOwned = std::move(endOwned)]() mutable {
                 return iterateSnapshotRange(snapshotSeq, std::move(startOwned), std::move(endOwned), frozen);

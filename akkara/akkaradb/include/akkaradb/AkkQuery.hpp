@@ -10,7 +10,15 @@
 // akkaradb/include/akkaradb/AkkQuery.hpp
 #pragma once
 
+#include <cstdint>
+
 #include "detail/query/Expr.hpp"
 #include "detail/query/Traits.hpp"
 #include "detail/query/Eval.hpp"
 #include "detail/query/Bytecode.hpp"
+
+namespace akkaradb::query {
+    enum class ScanMode : uint8_t {
+        AUTO, FORCE_INDEX, FORCE_TABLE_SCAN
+    };
+}

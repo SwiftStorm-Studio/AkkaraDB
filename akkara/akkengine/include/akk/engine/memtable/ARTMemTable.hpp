@@ -31,10 +31,11 @@ namespace akkaradb::engine::memtable {
         public:
             static constexpr uint8_t MAX_VERSIONS_PER_KEY = 4;
 
+            // A zero generator initial size selects 4 KiB for scans and the BufferArena default for flushes.
             explicit ARTMemTable(
                 size_t dataArenaInitialBlockSize = core::BufferArena::DEFAULT_INITIAL_BLOCK_SIZE,
                 size_t dataArenaMaxBlockSize = core::BufferArena::DEFAULT_MAX_BLOCK_SIZE,
-                size_t generatorArenaInitialBlockSize = 64 * 1024,
+                size_t generatorArenaInitialBlockSize = 0,
                 size_t generatorArenaMaxBlockSize = 2 * 1024 * 1024,
                 MemTableBackendOptions backendOptions = {}
             );
@@ -141,7 +142,7 @@ namespace akkaradb::engine::memtable {
             using ChildVec = std::vector<ChildEntry>;
 
             core::BufferArena dataArena_;
-            size_t generatorArenaInitialBlockSize_{64 * 1024};
+            size_t generatorArenaInitialBlockSize_{0};
             size_t generatorArenaMaxBlockSize_{2 * 1024 * 1024};
 
             mutable std::shared_mutex treeMutex_;

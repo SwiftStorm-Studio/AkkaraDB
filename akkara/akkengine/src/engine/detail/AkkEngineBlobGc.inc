@@ -65,7 +65,7 @@ void runBlobGcIfSafe() {
     // a new file between reference capture and the orphan directory scan.
     // A flush callback must not wait for a writer that is draining it.
     std::unique_lock writer{writeMu, std::try_to_lock};
-    if (!writer.owns_lock() || !canRunBlobGc()) { return; }
+    if (!writer.owns_lock() || sequenceFailed() || !canRunBlobGc()) { return; }
     const auto live = collectReferencedBlobIds();
     blobManager->scanOrphans([&live](uint64_t blobId) { return live.contains(blobId); });
 }

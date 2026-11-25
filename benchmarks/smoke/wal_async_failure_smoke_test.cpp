@@ -14,6 +14,7 @@
 #include "akk/engine/wal/WalRecovery.hpp"
 #include "akk/engine/wal/WalWriter.hpp"
 #include "akk/engine/wal/WalFraming.hpp"
+#include "akk/core/record/KeyFingerprint.hpp"
 #include "akk/cpu/CRC32C.hpp"
 
 #include <cstdint>
@@ -23,8 +24,10 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -43,6 +46,10 @@ namespace {
 
     [[nodiscard]] std::span<const uint8_t> bytes(const std::vector<uint8_t>& value) noexcept {
         return {value.data(), value.size()};
+    }
+
+    [[nodiscard]] std::span<const uint8_t> bytes(std::string_view value) noexcept {
+        return {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
     }
 
     [[nodiscard]] fs::path findSingleWalSegment(const fs::path& dir) {
@@ -272,24 +279,37 @@ namespace {
         }
     }
 
-    void testLegacyWalRequiresRecreation() {
-        const fs::path dir = fs::temp_directory_path() / "akkaradb_wal_legacy_header_smoke";
-        std::error_code ec; fs::remove_all(dir, ec); fs::create_directories(dir);
-        auto header = wal::WalSegmentHeader::build(0, 0, 0); header.version = 1; header.headerSize = 48; header.crc32c = 0;
-        std::array<uint8_t, wal::WalSegmentHeader::SIZE> bytes{}; header.serialize(bytes.data());
-        const auto crc = akkaradb::cpu::CRC32C(reinterpret_cast<const std::byte*>(bytes.data()), 48);
-        for (unsigned n = 0; n < 4; ++n) { bytes[36 + n] = static_cast<uint8_t>(crc >> (8 * n)); }
-        const auto path = dir / "0000_0000000000000000.akwal";
-        { std::ofstream output{path, std::ios::binary}; output.write(reinterpret_cast<const char*>(bytes.data()), 48); }
-        bool rejected = false;
-        try { (void)wal::WalRecovery::recover({.walDir = dir}, [](const auto&) {}); }
-        catch (const std::runtime_error& error) { rejected = std::string_view{error.what()}.find("incompatible v1") != std::string_view::npos; }
-        require(rejected, "legacy WAL was silently accepted");
-        rejected = false;
-        try { (void)wal::WalWriter::create(dir, {.execution = wal::WalExecutionMode::INLINE, .shardCount = 1}); }
-        catch (const std::runtime_error&) { rejected = true; }
-        require(rejected && fs::file_size(path) == 48, "legacy WAL writer did not preserve the original file");
-        fs::remove_all(dir, ec);
+    void testWalRejectsUnsupportedFormat() {
+        const fs::path dir = fs::temp_directory_path() / "akkaradb_wal_unsupported_format_smoke";
+        fs::remove_all(dir);
+        for (const bool wrongSize : {false, true}) {
+            { auto writer = wal::WalWriter::create(dir, {.shardCount = 1}); writer->close(); }
+            const auto path = findSingleWalSegment(dir);
+            std::array<uint8_t, wal::WalSegmentHeader::SIZE> stored{};
+            { std::ifstream input{path, std::ios::binary}; input.read(reinterpret_cast<char*>(stored.data()), stored.size()); }
+            require(stored[40] == 1 && stored[41] == 0 && stored[42] == 56 && stored[43] == 0,
+                "WAL writer did not emit the v1 on-disk header");
+            auto header = wal::WalSegmentHeader::build(0, 0, 0);
+            if (wrongSize) { header.headerSize = 48; }
+            else { header.version = 2; }
+            header.crc32c = 0;
+            std::array<uint8_t, wal::WalSegmentHeader::SIZE> bytes{}; header.serialize(bytes.data());
+            header.crc32c = akkaradb::cpu::CRC32C(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
+            header.serialize(bytes.data());
+            { std::ofstream output{path, std::ios::binary}; output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
+            const auto rejectsFormat = [&](auto&& operation) {
+                bool rejected = false;
+                try { operation(); }
+                catch (const std::runtime_error& error) { rejected = std::string_view{error.what()}.find("unsupported segment format") != std::string_view::npos; }
+                require(rejected, "unsupported WAL format was silently accepted");
+            };
+            rejectsFormat([&] { (void)wal::WalRecovery::recover({.walDir = dir}, [](const auto&) {}); });
+            rejectsFormat([&] { (void)wal::WalWriter::create(dir, {.shardCount = 1}); });
+            std::array<uint8_t, wal::WalSegmentHeader::SIZE> preserved{};
+            { std::ifstream input{path, std::ios::binary}; input.read(reinterpret_cast<char*>(preserved.data()), preserved.size()); }
+            require(preserved == bytes && fs::file_size(path) == bytes.size(), "unsupported WAL format was modified");
+            fs::remove_all(dir);
+        }
     }
 
     void testWriterTruncatesCorruptTailBeforeAppending() {
@@ -454,15 +474,28 @@ namespace {
         clearWalFailureInjection();
         fs::remove_all(dir, ec);
     }
+#include "detail/wal_recovery_regressions.inc"
+#include "detail/wal_generation_regressions.inc"
 }
 
-int main() {
+int main(int argc, char** argv) {
     akkaradb::test::installMsvcTestErrorHandlers();
     try {
+        if (argc == 4 && std::string_view{argv[1]} == "--wal-generation-crash") {
+            return runWalGenerationCrashChild(argv[2], argv[3]);
+        }
+        if (argc != 1) { throw std::invalid_argument("unexpected WAL test arguments"); }
         testAsyncRotationFailurePoisonsWriter();
         testRecoveryStopsAfterCorruptSegmentWithinShard();
+        testRecoveryStopsAfterInvalidSegmentHeader();
+        testSnapshotRecoveryPreservesWalOrder();
+        testWalShardGenerations();
+        testWalGenerationMetadataFailures();
+        testWalCorruptionFencesLaterGenerations();
+        testEngineWalShardChanges();
+        testWalGenerationCrashRecovery(fs::absolute(argv[0]));
         testRecoveryChecksPublishedRecordBoundary();
-        testLegacyWalRequiresRecreation();
+        testWalRejectsUnsupportedFormat();
         testWriterTruncatesCorruptTailBeforeAppending();
         testForceSyncSkipsCleanShards();
         testEnginePropagatesAsyncWalFailure();

@@ -11,6 +11,18 @@
 #include "detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
+    server::detail::ApiTransactions& server::detail::ApiEngineAccess::transactions(AkkEngine& engine) noexcept {
+        return engine.impl_->apiTransactions;
+    }
+
+    server::detail::ApiTransactions::Id server::detail::ApiEngineAccess::begin(AkkEngine& engine, TransactionOptions options) {
+        if (engine.impl_->opts.components.clusterEnabled) {
+            throw TransactionError{TransactionErrorCode::UNAVAILABLE, "API transactions require a standalone engine"};
+        }
+        auto transaction = engine.begin(options);
+        return engine.impl_->apiTransactions.insert(std::move(transaction), engine.impl_->opts.transactions.maxLifetimeMs);
+    }
+
     #include "detail/AkkTransaction.inc"
 
     AkkEngine::Transaction AkkEngine::Impl::begin(TransactionOptions options) {

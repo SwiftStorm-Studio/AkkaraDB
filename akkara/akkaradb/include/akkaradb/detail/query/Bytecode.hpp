@@ -125,7 +125,8 @@ namespace akkaradb::query::bytecode {
     inline constexpr uint8_t customOpcodeMaxArity = 16;
 
     enum class PlanHintOp : uint8_t {
-        Eq, Lt, Le, Gt, Ge, StartsWith
+        Eq, Lt, Le, Gt, Ge, StartsWith,
+        RequiredEq // The equality is the whole predicate or a required AND term.
     };
 
     struct PlanHint {
@@ -652,7 +653,7 @@ namespace akkaradb::query::bytecode {
     }
 
     [[nodiscard]] inline int planHintScore(PlanHintOp op) noexcept {
-        if (op == PlanHintOp::Eq) { return 100; }
+        if (op == PlanHintOp::Eq || op == PlanHintOp::RequiredEq) { return 100; }
         if (op == PlanHintOp::StartsWith) { return 95; }
         return 80;
     }

@@ -44,9 +44,9 @@ struct StorageState {
 
 class OperationGuard {
     public:
-        explicit OperationGuard(Impl& owner, bool rejectClosed = true)
+        explicit OperationGuard(Impl& owner, bool rejectClosed = true, bool allowFailed = false)
             : owner_{&owner} {
-            if (!owner_->tryBeginOperation()) {
+            if (!owner_->tryBeginOperation(allowFailed)) {
                 if (rejectClosed) { throw std::runtime_error("AkkEngine: engine is closed"); }
                 return;
             }
@@ -79,13 +79,14 @@ explicit Impl(AkkEngineOptions optionsIn)
       walWriter{&storage->walWriter},
       blobManager{&storage->blobManager},
       versionLog{&storage->versionLog},
-      keySequenceOrderMu{
-          opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE
-              ? std::make_unique<std::array<std::mutex, KEY_SEQUENCE_ORDER_STRIPES>>()
+      keyWriteStripes{
+          !opts.components.clusterEnabled &&
+          (opts.components.blobEnabled || opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE)
+              ? std::make_unique<std::array<std::mutex, KEY_WRITE_STRIPES>>()
               : nullptr
       } { if (opts.components.clusterEnabled) { cluster::detail::ensureNodeResourceBudget(opts.cluster.runtime); } }
 
-static constexpr size_t KEY_SEQUENCE_ORDER_STRIPES = 256;
+static constexpr size_t KEY_WRITE_STRIPES = 256;
 
 AkkEngineOptions opts;
 const bool writeBackpressureEnabled;
@@ -147,12 +148,13 @@ std::mutex sstCheckpointMu;
 uint64_t sstCheckpointSeq = 0;
 std::mutex partitionSnapshotMu;
 mutable std::shared_mutex mutationEpochMu;
-std::unique_ptr<std::array<std::mutex, KEY_SEQUENCE_ORDER_STRIPES>> keySequenceOrderMu;
+std::unique_ptr<std::array<std::mutex, KEY_WRITE_STRIPES>> keyWriteStripes;
 mutable std::shared_mutex storageMu;
 mutable std::mutex lifecycleMu;
 std::condition_variable lifecycleCv;
 static constexpr uint64_t LIFECYCLE_CLOSED = 1ULL << 63u;
-static constexpr uint64_t LIFECYCLE_OPERATION_MASK = ~LIFECYCLE_CLOSED;
+static constexpr uint64_t LIFECYCLE_SEQUENCE_FAILED = 1ULL << 62u;
+static constexpr uint64_t LIFECYCLE_OPERATION_MASK = ~(LIFECYCLE_CLOSED | LIFECYCLE_SEQUENCE_FAILED);
 std::atomic<uint64_t> lifecycleState{0};
 bool closing{false};
 std::atomic<uint64_t> putsTotal{0};
@@ -172,17 +174,16 @@ mutable std::atomic<uint64_t> backpressureSstStalls{0};
 mutable std::atomic<uint64_t> backpressureWaitMicrosTotal{0};
 mutable std::atomic<uint64_t> backpressureWaitMicrosMax{0};
 std::atomic<uint64_t> committedSeq{0};
+const uint64_t abortWriteTestSeq = testAbortWriteSequence();
 // Static PARTITIONED replication excludes allocator gaps and read visibility.
 // Writers hold writeMu; peer handshakes sample the stored cut atomically.
 std::atomic<uint64_t> replicationStorageSeq{0};
 mutable std::mutex commitMu;
+std::exception_ptr sequenceFenceWriteFailure;
 mutable std::condition_variable commitCv;
-// A failed write after it reserved a sequence leaves a permanent
-// prefix gap. KEY_SEQUENCE reads must fail instead of waiting for
-// that gap forever.
-std::exception_ptr keySequenceFailure;
 std::vector<uint64_t> completedSeqRing;
 std::unordered_set<uint64_t> completedSeqOverflow;
+std::atomic<uint64_t> flushResolutionEvent{0};
 
 bool snapshotInProgress = false;
 uint64_t pendingSnapshotSeq = 0;

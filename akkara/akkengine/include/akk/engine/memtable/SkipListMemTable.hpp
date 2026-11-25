@@ -34,11 +34,12 @@ namespace akkaradb::engine::memtable {
 
             // The enclosing MemTable serializes put() and freeze() per shard.
             // get() and iterator() are safe concurrently with that single writer.
+            // A zero generator initial size selects 4 KiB for scans and the BufferArena default for flushes.
 
             explicit SkipListMemTable(
                 size_t dataArenaInitialBlockSize = core::BufferArena::DEFAULT_INITIAL_BLOCK_SIZE,
                 size_t dataArenaMaxBlockSize = core::BufferArena::DEFAULT_MAX_BLOCK_SIZE,
-                size_t generatorArenaInitialBlockSize = 64 * 1024,
+                size_t generatorArenaInitialBlockSize = 0,
                 size_t generatorArenaMaxBlockSize = 2 * 1024 * 1024,
                 MemTableBackendOptions backendOptions = {}
             );
@@ -121,7 +122,7 @@ namespace akkaradb::engine::memtable {
             std::atomic<size_t> entries_{0};
             std::atomic<uint8_t> currentMaxLevel_{1};
             uint64_t rngState_{0x9e3779b97f4a7c15ULL};
-            size_t generatorArenaInitialBlockSize_{64 * 1024};
+            size_t generatorArenaInitialBlockSize_{0};
             size_t generatorArenaMaxBlockSize_{2 * 1024 * 1024};
             uint16_t maxVersionsPerKey_{DEFAULT_MAX_VERSIONS_PER_KEY};
 

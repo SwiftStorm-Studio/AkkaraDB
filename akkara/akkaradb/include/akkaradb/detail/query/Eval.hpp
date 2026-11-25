@@ -13,6 +13,7 @@
 #include "Traits.hpp"
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -108,14 +109,26 @@ namespace akkaradb {
 
         template <typename L, typename R>
         [[nodiscard]] bool valueEq(const L& lhs, const R& rhs) {
-            if constexpr (std::is_integral_v<L>&& std::is_integral_v<R>) { return std::cmp_equal(lhs, rhs); }
+            if constexpr (std::is_integral_v<L>&& std::is_integral_v<R>) { return std::cmp_equal(+lhs, +rhs); }
             else { return lhs == rhs; }
         }
 
         template <typename L, typename R>
         [[nodiscard]] bool valueLt(const L& lhs, const R& rhs) {
-            if constexpr (std::is_integral_v<L>&& std::is_integral_v<R>) { return std::cmp_less(lhs, rhs); }
+            if constexpr (std::is_integral_v<L>&& std::is_integral_v<R>) { return std::cmp_less(+lhs, +rhs); }
             else { return lhs < rhs; }
+        }
+
+        template <typename To, typename From>
+        [[nodiscard]] bool integerFits(From value) {
+            static_assert(std::is_integral_v<To> && std::is_integral_v<From>);
+            return !valueLt(value, std::numeric_limits<To>::lowest()) && !valueLt(std::numeric_limits<To>::max(), value);
+        }
+
+        template <typename L, typename R>
+        [[nodiscard]] bool valueLe(const L& lhs, const R& rhs) {
+            if constexpr (!(std::is_integral_v<L> && std::is_integral_v<R>) && requires { lhs <= rhs; }) { return lhs <= rhs; }
+            else { return !valueLt(rhs, lhs); }
         }
 
         template <Op Operator, typename L, typename R, typename Entity>
@@ -125,9 +138,9 @@ namespace akkaradb {
             if constexpr (Operator == Op::EQ) { return valueEq(lhs, rhs); }
             else if constexpr (Operator == Op::NE) { return !valueEq(lhs, rhs); }
             else if constexpr (Operator == Op::GT) { return valueLt(rhs, lhs); }
-            else if constexpr (Operator == Op::GE) { return !valueLt(lhs, rhs); }
+            else if constexpr (Operator == Op::GE) { return valueLe(rhs, lhs); }
             else if constexpr (Operator == Op::LT) { return valueLt(lhs, rhs); }
-            else if constexpr (Operator == Op::LE) { return !valueLt(rhs, lhs); }
+            else if constexpr (Operator == Op::LE) { return valueLe(lhs, rhs); }
             else if constexpr (Operator == Op::IN_LIST) { return containsValue(rhs, lhs); }
             else if constexpr (Operator == Op::NOT_IN) { return !containsValue(rhs, lhs); }
             else if constexpr (Operator == Op::STARTS_WITH) { return stringStartsWith(lhs, rhs); }

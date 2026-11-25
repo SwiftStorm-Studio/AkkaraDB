@@ -17,6 +17,9 @@
 
 // akkserver/src/grpc/AkkaraGRPCServer.cpp
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
+#include "akk/engine/server/detail/ApiRollback.hpp"
+#include "akk/engine/detail/ApiTransactions.hpp"
+#include "akk/engine/server/detail/StandaloneStats.hpp"
 #include "akkaradb/grpc/AkkaraGRPCServer.hpp"
 
 #include "akk/engine/server/AkkApiTransportProvider.hpp"
@@ -58,6 +61,18 @@ namespace akkaradb::grpcapi {
                 return;
             }
             out->assign(reinterpret_cast<const char*>(value.data()), value.size());
+        }
+
+        namespace api = engine::server::detail;
+
+        void copyRollbackResult(const engine::RollbackResult& result, wire::RollbackResult* out) {
+            setBytes(out->mutable_operation_id(), result.operationId);
+            for (const auto& item : result.items) {
+                auto* wireItem = out->add_items();
+                setBytes(wireItem->mutable_key(), item.key);
+                wireItem->set_status(static_cast<wire::RollbackItemStatus>(item.status));
+                wireItem->set_message(item.message);
+            }
         }
 
         void copyStats(const engine::EngineStats& stats, wire::EngineStats* out) {
@@ -262,7 +277,7 @@ namespace akkaradb::grpcapi {
             void close() {
                 if (!running_.exchange(false, std::memory_order_acq_rel)) { return; }
                 if (server_) {
-                    server_->Shutdown();
+                    server_->Shutdown(std::chrono::system_clock::now());
                     server_->Wait();
                     server_.reset();
                 }
@@ -322,14 +337,9 @@ namespace akkaradb::grpcapi {
                         return ::grpc::Status::OK;
                     }
 
-                    ::grpc::Status Put(::grpc::ServerContext*, const wire::PutRequest* request, wire::Empty*) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            owner_.engine_.put(bytes(request->key()), bytes(request->value()));
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("put failed"); }
+                    ::grpc::Status Put(::grpc::ServerContext*, const wire::PutRequest* request, wire::Empty* response) override {
+                        RequestScope scope{owner_};
+                        return callPut(request, response, nullptr);
                     }
 
                     ::grpc::Status PutHinted(::grpc::ServerContext*, const wire::PutHintedRequest* request, wire::Empty*) override {
@@ -343,28 +353,13 @@ namespace akkaradb::grpcapi {
                     }
 
                     ::grpc::Status Get(::grpc::ServerContext*, const wire::GetRequest* request, wire::GetResponse* response) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            std::vector<uint8_t> value;
-                            if (!owner_.engine_.getInto(bytes(request->key()), value)) {
-                                owner_.recordError();
-                                return {::grpc::StatusCode::NOT_FOUND, "key not found"};
-                            }
-                            setBytes(response->mutable_value(), std::span<const uint8_t>{value.data(), value.size()});
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("get failed"); }
+                        RequestScope scope{owner_};
+                        return callGet(request, response, nullptr);
                     }
 
-                    ::grpc::Status Remove(::grpc::ServerContext*, const wire::RemoveRequest* request, wire::Empty*) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            owner_.engine_.remove(bytes(request->key()));
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("remove failed"); }
+                    ::grpc::Status Remove(::grpc::ServerContext*, const wire::RemoveRequest* request, wire::Empty* response) override {
+                        RequestScope scope{owner_};
+                        return callRemove(request, response, nullptr);
                     }
 
                     ::grpc::Status RemoveHinted(::grpc::ServerContext*, const wire::RemoveHintedRequest* request, wire::Empty*) override {
@@ -377,97 +372,24 @@ namespace akkaradb::grpcapi {
                         catch (...) { return owner_.errorStatus("remove hinted failed"); }
                     }
 
-                    ::grpc::Status Exists(
-                        ::grpc::ServerContext*,
-                        const wire::ExistsRequest* request,
-                        wire::ExistsResponse* response
-                    ) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            response->set_found(owner_.engine_.exists(bytes(request->key())));
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("exists failed"); }
+                    ::grpc::Status Exists(::grpc::ServerContext*, const wire::ExistsRequest* request, wire::ExistsResponse* response) override {
+                        RequestScope scope{owner_};
+                        return callExists(request, response, nullptr);
                     }
 
-                    ::grpc::Status Count(
-                        ::grpc::ServerContext*,
-                        const wire::CountRequest* request,
-                        wire::CountResponse* response
-                    ) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            response->set_count(
-                                static_cast<uint64_t>(owner_.engine_.count(bytes(request->start_key()), bytes(request->end_key())))
-                            );
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("count failed"); }
+                    ::grpc::Status Count(::grpc::ServerContext*, const wire::CountRequest* request, wire::CountResponse* response) override {
+                        RequestScope scope{owner_};
+                        return callCount(request, response, nullptr);
                     }
 
                     ::grpc::Status Scan(::grpc::ServerContext*, const wire::ScanRequest* request, wire::ScanResponse* response) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            core::BufferArena arena;
-                            uint32_t emitted = 0;
-                            const uint32_t limit = owner_.boundedLimit(request->limit(), owner_.maxScanItems());
-                            for (const auto& record : owner_.engine_.scan(arena, bytes(request->start_key()), bytes(request->end_key()))) {
-                                if (limit != 0 && emitted >= limit) {
-                                    response->set_truncated(true);
-                                    break;
-                                }
-                                auto* item = response->add_items();
-                                setBytes(item->mutable_key(), record.key);
-                                setBytes(item->mutable_value(), record.value);
-                                ++emitted;
-                            }
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("scan failed"); }
+                        RequestScope scope{owner_};
+                        return callScan(request, response, nullptr);
                     }
 
-                    ::grpc::Status ScanStream(
-                        ::grpc::ServerContext*,
-                        const wire::ScanRequest* request,
-                        ::grpc::ServerWriter<wire::ScanStreamFrame>* writer
-                    ) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            core::BufferArena arena;
-                            uint32_t emitted = 0;
-                            bool truncated = false;
-                            const uint32_t limit = owner_.boundedLimit(request->limit(), owner_.maxScanItems());
-                            for (const auto& record : owner_.engine_.scan(arena, bytes(request->start_key()), bytes(request->end_key()))) {
-                                if (limit != 0 && emitted >= limit) {
-                                    truncated = true;
-                                    break;
-                                }
-                                wire::ScanStreamFrame frame;
-                                auto* item = frame.mutable_item();
-                                setBytes(item->mutable_key(), record.key);
-                                setBytes(item->mutable_value(), record.value);
-                                if (!writer->Write(frame)) {
-                                    owner_.recordError();
-                                    return {::grpc::StatusCode::CANCELLED, "scan stream cancelled"};
-                                }
-                                ++emitted;
-                            }
-
-                            wire::ScanStreamFrame endFrame;
-                            auto* end = endFrame.mutable_end();
-                            end->set_emitted_count(emitted);
-                            end->set_truncated(truncated);
-                            if (!writer->Write(endFrame)) {
-                                owner_.recordError();
-                                return {::grpc::StatusCode::CANCELLED, "scan stream cancelled"};
-                            }
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("scan stream failed"); }
+                    ::grpc::Status ScanStream(::grpc::ServerContext*, const wire::ScanRequest* request, ::grpc::ServerWriter<wire::ScanStreamFrame>* writer) override {
+                        RequestScope scope{owner_};
+                        return callScanStream(request, writer, nullptr);
                     }
 
                     ::grpc::Status GetAt(::grpc::ServerContext*, const wire::GetAtRequest* request, wire::GetResponse* response) override {
@@ -578,6 +500,112 @@ namespace akkaradb::grpcapi {
                         catch (...) { return owner_.errorStatus("rollbackKey failed"); }
                     }
 
+                    ::grpc::Status BeginTransaction(::grpc::ServerContext*, const wire::BeginTransactionRequest* request,
+                        wire::TransactionHandle* response) override {
+                        RequestScope scope{owner_};
+                        try {
+                            if (request->isolation() != wire::TRANSACTION_ISOLATION_SERIALIZABLE &&
+                                request->isolation() != wire::TRANSACTION_ISOLATION_SNAPSHOT) {
+                                return owner_.invalidArgument("invalid transaction isolation");
+                            }
+                            const auto id = api::ApiEngineAccess::begin(owner_.engine_,
+                                {static_cast<engine::TransactionIsolation>(request->isolation())});
+                            setBytes(response->mutable_transaction_id(), id);
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("begin transaction failed"); }
+                    }
+
+                    ::grpc::Status ExecuteTransaction(::grpc::ServerContext*, const wire::TransactionRequest* request,
+                        wire::TransactionResponse* response) override {
+                        RequestScope scope{owner_};
+                        try {
+                            auto tx = api::ApiEngineAccess::transactions(owner_.engine_).acquire(bytes(request->transaction_id()));
+                            using Request = wire::TransactionRequest;
+                            switch (request->operation_case()) {
+                                case Request::kPut: return callPut(&request->put(), response->mutable_put(), tx.get());
+                                case Request::kGet: return callGet(&request->get(), response->mutable_get(), tx.get());
+                                case Request::kRemove: return callRemove(&request->remove(), response->mutable_remove(), tx.get());
+                                case Request::kExists: return callExists(&request->exists(), response->mutable_exists(), tx.get());
+                                case Request::kBatchGet: return callBatchGet(&request->batch_get(), response->mutable_batch_get(), tx.get());
+                                case Request::kCount: return callCount(&request->count(), response->mutable_count(), tx.get());
+                                case Request::kScan: return callScan(&request->scan(), response->mutable_scan(), tx.get());
+                                case Request::OPERATION_NOT_SET: return owner_.invalidArgument("missing transaction operation");
+                            }
+                            return owner_.invalidArgument("invalid transaction operation");
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("transaction operation failed"); }
+                    }
+
+                    ::grpc::Status ScanTransactionStream(::grpc::ServerContext*, const wire::TransactionScanRequest* request,
+                        ::grpc::ServerWriter<wire::ScanStreamFrame>* writer) override {
+                        RequestScope scope{owner_};
+                        try {
+                            if (!request->has_scan()) { return owner_.invalidArgument("missing scan request"); }
+                            auto tx = api::ApiEngineAccess::transactions(owner_.engine_).acquire(bytes(request->transaction_id()));
+                            return callScanStream(&request->scan(), writer, tx.get());
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("transaction scan failed"); }
+                    }
+
+                    ::grpc::Status CommitTransaction(::grpc::ServerContext*, const wire::TransactionHandle* request,
+                        wire::Empty*) override {
+                        return finishTransaction(*request, true);
+                    }
+
+                    ::grpc::Status RollbackTransaction(::grpc::ServerContext*, const wire::TransactionHandle* request,
+                        wire::Empty*) override {
+                        return finishTransaction(*request, false);
+                    }
+
+                    ::grpc::Status TransactionActive(::grpc::ServerContext*, const wire::TransactionHandle* request,
+                        wire::TransactionActiveResponse* response) override {
+                        RequestScope scope{owner_};
+                        try {
+                            auto tx = api::ApiEngineAccess::transactions(owner_.engine_).acquire(bytes(request->transaction_id()));
+                            response->set_active(tx->active());
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const api::TransactionError& e) {
+                            if (e.code == api::TransactionErrorCode::NOT_FOUND) {
+                                response->set_active(false);
+                                return ::grpc::Status::OK;
+                            }
+                            return owner_.errorStatus(e);
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("transaction status failed"); }
+                    }
+
+                    ::grpc::Status RollbackToDetailed(::grpc::ServerContext*, const wire::RollbackToDetailedRequest* request,
+                        wire::RollbackResult* response) override {
+                        RequestScope scope{owner_};
+                        try {
+                            const auto options = api::parseRollbackOptions(
+                                static_cast<uint64_t>(request->options().execution()), static_cast<uint64_t>(request->options().conflict()));
+                            copyRollbackResult(owner_.engine_.rollbackTo(request->target_seq(), options), response);
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("rollbackTo failed"); }
+                    }
+
+                    ::grpc::Status RollbackKeyDetailed(::grpc::ServerContext*, const wire::RollbackKeyDetailedRequest* request,
+                        wire::RollbackResult* response) override {
+                        RequestScope scope{owner_};
+                        try {
+                            const auto options = api::parseRollbackOptions(
+                                static_cast<uint64_t>(request->options().execution()), static_cast<uint64_t>(request->options().conflict()));
+                            copyRollbackResult(owner_.engine_.rollbackKey(bytes(request->key()), request->target_seq(), options), response);
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("rollbackKey failed"); }
+                    }
+
                     ::grpc::Status BatchPut(::grpc::ServerContext*, const wire::BatchPutRequest* request, wire::Empty*) override {
                         RequestScope requestScope{owner_};
                         try {
@@ -595,35 +623,9 @@ namespace akkaradb::grpcapi {
                         catch (...) { return owner_.errorStatus("batch put failed"); }
                     }
 
-                    ::grpc::Status BatchGet(
-                        ::grpc::ServerContext*,
-                        const wire::BatchGetRequest* request,
-                        wire::BatchGetResponse* response
-                    ) override {
-                        RequestScope requestScope{owner_};
-                        try {
-                            if (static_cast<uint32_t>(request->keys_size()) > owner_.maxBatchItems()) {
-                                return owner_.invalidArgument("too many batch get items");
-                            }
-                            std::vector<std::span<const uint8_t>> keys;
-                            keys.reserve(static_cast<size_t>(request->keys_size()));
-                            for (const auto& key : request->keys()) { keys.push_back(bytes(key)); }
-
-                            const auto values = owner_.engine_.getBatch(
-                                std::span<const std::span<const uint8_t>>{keys.data(), keys.size()}
-                            );
-                            for (const auto& value : values) {
-                                auto* item = response->add_items();
-                                item->set_status(value.found ? wire::ITEM_STATUS_OK : wire::ITEM_STATUS_NOT_FOUND);
-                                if (value.found) {
-                                    setBytes(item->mutable_value(), std::span<const uint8_t>{value.value.data(), value.value.size()});
-                                }
-                            }
-                            owner_.batchGetItemsTotal_.fetch_add(keys.size(), std::memory_order_relaxed);
-                            return ::grpc::Status::OK;
-                        }
-                        catch (const std::exception& e) { return owner_.errorStatus(e); }
-                        catch (...) { return owner_.errorStatus("batch get failed"); }
+                    ::grpc::Status BatchGet(::grpc::ServerContext*, const wire::BatchGetRequest* request, wire::BatchGetResponse* response) override {
+                        RequestScope scope{owner_};
+                        return callBatchGet(request, response, nullptr);
                     }
 
                     ::grpc::Status ForceSync(::grpc::ServerContext*, const wire::Empty*, wire::Empty*) override {
@@ -656,10 +658,12 @@ namespace akkaradb::grpcapi {
                         catch (...) { return owner_.errorStatus("run blob gc failed"); }
                     }
 
-                    ::grpc::Status Stats(::grpc::ServerContext*, const wire::StatsRequest*, wire::StatsResponse* response) override {
+                    ::grpc::Status Stats(::grpc::ServerContext*, const wire::StatsRequest* request, wire::StatsResponse* response) override {
                         RequestScope requestScope{owner_};
                         try {
-                            copyStats(owner_.engine_.stats(), response->mutable_engine());
+                            const auto stats = owner_.engine_.stats();
+                            copyStats(stats, response->mutable_engine());
+                            if (request->include_standalone_json()) { response->set_standalone_json(api::standaloneStatsJson(stats)); }
                             return ::grpc::Status::OK;
                         }
                         catch (const std::exception& e) { return owner_.errorStatus(e); }
@@ -667,6 +671,170 @@ namespace akkaradb::grpcapi {
                     }
 
                 private:
+                    ::grpc::Status callPut(const wire::PutRequest* request, wire::Empty*,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            if (tx) { tx->put(bytes(request->key()), bytes(request->value())); }
+                            else { owner_.engine_.put(bytes(request->key()), bytes(request->value())); }
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("put failed"); }
+                    }
+
+                    ::grpc::Status callGet(const wire::GetRequest* request, wire::GetResponse* response,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            std::vector<uint8_t> value;
+                            bool found = false;
+                            if (tx) {
+                                if (auto result = tx->get(bytes(request->key()))) { value = std::move(*result); found = true; }
+                            }
+                            else { found = owner_.engine_.getInto(bytes(request->key()), value); }
+                            if (!found) {
+                                owner_.recordError();
+                                return {::grpc::StatusCode::NOT_FOUND, "key not found"};
+                            }
+                            setBytes(response->mutable_value(), std::span<const uint8_t>{value.data(), value.size()});
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("get failed"); }
+                    }
+
+                    ::grpc::Status callRemove(const wire::RemoveRequest* request, wire::Empty*,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            if (tx) { tx->remove(bytes(request->key())); }
+                            else { owner_.engine_.remove(bytes(request->key())); }
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("remove failed"); }
+                    }
+
+                    ::grpc::Status callExists(const wire::ExistsRequest* request, wire::ExistsResponse* response,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            const auto key = bytes(request->key());
+                            response->set_found(tx ? tx->exists(key) : owner_.engine_.exists(key));
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("exists failed"); }
+                    }
+
+                    ::grpc::Status callCount(const wire::CountRequest* request, wire::CountResponse* response,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            const auto start = bytes(request->start_key()), end = bytes(request->end_key());
+                            response->set_count(static_cast<uint64_t>(tx ? tx->count(start, end) : owner_.engine_.count(start, end)));
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("count failed"); }
+                    }
+
+                    ::grpc::Status callScan(const wire::ScanRequest* request, wire::ScanResponse* response,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            core::BufferArena arena;
+                            uint32_t emitted = 0;
+                            const uint32_t limit = owner_.boundedLimit(request->limit(), owner_.maxScanItems());
+                            const auto start = bytes(request->start_key()), end = bytes(request->end_key());
+                            auto records = tx ? tx->scan(arena, start, end) : owner_.engine_.scan(arena, start, end);
+                            for (const auto& record : records) {
+                                if (limit != 0 && emitted >= limit) {
+                                    response->set_truncated(true);
+                                    break;
+                                }
+                                auto* item = response->add_items();
+                                setBytes(item->mutable_key(), record.key);
+                                setBytes(item->mutable_value(), record.value);
+                                ++emitted;
+                            }
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("scan failed"); }
+                    }
+
+                    ::grpc::Status callScanStream(const wire::ScanRequest* request, ::grpc::ServerWriter<wire::ScanStreamFrame>* writer,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            core::BufferArena arena;
+                            uint32_t emitted = 0;
+                            bool truncated = false;
+                            const uint32_t limit = owner_.boundedLimit(request->limit(), owner_.maxScanItems());
+                            const auto start = bytes(request->start_key()), end = bytes(request->end_key());
+                            auto records = tx ? tx->scan(arena, start, end) : owner_.engine_.scan(arena, start, end);
+                            for (const auto& record : records) {
+                                if (limit != 0 && emitted >= limit) {
+                                    truncated = true;
+                                    break;
+                                }
+                                wire::ScanStreamFrame frame;
+                                auto* item = frame.mutable_item();
+                                setBytes(item->mutable_key(), record.key);
+                                setBytes(item->mutable_value(), record.value);
+                                if (!writer->Write(frame)) {
+                                    owner_.recordError();
+                                    return {::grpc::StatusCode::CANCELLED, "scan stream cancelled"};
+                                }
+                                ++emitted;
+                            }
+
+                            wire::ScanStreamFrame endFrame;
+                            auto* summary = endFrame.mutable_end();
+                            summary->set_emitted_count(emitted);
+                            summary->set_truncated(truncated);
+                            if (!writer->Write(endFrame)) {
+                                owner_.recordError();
+                                return {::grpc::StatusCode::CANCELLED, "scan stream cancelled"};
+                            }
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("scan stream failed"); }
+                    }
+
+                    ::grpc::Status callBatchGet(const wire::BatchGetRequest* request, wire::BatchGetResponse* response,
+                        engine::AkkEngine::Transaction* tx) {
+                        try {
+                            if (static_cast<uint32_t>(request->keys_size()) > owner_.maxBatchItems()) {
+                                return owner_.invalidArgument("too many batch get items");
+                            }
+                            std::vector<std::span<const uint8_t>> keys;
+                            keys.reserve(static_cast<size_t>(request->keys_size()));
+                            for (const auto& key : request->keys()) { keys.push_back(bytes(key)); }
+
+                            const auto values = tx ? tx->getBatch(keys) : owner_.engine_.getBatch(keys);
+                            for (const auto& value : values) {
+                                auto* item = response->add_items();
+                                item->set_status(value.found ? wire::ITEM_STATUS_OK : wire::ITEM_STATUS_NOT_FOUND);
+                                if (value.found) {
+                                    setBytes(item->mutable_value(), std::span<const uint8_t>{value.value.data(), value.value.size()});
+                                }
+                            }
+                            owner_.batchGetItemsTotal_.fetch_add(keys.size(), std::memory_order_relaxed);
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("batch get failed"); }
+                    }
+
+                    ::grpc::Status finishTransaction(const wire::TransactionHandle& request, bool commit) {
+                        RequestScope scope{owner_};
+                        try {
+                            auto tx = api::ApiEngineAccess::transactions(owner_.engine_).acquire(bytes(request.transaction_id()));
+                            if (commit) { tx->end(); }
+                            else { tx->rollback(); }
+                            return ::grpc::Status::OK;
+                        }
+                        catch (const std::exception& e) { return owner_.errorStatus(e); }
+                        catch (...) { return owner_.errorStatus("finish transaction failed"); }
+                    }
+
                     Impl& owner_;
             };
 
@@ -744,6 +912,27 @@ namespace akkaradb::grpcapi {
                 return {::grpc::StatusCode::INTERNAL, std::move(message)};
             }
             [[nodiscard]] ::grpc::Status errorStatus(const std::exception& error) {
+                using Status = ::grpc::StatusCode;
+                using Code = api::TransactionErrorCode;
+                if (const auto* transaction = dynamic_cast<const api::TransactionError*>(&error)) {
+                    recordError();
+                    const auto code = transaction->code == Code::NOT_FOUND ? Status::NOT_FOUND :
+                        transaction->code == Code::INVALID_ID ? Status::INVALID_ARGUMENT : Status::FAILED_PRECONDITION;
+                    return {code, error.what()};
+                }
+                if (dynamic_cast<const engine::TransactionConflict*>(&error)) {
+                    recordError();
+                    return {Status::ABORTED, error.what()};
+                }
+                if (dynamic_cast<const engine::TransactionSnapshotUnavailable*>(&error)) {
+                    recordError();
+                    return {Status::RESOURCE_EXHAUSTED, error.what()};
+                }
+                if (dynamic_cast<const engine::TransactionOutcomeUnknown*>(&error)) {
+                    recordError();
+                    return {Status::UNKNOWN, error.what()};
+                }
+                if (dynamic_cast<const std::invalid_argument*>(&error)) { return invalidArgument(error.what()); }
                 if (const auto* routing = dynamic_cast<const engine::cluster::ClusterRoutingError*>(&error)) {
                     recordError();
                     // UNKNOWN deliberately avoids UNAVAILABLE's common automatic
@@ -794,13 +983,6 @@ namespace {
         akkaradb::grpcapi::AkkaraGRPCServerOptions grpcOptions;
         grpcOptions.bindHost = options.bindHost;
         grpcOptions.port = options.grpcPort;
-        grpcOptions.maxReceiveMessageBytes = static_cast<int>(options.tcpMaxPendingResponseBytes == 0
-                                                                  ? 64ULL * 1024ULL * 1024ULL
-                                                                  : std::min<uint64_t>(
-                                                                      options.tcpMaxPendingResponseBytes,
-                                                                      static_cast<uint64_t>(std::numeric_limits<int>::max())
-                                                                  ));
-        grpcOptions.maxSendMessageBytes = grpcOptions.maxReceiveMessageBytes;
         grpcOptions.workerThreads = options.grpcWorkerThreads;
         grpcOptions.completionQueues = options.grpcCompletionQueues;
         grpcOptions.minPollers = options.grpcMinPollers;

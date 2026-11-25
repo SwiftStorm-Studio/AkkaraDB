@@ -69,10 +69,15 @@ namespace akkaradb::engine::vlog {
     VersionLog::VersionLog() = default;
 
     std::unique_ptr<VersionLog> VersionLog::create(std::filesystem::path logPath, VersionLogOptions opts) {
+        return createImpl(std::move(logPath), std::move(opts), false);
+    }
+
+    std::unique_ptr<VersionLog> VersionLog::createImpl(std::filesystem::path logPath, VersionLogOptions opts, bool engineOwned) {
         if (logPath.empty()) { throw std::invalid_argument("VersionLog: logPath is required"); }
         auto impl = std::make_unique<Impl>();
         impl->logPath_ = std::move(logPath);
         impl->opts_ = std::move(opts);
+        impl->engineOwned_ = engineOwned;
         impl->validateOptions();
 
         auto log = std::unique_ptr < VersionLog > (new VersionLog{});
@@ -174,11 +179,11 @@ namespace akkaradb::engine::vlog {
         forceSync();
         std::lock_guard retentionLock{impl_->retentionMu_};
         const auto segments = impl_->segmentSnapshot();
-        const uint64_t visible = impl_->visibleSeq();
+        auto visibility = impl_->captureVisibility();
         auto pins = impl_->snapshotPins_;
         pins->fetch_add(1, std::memory_order_acq_rel);
         const std::shared_ptr<void> pin{pins.get(), [pins](void*) { pins->fetch_sub(1, std::memory_order_acq_rel); }};
-        return [impl = impl_, segments, visible, pin](const RecordVisitor& visitor) {
+        return [impl = impl_, segments, visibility = std::move(visibility), pin](const RecordVisitor& visitor) {
             struct Cancelled {};
             try {
                 for (const auto& segment : segments) {
@@ -187,7 +192,7 @@ namespace akkaradb::engine::vlog {
                     const std::unique_ptr<FILE, decltype(&std::fclose)> reader{file, &std::fclose};
                     (void)impl->scanFile(file, segment.path, false, false, false,
                         [&](std::string_view key, const AkvlogV1EntryHeader& header, std::span<const uint8_t> value) {
-                            if (header.seq > visible) { return; }
+                            if (!visibility.contains(header.seq)) { return; }
                             VersionEntry entry;
                             entry.seq = header.seq; entry.sourceNodeId = header.sourceNodeId;
                             entry.timestampNs = header.timestampNs; entry.flags = header.flags;
@@ -238,7 +243,7 @@ namespace akkaradb::engine::vlog {
                 catch (const Impl::IndexUnavailable&) {}
             }
             bool found = false;
-            (void)impl_->scanSegment(segment.path, false, [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, auto) {
+            (void)impl_->scanPublishedSegment(segment, [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, auto) {
                 if (entryKey == keyView && header.seq == seq && header.sourceNodeId == source && header.timestampNs == timestamp &&
                     (header.flags & ~uint8_t{2}) == (flags & ~uint8_t{2})) { found = true; }
             });
@@ -248,9 +253,21 @@ namespace akkaradb::engine::vlog {
     }
 
     void VersionLog::markCommitted(uint64_t seq) {
+        markCommitted(seq, nullptr, nullptr);
+    }
+
+    void VersionLog::markCommitted(uint64_t seq, void (*publishEngine)(void*), void* context) {
         if (impl_) {
             impl_->waitForRecovery();
-            impl_->markCommitted(seq);
+            impl_->markResolvedRange(seq, seq, publishEngine, context);
+        }
+    }
+
+    void VersionLog::markAbortedRange(uint64_t first, uint64_t last) {
+        if (first > last) { throw std::invalid_argument("VersionLog: invalid aborted sequence range"); }
+        if (impl_) {
+            impl_->waitForRecovery();
+            impl_->markResolvedRange(first, last);
         }
     }
 
@@ -261,14 +278,16 @@ namespace akkaradb::engine::vlog {
 
         impl_->waitForRecovery();
         impl_->checkAsyncError();
-        const uint64_t visibleSeq = std::min(atSeq, impl_->visibleSeq());
+        const auto visibility = impl_->captureVisibility();
+        const uint64_t visibleSeq = std::min(atSeq, visibility.upperBound());
         const std::string_view keySv(reinterpret_cast<const char*>(key.data()), key.size());
         auto resident = impl_->residentForKey(keySv);
         std::optional<VersionEntry> result;
         const auto consider = [&](VersionEntry entry) {
-            if (entry.seq <= visibleSeq && (!result || result->seq < entry.seq)) { result = std::move(entry); }
+            if (entry.seq <= visibleSeq && visibility.contains(entry.seq) && (!result || result->seq < entry.seq)) {
+                result = std::move(entry);
+            }
         };
-        const uint64_t trailingSegmentId = impl_->trailingReadSegmentId();
         std::shared_lock scanLock{impl_->scanMu_};
         const auto segments = impl_->segmentSnapshot();
         for (const auto& segment : segments) {
@@ -283,8 +302,10 @@ namespace akkaradb::engine::vlog {
                         visibleSeq,
                         [](uint64_t sequence, const Impl::IndexVersion& version) { return sequence < version.seq; }
                     );
-                    if (after != versions.begin()) {
-                        auto selected = std::prev(after);
+                    auto selected = after;
+                    while (selected != versions.begin()) {
+                        --selected;
+                        if (!visibility.contains(selected->seq)) { continue; }
                         while (selected != versions.begin() && std::prev(selected)->seq == selected->seq) { --selected; }
                         for (auto& entry : impl_->readIndexedEntries(
                                  segment,
@@ -292,16 +313,16 @@ namespace akkaradb::engine::vlog {
                                  std::span<const Impl::IndexVersion>{&*selected, 1},
                                  visibleSeq
                              )) { consider(std::move(entry)); }
+                        break;
                     }
                 }
                 catch (const Impl::IndexUnavailable&) { usedIndex = false; }
             }
             if (usedIndex) { continue; }
-            (void)impl_->scanSegment(
-                segment.path,
-                impl_->allowTrailingReadForSegment(segment, trailingSegmentId),
+            (void)impl_->scanPublishedSegment(
+                segment,
                 [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, std::span<const uint8_t> entryValue) {
-                    if (entryKey != keySv || header.seq > visibleSeq) { return; }
+                    if (entryKey != keySv || header.seq > visibleSeq || !visibility.contains(header.seq)) { return; }
                     VersionEntry entry;
                     entry.seq = header.seq;
                     entry.sourceNodeId = header.sourceNodeId;
@@ -321,12 +342,12 @@ namespace akkaradb::engine::vlog {
         impl_->waitForRecovery();
         impl_->checkAsyncError();
         std::lock_guard retentionLock{impl_->retentionMu_};
-        const uint64_t visible = impl_->visibleSeq();
+        const auto visibility = impl_->captureVisibility();
+        const uint64_t visible = visibility.upperBound();
         const std::string ownedKey{reinterpret_cast<const char*>(key.data()), key.size()};
         auto resident = impl_->residentForKey(ownedKey);
         std::shared_lock scanLock{impl_->scanMu_};
         auto segments = impl_->segmentSnapshot();
-        const auto trailing = impl_->trailingReadSegmentId();
         auto pins = impl_->snapshotPins_;
         pins->fetch_add(1, std::memory_order_acq_rel);
         std::shared_ptr<void> pin{pins.get(), [pins](void*) { pins->fetch_sub(1, std::memory_order_acq_rel); }};
@@ -339,17 +360,17 @@ namespace akkaradb::engine::vlog {
             std::erase_if(versions, [visible](const auto& version) { return version.seq > visible; });
             if (!indexed || !impl_->historyIndexMatches(segment, ownedKey, versions)) {
                 versions.clear();
-                (void)impl_->scanSegment(segment.path, impl_->allowTrailingReadForSegment(segment, trailing),
+                (void)impl_->scanPublishedSegment(segment,
                     [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, auto, uint64_t offset) {
                         if (entryKey == ownedKey && header.seq <= visible) { versions.push_back({header.seq, offset}); }
                     });
             }
             for (const auto& version : versions) {
-                if (version.seq <= visible) { locations.push_back({version.seq, version.offset, index}); }
+                if (visibility.contains(version.seq)) { locations.push_back({version.seq, version.offset, index}); }
             }
         }
         std::stable_sort(locations.begin(), locations.end(), [](const auto& left, const auto& right) { return left.seq < right.seq; });
-        std::erase_if(resident, [visible](const auto& entry) { return entry.seq > visible; });
+        std::erase_if(resident, [&](const auto& entry) { return !visibility.contains(entry.seq); });
         std::stable_sort(resident.begin(), resident.end(), [](const auto& left, const auto& right) { return left.seq < right.seq; });
         return core::ArenaGenerator<VersionEntry>::withOwnedArena(4096, 65536, [&] {
             return Impl::historyGenerator(impl_, ownedKey, std::move(segments), std::move(locations), std::move(resident), std::move(pin));
@@ -357,17 +378,27 @@ namespace akkaradb::engine::vlog {
     }
 
     std::vector<VersionRecord> VersionLog::collectSince(uint64_t afterSeq) const {
+        return collectSinceImpl(afterSeq, false);
+    }
+
+    std::vector<VersionRecord> VersionLog::collectRecoverySince(uint64_t afterSeq) const {
+        return collectSinceImpl(afterSeq, true);
+    }
+
+    std::vector<VersionRecord> VersionLog::collectSinceImpl(uint64_t afterSeq, bool includeRollback) const {
         if (!impl_) { return {}; }
 
         impl_->waitForRecovery();
         impl_->checkAsyncError();
-        const uint64_t visibleSeq = impl_->visibleSeq();
+        const auto visibility = impl_->captureVisibility();
+        const uint64_t visibleSeq = visibility.upperBound();
         std::vector<VersionRecord> records;
         (void)impl_->scanLog(
             visibleSeq,
             [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, std::span<const uint8_t> entryValue) {
-                if (header.seq <= afterSeq || header.seq > visibleSeq) { return; }
-                if ((header.flags & (VLOG_FLAG_ROLLBACK | VLOG_FLAG_RETENTION_BASE)) != 0) { return; }
+                if (header.seq <= afterSeq || !visibility.contains(header.seq)) { return; }
+                if ((header.flags & VLOG_FLAG_RETENTION_BASE) != 0 ||
+                    (!includeRollback && (header.flags & VLOG_FLAG_ROLLBACK) != 0)) { return; }
 
                 VersionRecord record;
                 record.key.assign(entryKey.begin(), entryKey.end());
@@ -382,8 +413,9 @@ namespace akkaradb::engine::vlog {
         auto resident = impl_->residentSnapshot();
         for (auto& [key, entries] : resident) {
             for (auto& entry : entries) {
-                if (entry.seq <= afterSeq || entry.seq > visibleSeq) { continue; }
-                if ((entry.flags & (VLOG_FLAG_ROLLBACK | VLOG_FLAG_RETENTION_BASE)) != 0) { continue; }
+                if (entry.seq <= afterSeq || !visibility.contains(entry.seq)) { continue; }
+                if ((entry.flags & VLOG_FLAG_RETENTION_BASE) != 0 ||
+                    (!includeRollback && (entry.flags & VLOG_FLAG_ROLLBACK) != 0)) { continue; }
 
                 VersionRecord record;
                 record.key.assign(key.begin(), key.end());
@@ -419,14 +451,15 @@ namespace akkaradb::engine::vlog {
 
         impl_->waitForRecovery();
         impl_->checkAsyncError();
-        const uint64_t visibleSeq = impl_->visibleSeq();
+        const auto visibility = impl_->captureVisibility();
+        const uint64_t visibleSeq = visibility.upperBound();
         const uint64_t effectiveTargetSeq = std::min(targetSeq, visibleSeq);
         std::unordered_map<std::string, std::vector<VersionEntry>> entriesByKey;
         auto resident = impl_->residentSnapshot();
         (void)impl_->scanLog(
             visibleSeq,
             [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, std::span<const uint8_t> entryValue) {
-                if (header.seq > visibleSeq) { return; }
+                if (!visibility.contains(header.seq)) { return; }
                 VersionEntry entry;
                 entry.seq = header.seq;
                 entry.sourceNodeId = header.sourceNodeId;
@@ -438,7 +471,7 @@ namespace akkaradb::engine::vlog {
         );
         for (auto& [key, entries] : resident) {
             auto& destination = entriesByKey[key];
-            for (auto& entry : entries) { if (entry.seq <= visibleSeq) { destination.push_back(std::move(entry)); } }
+            for (auto& entry : entries) { if (visibility.contains(entry.seq)) { destination.push_back(std::move(entry)); } }
         }
         std::vector<std::pair<std::vector<uint8_t>, std::optional<VersionEntry>>> result;
         for (auto& [key, versions] : entriesByKey) {

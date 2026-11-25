@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
@@ -61,17 +62,23 @@ namespace akkaradb::engine::memtable {
             uint16_t count{0};
             uint16_t tag{0};
         };
+        struct KeyOrder {
+            uint8_t runCount{0};
+            std::array<uint16_t, LEAF_CAPACITY / SORT_RUN_SIZE + 1> runEnds{};
+            std::array<uint8_t, LEAF_CAPACITY> slots{};
+        };
+        enum class ScanOrderState : uint8_t { EMPTY, BUILDING, READY };
         struct Leaf {
             Leaf* previous{nullptr};
             Leaf* next{nullptr};
             std::span<const uint8_t> anchor;
             size_t count{0};
-            uint8_t runCount{0};
-            std::array<uint16_t, LEAF_CAPACITY / SORT_RUN_SIZE + 1> runEnds{};
+            KeyOrder keyOrder;
             std::array<Entry*, LEAF_CAPACITY> entries{};
             std::array<uint16_t, LEAF_CAPACITY> tags{};
             std::array<uint8_t, LEAF_CAPACITY> tagSlots{};
-            std::array<uint8_t, LEAF_CAPACITY> ordered{};
+            mutable std::atomic<ScanOrderState> scanOrderState{ScanOrderState::EMPTY};
+            mutable KeyOrder scanOrder;
         };
         struct Meta {
             PrefixKey key;
@@ -105,10 +112,10 @@ namespace akkaradb::engine::memtable {
             return new(memory) T(std::forward<Args>(args)...);
         }
         static std::span<const uint8_t> keyOf(const Entry* entry) noexcept { return entry->keyRecord->key(); }
-        static Entry* orderedEntry(const Leaf* leaf, size_t i) noexcept { return leaf->entries[leaf->ordered[i]]; }
-        static size_t lowerBound(const Leaf* leaf, std::span<const uint8_t> key) noexcept {
-            return static_cast<size_t>(std::lower_bound(leaf->ordered.begin(), leaf->ordered.begin() + leaf->count, key,
-                [leaf](uint8_t slot, auto bound) { return compare(keyOf(leaf->entries[slot]), bound) < 0; }) - leaf->ordered.begin());
+        static Entry* orderedEntry(const Leaf* leaf, const KeyOrder& order, size_t i) noexcept { return leaf->entries[order.slots[i]]; }
+        static size_t lowerBound(const Leaf* leaf, const KeyOrder& order, std::span<const uint8_t> key) noexcept {
+            return static_cast<size_t>(std::lower_bound(order.slots.begin(), order.slots.begin() + leaf->count, key,
+                [leaf](uint8_t slot, auto bound) { return compare(keyOf(leaf->entries[slot]), bound) < 0; }) - order.slots.begin());
         }
         static size_t tagPosition(const Leaf* leaf, uint16_t tag) noexcept {
             if (leaf->count == 0) { return 0; }
@@ -127,6 +134,9 @@ namespace akkaradb::engine::memtable {
             return nullptr;
         }
         static void appendEntry(Leaf* leaf, Entry* entry) noexcept {
+            // Writers hold the exclusive table lock, so no reader can still
+            // use or publish a cached order for the previous leaf contents.
+            leaf->scanOrderState.store(ScanOrderState::EMPTY, std::memory_order_relaxed);
             const size_t position = tagPosition(leaf, entry->tag);
             std::move_backward(leaf->tags.begin() + position, leaf->tags.begin() + leaf->count, leaf->tags.begin() + leaf->count + 1);
             std::move_backward(leaf->tagSlots.begin() + position, leaf->tagSlots.begin() + leaf->count, leaf->tagSlots.begin() + leaf->count + 1);
@@ -134,49 +144,49 @@ namespace akkaradb::engine::memtable {
             leaf->entries[slot] = entry;
             leaf->tags[position] = entry->tag;
             leaf->tagSlots[position] = slot;
-            leaf->ordered[leaf->count++] = slot;
+            leaf->keyOrder.slots[leaf->count++] = slot;
         }
-        static void mergeRuns(Leaf* leaf, size_t run) noexcept {
-            const size_t begin = run == 0 ? 0 : leaf->runEnds[run - 1];
-            const size_t middle = leaf->runEnds[run], end = leaf->runEnds[run + 1];
+        static void mergeRuns(const Leaf* leaf, KeyOrder& order, size_t run) noexcept {
+            const size_t begin = run == 0 ? 0 : order.runEnds[run - 1];
+            const size_t middle = order.runEnds[run], end = order.runEnds[run + 1];
             std::array<uint8_t, LEAF_CAPACITY> merged;
             const auto less = [leaf](uint8_t a, uint8_t b) { return compare(keyOf(leaf->entries[a]), keyOf(leaf->entries[b])) < 0; };
-            std::merge(leaf->ordered.begin() + begin, leaf->ordered.begin() + middle,
-                leaf->ordered.begin() + middle, leaf->ordered.begin() + end, merged.begin(), less);
-            std::copy_n(merged.begin(), end - begin, leaf->ordered.begin() + begin);
-            leaf->runEnds[run] = static_cast<uint16_t>(end);
-            std::move(leaf->runEnds.begin() + run + 2, leaf->runEnds.begin() + leaf->runCount,
-                leaf->runEnds.begin() + run + 1);
-            --leaf->runCount;
+            std::merge(order.slots.begin() + begin, order.slots.begin() + middle,
+                order.slots.begin() + middle, order.slots.begin() + end, merged.begin(), less);
+            std::copy_n(merged.begin(), end - begin, order.slots.begin() + begin);
+            order.runEnds[run] = static_cast<uint16_t>(end);
+            std::move(order.runEnds.begin() + run + 2, order.runEnds.begin() + order.runCount,
+                order.runEnds.begin() + run + 1);
+            --order.runCount;
         }
-        static void finishRun(Leaf* leaf) noexcept {
-            const size_t begin = leaf->runCount == 0 ? 0 : leaf->runEnds[leaf->runCount - 1];
+        static void finishRun(const Leaf* leaf, KeyOrder& order) noexcept {
+            const size_t begin = order.runCount == 0 ? 0 : order.runEnds[order.runCount - 1];
             if (begin == leaf->count) { return; }
             const auto less = [leaf](uint8_t a, uint8_t b) { return compare(keyOf(leaf->entries[a]), keyOf(leaf->entries[b])) < 0; };
-            std::sort(leaf->ordered.begin() + begin, leaf->ordered.begin() + leaf->count, less);
-            leaf->runEnds[leaf->runCount++] = static_cast<uint16_t>(leaf->count);
+            std::sort(order.slots.begin() + begin, order.slots.begin() + leaf->count, less);
+            order.runEnds[order.runCount++] = static_cast<uint16_t>(leaf->count);
             // Size-tier small runs instead of repeatedly merging the whole
             // sorted prefix. The cap bounds work on ordinary insertions.
-            while (leaf->runCount > 1) {
-                const size_t run = leaf->runCount - 2;
-                const size_t first = run == 0 ? 0 : leaf->runEnds[run - 1];
-                const size_t a = leaf->runEnds[run] - first;
-                const size_t b = leaf->runEnds[run + 1] - leaf->runEnds[run];
+            while (order.runCount > 1) {
+                const size_t run = order.runCount - 2;
+                const size_t first = run == 0 ? 0 : order.runEnds[run - 1];
+                const size_t a = order.runEnds[run] - first;
+                const size_t b = order.runEnds[run + 1] - order.runEnds[run];
                 if (a != b || a + b > WRITE_MERGE_LIMIT) { break; }
-                mergeRuns(leaf, run);
+                mergeRuns(leaf, order, run);
             }
         }
-        static void sortLeaf(Leaf* leaf) noexcept {
-            finishRun(leaf);
-            while (leaf->runCount > 1) {
-                size_t best = 0, smallest = leaf->runEnds[1];
+        static void sortLeaf(const Leaf* leaf, KeyOrder& order) noexcept {
+            finishRun(leaf, order);
+            while (order.runCount > 1) {
+                size_t best = 0, smallest = order.runEnds[1];
                 // Smallest adjacent runs first also handles partial runs left
                 // by range scans, without moving a large prefix each time.
-                for (size_t run = 1; run + 1 < leaf->runCount; ++run) {
-                    const size_t length = leaf->runEnds[run + 1] - leaf->runEnds[run - 1];
+                for (size_t run = 1; run + 1 < order.runCount; ++run) {
+                    const size_t length = order.runEnds[run + 1] - order.runEnds[run - 1];
                     if (length < smallest) { best = run; smallest = length; }
                 }
-                mergeRuns(leaf, best);
+                mergeRuns(leaf, order, best);
             }
         }
 
@@ -251,16 +261,17 @@ namespace akkaradb::engine::memtable {
         void insert(Leaf* leaf, Entry* entry) {
             if (leaf->count < LEAF_CAPACITY) {
                 appendEntry(leaf, entry);
-                const size_t sorted = leaf->runCount == 0 ? 0 : leaf->runEnds[leaf->runCount - 1];
-                if (leaf->count - sorted >= SORT_RUN_SIZE) { finishRun(leaf); }
+                const auto& order = leaf->keyOrder;
+                const size_t sorted = order.runCount == 0 ? 0 : order.runEnds[order.runCount - 1];
+                if (leaf->count - sorted >= SORT_RUN_SIZE) { finishRun(leaf, leaf->keyOrder); }
                 return;
             }
-            sortLeaf(leaf);
-            const size_t position = lowerBound(leaf, keyOf(entry));
+            sortLeaf(leaf, leaf->keyOrder);
+            const size_t position = lowerBound(leaf, leaf->keyOrder, keyOf(entry));
             std::array<Entry*, LEAF_CAPACITY + 1> merged;
-            for (size_t i = 0; i < position; ++i) { merged[i] = orderedEntry(leaf, i); }
+            for (size_t i = 0; i < position; ++i) { merged[i] = orderedEntry(leaf, leaf->keyOrder, i); }
             merged[position] = entry;
-            for (size_t i = position; i < leaf->count; ++i) { merged[i + 1] = orderedEntry(leaf, i); }
+            for (size_t i = position; i < leaf->count; ++i) { merged[i + 1] = orderedEntry(leaf, leaf->keyOrder, i); }
             constexpr size_t cut = (LEAF_CAPACITY + 1) / 2;
             auto* right = allocate<Leaf>();
             const auto leftMax = keyOf(merged[cut - 1]), rightMin = keyOf(merged[cut]);
@@ -273,18 +284,18 @@ namespace akkaradb::engine::memtable {
             right->next = leaf->next;
             Leaf left;
             left.count = cut;
-            left.runCount = 1;
-            left.runEnds[0] = static_cast<uint16_t>(left.count);
+            left.keyOrder.runCount = 1;
+            left.keyOrder.runEnds[0] = static_cast<uint16_t>(left.count);
             right->count = merged.size() - cut;
-            right->runCount = 1;
-            right->runEnds[0] = static_cast<uint16_t>(right->count);
+            right->keyOrder.runCount = 1;
+            right->keyOrder.runEnds[0] = static_cast<uint16_t>(right->count);
             std::copy_n(merged.begin(), cut, left.entries.begin());
             std::copy(merged.begin() + cut, merged.end(), right->entries.begin());
-            for (size_t i = 0; i < left.count; ++i) { left.ordered[i] = static_cast<uint8_t>(i); }
-            for (size_t i = 0; i < right->count; ++i) { right->ordered[i] = static_cast<uint8_t>(i); }
+            for (size_t i = 0; i < left.count; ++i) { left.keyOrder.slots[i] = static_cast<uint8_t>(i); }
+            for (size_t i = 0; i < right->count; ++i) { right->keyOrder.slots[i] = static_cast<uint8_t>(i); }
             std::array<uint8_t, LEAF_CAPACITY> ranks;
             for (size_t i = 0; i < leaf->count; ++i) {
-                ranks[leaf->ordered[i]] = static_cast<uint8_t>(i + static_cast<size_t>(i >= position));
+                ranks[leaf->keyOrder.slots[i]] = static_cast<uint8_t>(i + static_cast<size_t>(i >= position));
             }
             size_t leftTags = 0, rightTags = 0;
             // Stable partition of the existing tag order is linear. Repeated
@@ -307,13 +318,12 @@ namespace akkaradb::engine::memtable {
             registerAnchor(right);
             // Nothing below can throw. Publish the prepared split as one locked
             // mutation after the directory has all resources it needs.
+            leaf->scanOrderState.store(ScanOrderState::EMPTY, std::memory_order_relaxed);
             leaf->entries = left.entries;
             leaf->tags = left.tags;
             leaf->tagSlots = left.tagSlots;
-            leaf->ordered = left.ordered;
+            leaf->keyOrder = left.keyOrder;
             leaf->count = cut;
-            leaf->runCount = left.runCount;
-            leaf->runEnds = left.runEnds;
             if (right->next) { right->next->previous = right; }
             leaf->next = right;
         }
@@ -370,18 +380,36 @@ namespace akkaradb::engine::memtable {
             std::vector<RecordView> extraRows;
             bool frozen;
             {
-                std::unique_lock lock{mutex_};
+                std::shared_lock lock{mutex_};
                 frozen = frozen_;
                 if (allVersions && !frozen) { throw std::logic_error("Wormhole: flush requires a frozen backend"); }
                 if (!frozen) {
-                    Leaf* leaf = findLeaf(start);
-                    sortLeaf(leaf);
-                    size_t index = lowerBound(leaf, start);
+                    const Leaf* leaf = findLeaf(start);
+                    std::optional<KeyOrder> scratch;
+                    bool firstLeaf = true;
                     bool finished = false;
-                    for (; leaf && !finished; leaf = leaf->next, index = 0) {
-                        sortLeaf(leaf);
+                    for (; leaf && !finished; leaf = leaf->next, firstLeaf = false) {
+                        const KeyOrder* order = &leaf->keyOrder;
+                        if (order->runCount > 1 || (leaf->count != 0 &&
+                            (order->runCount == 0 || order->runEnds[0] != leaf->count))) {
+                            if (leaf->scanOrderState.load(std::memory_order_acquire) == ScanOrderState::READY) { order = &leaf->scanOrder; }
+                            else {
+                                // Never mutate the writer's slot/run indexes.
+                                // Concurrent builders use their private result;
+                                // one publishes an immutable reusable order.
+                                scratch = *order;
+                                sortLeaf(leaf, *scratch);
+                                auto empty = ScanOrderState::EMPTY;
+                                if (leaf->scanOrderState.compare_exchange_strong(empty, ScanOrderState::BUILDING, std::memory_order_relaxed)) {
+                                    leaf->scanOrder = *scratch;
+                                    leaf->scanOrderState.store(ScanOrderState::READY, std::memory_order_release);
+                                }
+                                order = &*scratch;
+                            }
+                        }
+                        size_t index = firstLeaf ? lowerBound(leaf, *order, start) : 0;
                         for (; index < leaf->count; ++index) {
-                            const auto* entry = orderedEntry(leaf, index);
+                            const auto* entry = orderedEntry(leaf, *order, index);
                             if (!end.empty() && compare(keyOf(entry), end) >= 0) { finished = true; break; }
                             RecordView row;
                             if (visible(entry, seq, &row)) {
@@ -403,10 +431,10 @@ namespace akkaradb::engine::memtable {
             // freeze() sorts all leaves before publishing immutability. No lock
             // survives a yield, including the mutable snapshot capture above.
             Leaf* leaf = findLeaf(start);
-            size_t index = lowerBound(leaf, start);
+            size_t index = lowerBound(leaf, leaf->keyOrder, start);
             for (; leaf; leaf = leaf->next, index = 0) {
                 for (; index < leaf->count; ++index) {
-                    const auto* entry = orderedEntry(leaf, index);
+                    const auto* entry = orderedEntry(leaf, leaf->keyOrder, index);
                     if (!end.empty() && compare(keyOf(entry), end) >= 0) { co_return; }
                     const auto* chain = entry;
                     if (allVersions) {
@@ -489,7 +517,7 @@ namespace akkaradb::engine::memtable {
             }
             void freeze() {
                 std::unique_lock lock{mutex_};
-                for (auto* leaf = first_; leaf; leaf = leaf->next) { sortLeaf(leaf); }
+                for (auto* leaf = first_; leaf; leaf = leaf->next) { sortLeaf(leaf, leaf->keyOrder); }
                 frozen_ = true;
             }
             size_t sizeBytes() const {

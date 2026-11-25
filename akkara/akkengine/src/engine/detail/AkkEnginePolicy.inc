@@ -46,10 +46,6 @@
         return std::min(nextPow2(target), cap);
     }
 
-    [[nodiscard]] inline bool supportsParallelWriteAdmission(const AkkEngineOptions& options) noexcept {
-        return !options.components.blobEnabled && !options.components.clusterEnabled;
-    }
-
     inline constexpr size_t COMMIT_COMPLETION_RING_SIZE = 1u << 16u;
 
     [[nodiscard]] inline uint32_t resolveCommitWindowSize(uint32_t requested) noexcept {
@@ -210,8 +206,5 @@ inline void prepareEngineOptions(AkkEngineOptions& options) {
     if (options.components.versionLogEnabled) { ensureDir(options.paths.versionLogPath.parent_path()); }
     if (options.components.apiEnabled && options.api.bindHost.empty()) {
         throw std::invalid_argument("AkkEngine: api.bindHost is required when components.apiEnabled is true");
-    }
-    if (options.runtime.writeAdmission == AkkEngineOptions::WriteAdmissionMode::PARALLEL && !supportsParallelWriteAdmission(options)) {
-        throw std::invalid_argument("AkkEngine: runtime.writeAdmission=PARALLEL requires blob and cluster to be disabled");
     }
 }

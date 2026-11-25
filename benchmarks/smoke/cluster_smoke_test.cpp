@@ -24,6 +24,7 @@
 #include "TestErrorHandlers.hpp"
 #include "../../akkara/akkengine/src/engine/detail/ClusterQuerySpool.hpp"
 
+#include "akk/core/record/KeyFingerprint.hpp"
 #include "akk/core/record/MemHdr16.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/cluster/detail/DiskResults.hpp"
@@ -2865,6 +2866,32 @@ namespace {
         AKK_CLUSTER_CHECK(textOf(*primary->get(bytesOf("through-replica"))) == "durable");
         AKK_CLUSTER_CHECK(textOf(*replica->get(bytesOf("through-replica"))) == "durable");
         replica->remove(bytesOf("through-replica")); AKK_CLUSTER_CHECK(!primary->exists(bytesOf("through-replica")));
+
+        const uint64_t before = primary->stats().currentSeq;
+        const std::vector<uint8_t> tooLarge(65'536);
+        bool rejected = false;
+        try { primary->put(bytesOf("oversized"), tooLarge); }
+        catch (const ClusterRoutingError& error) { rejected = error.outcomeUnknown(); }
+        AKK_CLUSTER_CHECK(rejected && primary->stats().currentSeq == before);
+
+        const std::array<std::pair<std::string, std::string>, 3> records{{
+            {"prepared-first", "one"}, {"prepared-second", "two"}, {"prepared-hinted", "three"}
+        }};
+        const std::array batch{
+            akkaradb::engine::detail::BulkPutEntry{bytesOf(records[0].first), bytesOf(records[0].second)},
+            akkaradb::engine::detail::BulkPutEntry{bytesOf(records[1].first), bytesOf(records[1].second)}
+        };
+        auto batchWriter = std::async(std::launch::async, [&] {
+            akkaradb::engine::detail::ProtocolBulkWriter::put(*primary, batch);
+        });
+        const auto key = bytesOf(records[2].first);
+        primary->putHinted(key, bytesOf(records[2].second), akkaradb::core::computeKeyFp64(key), akkaradb::core::buildMiniKey(key));
+        batchWriter.get();
+        AKK_CLUSTER_CHECK(primary->stats().currentSeq == before + 3 && replica->stats().currentSeq == before + 3);
+        for (const auto& [writtenKey, expected] : records) {
+            const auto observed = engineGetLocalStorage(*replica, writtenKey);
+            AKK_CLUSTER_CHECK(observed && textOf(*observed) == expected);
+        }
         replica->close(); primary->close();
     }
 
@@ -4516,7 +4543,7 @@ namespace {
         fingerprintInput.insert(fingerprintInput.begin() + 5, domainPolicy.begin(), domainPolicy.end());
         appendRaftTestInteger(fingerprintInput, options.requests.maxRetainedResultBytes);
         if (options.raftGroupKind == RaftGroupKind::DATA || options.raftGroupKind == RaftGroupKind::PARTITION_DATA) {
-            const std::string_view contract = "DATA-RECORD1WAL-BOUNDARY2";
+            const std::string_view contract = "DATA-RECORD1WAL-BOUNDARY1";
             fingerprintInput.insert(fingerprintInput.end(), contract.begin(), contract.end());
         }
         const std::array parts{std::span<const uint8_t>{fingerprintInput}};
@@ -9406,6 +9433,10 @@ int main(int argc, char** argv) {
             testStripeEngineOwnerOnlyWritesAndCoordinatorReads();
             std::fprintf(stderr, "[cluster] routing MIRROR quorum authority/ASYNC data\n");
             testMirrorFencingEngineApi();
+            return 0;
+        }
+        if (argc == 2 && std::string_view{argv[1]} == "--mirror-write-preparation") {
+            testNativeMirrorAckForwarding();
             return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--partitioned-owner-read") {

@@ -93,128 +93,78 @@ class LocalReplicationWriteCoordinator final : public WriteCoordinator {
             if (!engine_.opts.cluster.runtime.requests.persistLocalApplication) { return WriteCoordinator::writeWithRequest(id, op, key, value); }
             engine_.requireOwnsWriteKey(key);
             const LocalRequestApplication request{.id = id, .fingerprint = requestFingerprint(op, key, value)};
+            const auto prepared = engine_.prepareLocalReplicationWrite(op, key, value);
             return engine_.clusterRuntime->executeRequest(
                 id,
                 request.fingerprint,
                 [&] {
-                    AppliedWrite write;
+                    uint64_t sequence = 0;
                     engine_.clusterRuntime->executePrimaryWrite(
                         [&] {
                             engine_.requireOwnsWriteKey(key);
-                            write = op == cluster::ReplOpType::PUT
-                                        ? engine_.applyLocalPut(key, value, 0, 0, 0, &request)
-                                        : engine_.applyLocalRemove(key, 0, 0, 0, &request);
+                            const auto write = engine_.applyLocalReplicationWrite(prepared, 0, &request);
                             engine_.forceClusterLocalDurable();
                             crashAtTestPoint("request.local.after_apply");
                             engine_.replicateCommitted(write);
+                            sequence = write.seq;
                         }
                     );
-                    return write.seq;
+                    return sequence;
                 }
             );
         }
 
         void put(std::span<const uint8_t> key, std::span<const uint8_t> value) override {
-            engine_.clusterRuntime->executePrimaryWrite(
-                [&] {
-                    engine_.requireOwnsWriteKey(key);
-                    if (engine_.strictPrimaryAckFailWrite()) {
-                        strictPut(key, value);
-                        return;
-                    }
-                    const auto write = engine_.applyLocalPut(key, value);
-                    engine_.replicateCommitted(write);
-                }
-            );
+            writeOne(cluster::ReplOpType::PUT, key, value);
         }
 
         void putHinted(std::span<const uint8_t> key, std::span<const uint8_t> value, uint64_t fp64, uint64_t miniKey) override {
-            engine_.clusterRuntime->executePrimaryWrite(
-                [&] {
-                    engine_.requireOwnsWriteKey(key);
-                    if (engine_.strictPrimaryAckFailWrite()) {
-                        strictPut(key, value, fp64, miniKey);
-                        return;
-                    }
-                    const auto write = engine_.applyLocalPut(key, value, fp64, miniKey);
-                    engine_.replicateCommitted(write);
-                }
-            );
+            writeOne(cluster::ReplOpType::PUT, key, value, fp64, miniKey);
         }
 
         void putBatch(std::span<const BatchPutEntry> entries) override {
+            const auto prepared = engine_.prepareLocalReplicationBatch(entries);
             engine_.clusterRuntime->executePrimaryWrite(
                 [&] {
                     engine_.requireOwnsWriteBatch(entries);
-                    if (engine_.strictPrimaryAckFailWrite()) {
-                        strictPutBatch(entries);
-                        return;
-                    }
-                    const auto writes = engine_.applyLocalPutBatch(entries);
+                    if (entries.empty()) { return; }
+                    const auto writes = engine_.applyLocalReplicationBatch(prepared, entries.size());
+                    if (engine_.strictPrimaryAckFailWrite()) { engine_.forceClusterLocalDurable(); }
                     for (const auto& write : writes) { engine_.replicateCommitted(write); }
                 }
             );
         }
 
         void remove(std::span<const uint8_t> key) override {
-            engine_.clusterRuntime->executePrimaryWrite(
-                [&] {
-                    engine_.requireOwnsWriteKey(key);
-                    if (engine_.strictPrimaryAckFailWrite()) {
-                        strictRemove(key);
-                        return;
-                    }
-                    const auto write = engine_.applyLocalRemove(key);
-                    engine_.replicateCommitted(write);
-                }
-            );
+            writeOne(cluster::ReplOpType::REMOVE, key, {});
         }
 
         void rollback(std::span<const uint8_t> key, std::span<const uint8_t> value, bool tombstone) override {
+            writeOne(tombstone ? cluster::ReplOpType::REMOVE : cluster::ReplOpType::PUT, key, value, 0, 0, vlog::ROLLBACK_NODE);
+        }
+
+        void removeHinted(std::span<const uint8_t> key, uint64_t fp64, uint64_t miniKey) override {
+            writeOne(cluster::ReplOpType::REMOVE, key, {}, fp64, miniKey);
+        }
+
+    private:
+        void writeOne(
+            cluster::ReplOpType op,
+            std::span<const uint8_t> key,
+            std::span<const uint8_t> value,
+            uint64_t fp64 = 0,
+            uint64_t miniKey = 0,
+            uint64_t sourceNodeId = 0
+        ) {
+            const auto prepared = engine_.prepareLocalReplicationWrite(op, key, value, fp64, miniKey);
             engine_.clusterRuntime->executePrimaryWrite(
                 [&] {
                     engine_.requireOwnsWriteKey(key);
-                    const auto write = tombstone
-                                           ? engine_.applyLocalRemove(key, 0, 0, vlog::ROLLBACK_NODE)
-                                           : engine_.applyLocalPut(key, value, 0, 0, vlog::ROLLBACK_NODE);
+                    const auto write = engine_.applyLocalReplicationWrite(prepared, sourceNodeId);
                     if (engine_.strictPrimaryAckFailWrite()) { engine_.forceClusterLocalDurable(); }
                     engine_.replicateCommitted(write);
                 }
             );
-        }
-
-        void removeHinted(std::span<const uint8_t> key, uint64_t fp64, uint64_t miniKey) override {
-            engine_.clusterRuntime->executePrimaryWrite(
-                [&] {
-                    engine_.requireOwnsWriteKey(key);
-                    if (engine_.strictPrimaryAckFailWrite()) {
-                        strictRemove(key, fp64, miniKey);
-                        return;
-                    }
-                    const auto write = engine_.applyLocalRemove(key, fp64, miniKey);
-                    engine_.replicateCommitted(write);
-                }
-            );
-        }
-
-    private:
-        void strictPut(std::span<const uint8_t> key, std::span<const uint8_t> value, uint64_t fp64 = 0, uint64_t miniKey = 0) {
-            const auto write = engine_.applyLocalPut(key, value, fp64, miniKey);
-            engine_.forceClusterLocalDurable();
-            engine_.replicateCommitted(write);
-        }
-
-        void strictPutBatch(std::span<const BatchPutEntry> entries) {
-            if (entries.empty()) { return; }
-            const auto writes = engine_.applyLocalPutBatch(entries);
-            engine_.forceClusterLocalDurable();
-            for (const auto& write : writes) { engine_.replicateCommitted(write); }
-        }
-
-        void strictRemove(std::span<const uint8_t> key, uint64_t fp64 = 0, uint64_t miniKey = 0) {
-            const auto write = engine_.applyLocalRemove(key, fp64, miniKey);
-            engine_.forceClusterLocalDurable();
-            engine_.replicateCommitted(write);
         }
 };
 

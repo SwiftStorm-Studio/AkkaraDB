@@ -14,6 +14,7 @@
     if (seq >= LOCAL_BLOB_ID_LIMIT) { throw std::overflow_error("AkkEngine: local Blob sequence is outside encodable range"); }
 
     blobManager->write(seq, value);
+    crashAtTestPoint("blob.after_write_before_reference");
     std::vector<uint8_t> ref(blob::BLOB_REF_SIZE);
     blob::encodeBlobRef(ref.data(), blob::BlobRef{seq, value.size(), blob::crc32c(value)});
     flags |= MemHdr16::FLAG_BLOB;
@@ -77,7 +78,8 @@ static uint64_t snapshotBlobIdentity(uint8_t flags, std::span<const uint8_t> val
     uint64_t seq,
     uint64_t ordinal,
     bool writeBlob,
-    uint64_t storedHistoryThrough = 0
+    uint64_t storedHistoryThrough = 0,
+    SequenceReservation* reservation = nullptr
 ) {
     auto [key, valueSize, valueCrc32c, recordCrc] = readSnapshotStagingEntryHeader(in);
     StagedSnapshotRecord record;
@@ -123,6 +125,7 @@ static uint64_t snapshotBlobIdentity(uint8_t flags, std::span<const uint8_t> val
             blob::encodeBlobRef(record.storedValue.data(), blob::BlobRef{blobId, valueSize, valueCrc32c});
             record.flags |= MemHdr16::FLAG_BLOB;
             if (writeBlob) {
+                if (reservation && reservation->current() != 0) { reservation->beginPersistentEffects(); }
                 blobManager->abortWrite(blobId);
                 blobManager->beginWrite(blobId, valueSize, valueCrc32c);
                 blobStarted = true;

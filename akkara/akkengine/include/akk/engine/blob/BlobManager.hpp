@@ -20,6 +20,8 @@
 #include <span>
 #include <vector>
 
+namespace akkaradb::engine { class AkkEngine; }
+
 namespace akkaradb::engine::blob {
     class AKDB_API BlobManager {
         public:
@@ -102,7 +104,10 @@ uint64_t blobId,
             [[nodiscard]] Snapshot snapshot() const noexcept;
 
         private:
+            friend class akkaradb::engine::AkkEngine;
+
             BlobManager();
+            [[nodiscard]] uint64_t startAndFindHighestId(uint64_t exclusiveIdLimit);
 
             class Impl;
             std::unique_ptr<Impl> impl_;

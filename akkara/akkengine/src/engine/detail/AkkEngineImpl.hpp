@@ -11,6 +11,7 @@
 #pragma once
 
 #include "AkkEngineSupport.hpp"
+#include "akk/engine/detail/ApiTransactions.hpp"
 
 namespace akkaradb::engine {
     namespace fs = std::filesystem;
@@ -19,6 +20,7 @@ namespace akkaradb::engine {
     // Private runtime composition. Public entry points only dispatch to these operations.
     class AkkEngine::Impl {
         public:
+            server::detail::ApiTransactions apiTransactions;
             #include "AkkEngineState.inc"
             #include "AkkEngineRuntime.inc"
             #include "AkkEngineStorage.inc"

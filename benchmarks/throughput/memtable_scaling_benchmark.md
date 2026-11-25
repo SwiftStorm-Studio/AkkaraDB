@@ -38,8 +38,11 @@ datasets and operation order between rounds.
   same seeds for each backend. Each dataset resides wholly in memory while it
   is measured; datasets/backends run sequentially.
 - Every inserted key, sequence, value and flag is verified. An additional ordered
-  sweep covers all records in 65,536-row chunks before measurement. This both
-  checks ordering and completes lazy leaf sorting, with bounded temporary space.
+  sweep covers all records in 65,536-row chunks before measurement. This checks
+  ordering and warms range traversal with bounded temporary space. Wormhole
+  mutable scans merge private slot/run indexes and warm inline scan-order caches.
+  The writer's dirty leaf order remains unchanged; key insertion/split invalidates
+  the affected cache and subsequent scans rebuild it.
 - A hit returns an owning value copy and includes destruction. A non-inlined
   helper preserves this allocation/copy across the call boundary. A miss must
   return no record. Scans consume non-owning `RecordView`s completely, including
@@ -69,7 +72,7 @@ to CPU 0 on Windows. Only one dataset/backend runs at once.
 ## Results and validation
 
 Each process exports `config.csv` and `summary.csv`. Contract
-`memtable-scaling-v2` requires ordered full-range normalization before timing.
+`memtable-scaling-v2` requires ordered full-range verification before timing.
 The runner validates result checksums, exact API call/row counts, round
 coverage, operation counts and exported rates, and records memory counters. It writes
 `rounds.csv`, `aggregate.csv`, logs and SHA-256 provenance in `metadata.json`.

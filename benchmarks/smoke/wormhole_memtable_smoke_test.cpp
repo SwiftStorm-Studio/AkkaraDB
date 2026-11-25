@@ -11,22 +11,30 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <future>
 #include <map>
 #include <new>
 #include <numeric>
 #include <random>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
 
 namespace {
+    struct AllocationPause {
+        std::binary_semaphore entered{0}, resume{0};
+    };
+    thread_local AllocationPause* pauseAllocation = nullptr;
     thread_local int failAfter = -1;
     thread_local bool traceAllocations = false;
     thread_local size_t allocatedBytes = 0, largestAllocation = 0;
@@ -37,6 +45,10 @@ namespace {
         }
     }
     void checkAllocation() {
+        if (auto* pause = std::exchange(pauseAllocation, nullptr)) {
+            pause->entered.release();
+            pause->resume.acquire();
+        }
         if (failAfter == 0) { failAfter = -1; throw std::bad_alloc{}; }
         if (failAfter > 0) { --failAfter; }
     }
@@ -407,7 +419,7 @@ namespace {
         table.useSequenceOrder();
         std::atomic<uint64_t> published{0};
         std::atomic<bool> done{false}, failed{false};
-        std::thread reader{[&] {
+        const auto read = [&] {
             try {
                 do {
                     const uint64_t cut = published.load(std::memory_order_acquire);
@@ -424,11 +436,99 @@ namespace {
                     std::this_thread::yield();
                 } while (!done.load(std::memory_order_acquire));
             } catch (...) { failed.store(true); }
-        }};
+        };
+        std::array<std::jthread, 3> readers;
+        for (auto& reader : readers) { reader = std::jthread{read}; }
         for (uint64_t i = 0; i < 2048; ++i) { put(table, key(i), i + 1); published.store(i + 1, std::memory_order_release); }
         done.store(true, std::memory_order_release);
-        reader.join();
+        for (auto& reader : readers) { reader.join(); }
         require(!failed.load(), "Wormhole concurrent reader failed");
+    }
+    void testParallelScanCapture() {
+        using namespace std::chrono_literals;
+        // 128 shuffled keys leave pending runs; the 129th splits into two
+        // completely sorted leaves. Exercise both capture paths.
+        for (size_t count : {128, 129}) {
+            WormholeMemTable table;
+            Model model;
+            std::vector<size_t> order(count);
+            std::iota(order.begin(), order.end(), 0);
+            std::mt19937 random{0x5CA4E};
+            std::shuffle(order.begin(), order.end(), random);
+            for (auto i : order) {
+                const auto k = key(i);
+                put(table, k, i + 1);
+                modelPut(model, k, {i + 1, "value", 0}, false, false);
+            }
+            // Generator construction allocates its arena/frame before arming
+            // the hook. The next allocation on first resume is the result spill
+            // after 32 rows, while capture still holds its table lock.
+            auto rows = table.iterator({}, {}, UINT64_MAX);
+            AllocationPause pause;
+            std::exception_ptr captureError;
+            std::thread capture{[&] {
+                try {
+                    pauseAllocation = &pause;
+                    auto cursor = rows.begin();
+                    pauseAllocation = nullptr;
+                    for (const auto& [k, versions] : model) {
+                        require(cursor != std::default_sentinel, "Wormhole paused capture ended early");
+                        checkRecord(*cursor, k, versions.front());
+                        ++cursor;
+                    }
+                    require(cursor == std::default_sentinel, "Wormhole paused capture duplicated rows");
+                } catch (...) { pauseAllocation = nullptr; captureError = std::current_exception(); }
+            }};
+            if (!pause.entered.try_acquire_for(5s)) {
+                pause.resume.release();
+                capture.join();
+                if (captureError) { std::rethrow_exception(captureError); }
+                throw std::runtime_error("Wormhole capture allocation hook was not reached");
+            }
+            std::promise<void> completed;
+            auto completion = completed.get_future();
+            std::thread reader{[&] {
+                try {
+                    RecordView row;
+                    const auto k = key(count / 2);
+                    require(table.get(bytes(k), UINT64_MAX, &row), "Wormhole parallel point missed");
+                    checkRecord(row, k, model.at(k).front());
+                    checkRange(table, model, key(16), key(48), UINT64_MAX, false);
+                    completed.set_value();
+                } catch (...) { completed.set_exception(std::current_exception()); }
+            }};
+            const bool parallel = completion.wait_for(5s) == std::future_status::ready;
+            pause.resume.release();
+            capture.join();
+            reader.join();
+            if (captureError) { std::rethrow_exception(captureError); }
+            completion.get();
+            require(parallel, "Wormhole scan capture blocked a concurrent get/scan");
+        }
+    }
+    void testScanAllocationFailure() {
+        WormholeMemTable table;
+        Model model;
+        for (size_t i = 0; i < 128; ++i) {
+            const auto k = key((i * 53) % 128);
+            put(table, k, i + 1);
+            modelPut(model, k, {i + 1, "value", 0}, false, false);
+        }
+        const size_t before = table.sizeBytes();
+        bool failed = false;
+        {
+            auto rows = table.iterator({}, {}, UINT64_MAX);
+            failAfter = 0;
+            try { (void)rows.begin(); } catch (const std::bad_alloc&) { failed = true; }
+            failAfter = -1;
+        }
+        require(failed, "Wormhole scan allocation failure was not injected");
+        require(table.sizeBytes() == before, "Wormhole failed scan changed index accounting");
+        put(table, key(0), 200, "after-failure");
+        modelPut(model, key(0), {200, "after-failure", 0}, false, false);
+        checkRange(table, model, {}, {}, UINT64_MAX, false);
+        table.freeze();
+        checkRange(table, model, {}, {}, UINT64_MAX, false);
     }
     void testSmallScanAllocation() {
         WormholeMemTable table;
@@ -518,8 +618,8 @@ namespace {
             }
         }
         checkRange(table, model, {}, {}, UINT64_MAX, false);
-        // Continue inserting after scans have produced partially filled sorted
-        // prefixes, then freeze with a pending tail rather than an exact batch.
+        // Continue inserting after read-only scans with partial pending runs,
+        // then freeze with a pending tail rather than an exact batch.
         for (size_t i = 768; i < 901; ++i) {
             const auto k = key(i);
             put(table, k, i + 1);
@@ -588,6 +688,8 @@ int main() {
         testLeafTagCollisions();
         testOptimisticPrefixRetry();
         testConcurrentReaders();
+        testParallelScanCapture();
+        testScanAllocationFailure();
         testSmallScanAllocation();
         testIncrementalHash();
         testSortedRuns();

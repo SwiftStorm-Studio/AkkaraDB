@@ -143,8 +143,11 @@ set(AKKARADB_COMMON_TEST_TARGETS
         akkaradb_cluster_smoke_test|benchmarks/smoke/cluster_smoke_test.cpp
         akkaradb_memtable_lifecycle_smoke_test|benchmarks/smoke/memtable_lifecycle_smoke_test.cpp
         akkaradb_parallel_memtable_visibility_smoke_test|benchmarks/smoke/parallel_memtable_visibility_smoke_test.cpp
+        akkaradb_sequence_reservation_smoke_test|benchmarks/smoke/sequence_reservation_smoke_test.cpp
         akkaradb_memtable_read_routing_smoke_test|benchmarks/smoke/memtable_read_routing_smoke_test.cpp
         akkaradb_query_planner_smoke_test|benchmarks/smoke/query_planner_smoke_test.cpp
+        akkaradb_packed_table_mutation_smoke_test|benchmarks/smoke/packed_table_mutation_smoke_test.cpp
+        akkaradb_immutable_smoke_test|benchmarks/smoke/immutable_smoke_test.cpp
         akkaradb_version_log_admission_visibility_smoke_test|benchmarks/smoke/version_log_admission_visibility_smoke_test.cpp
         akkaradb_version_log_fault_injection_smoke_test|benchmarks/smoke/version_log_fault_injection_smoke_test.cpp
         akkaradb_version_log_recovery_concurrency_smoke_test|benchmarks/smoke/version_log_recovery_concurrency_smoke_test.cpp
@@ -316,8 +319,11 @@ set(AKKARADB_SMOKE_TEST_TARGETS
         akkaradb_cluster_smoke_test
         akkaradb_memtable_lifecycle_smoke_test
         akkaradb_parallel_memtable_visibility_smoke_test
+        akkaradb_sequence_reservation_smoke_test
         akkaradb_memtable_read_routing_smoke_test
         akkaradb_query_planner_smoke_test
+        akkaradb_packed_table_mutation_smoke_test
+        akkaradb_immutable_smoke_test
         akkaradb_version_log_admission_visibility_smoke_test
         akkaradb_version_log_fault_injection_smoke_test
         akkaradb_version_log_recovery_concurrency_smoke_test
@@ -387,6 +393,8 @@ if (AKKARADB_BUILD_TESTS)
     add_test(NAME akkaradb_mirror_recovery_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --mirror-recovery)
     set_tests_properties(akkaradb_mirror_recovery_test PROPERTIES LABELS "cluster;mirror;recovery" TIMEOUT 180 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_routing_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --routing)
+    add_test(NAME akkaradb_mirror_write_preparation_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --mirror-write-preparation)
+    set_tests_properties(akkaradb_mirror_write_preparation_test PROPERTIES LABELS "cluster;mirror;regression" TIMEOUT 60 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_performance_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --cluster-performance)
     set_tests_properties(akkaradb_cluster_performance_test PROPERTIES LABELS "cluster;performance;concurrency" TIMEOUT 180 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_raft_prevote_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --raft-prevote)
@@ -538,6 +546,10 @@ if (AKKARADB_BUILD_TESTS)
 endif ()
 
 if (AKKARADB_BUILD_TESTS)
+    add_test(NAME akkaradb_vlog_wal_recovery_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --vlog-wal-recovery)
+    set_tests_properties(akkaradb_vlog_wal_recovery_test PROPERTIES TIMEOUT 60 LABELS "wal;vlog;recovery")
+    add_test(NAME akkaradb_blob_sequence_recovery_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --blob-sequence-recovery)
+    set_tests_properties(akkaradb_blob_sequence_recovery_test PROPERTIES TIMEOUT 60 LABELS "blob;wal;recovery")
     add_test(NAME akkaradb_sst_close_flush_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --sst-close-flush)
     add_test(NAME akkaradb_sst_promotion_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --sst-promotion)
     add_test(NAME akkaradb_sst_memtable_frontier_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --sst-memtable-frontier)

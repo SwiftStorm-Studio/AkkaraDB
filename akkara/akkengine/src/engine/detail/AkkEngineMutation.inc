@@ -9,14 +9,49 @@
 
 // akkengine/src/engine/detail/AkkEngineMutation.inc
 // Included inside AkkEngine::Impl by AkkEngineImpl.hpp.
+[[nodiscard]] static bool fitsStoredRecord(size_t keySize, size_t storedSize) noexcept {
+    return keySize <= UINT16_MAX && storedSize <= UINT16_MAX - keySize;
+}
+
+[[noreturn]] static void rejectOversizedStoredRecord() {
+    throw std::length_error("AkkEngine: key and stored value exceed the 65535-byte storage limit");
+}
+
 static void validateStoredRecord(size_t keySize, size_t storedSize) {
-    if (keySize > UINT16_MAX || storedSize > UINT16_MAX - keySize) {
-        throw std::length_error("AkkEngine: key and stored value exceed the 65535-byte storage limit");
+    if (!fitsStoredRecord(keySize, storedSize)) { rejectOversizedStoredRecord(); }
+}
+
+[[nodiscard]] bool externalizesValue(size_t valueSize) const noexcept {
+    return blobManager && valueSize >= blobManager->threshold();
+}
+
+void validatePutRecord(size_t keySize, size_t valueSize) const {
+    validateStoredRecord(keySize, externalizesValue(valueSize) ? blob::BLOB_REF_SIZE : valueSize);
+}
+
+[[nodiscard]] size_t validPutPrefix(std::span<const BatchPutEntry> entries) const {
+    size_t count = 0;
+    for (const auto& [key, value] : entries) {
+        if (!fitsStoredRecord(key.size(), externalizesValue(value.size()) ? blob::BLOB_REF_SIZE : value.size())) { break; }
+        ++count;
     }
+    return count;
+}
+
+[[nodiscard]] std::vector<uint8_t> externalizeReserved(
+    SequenceReservation& reservation, std::span<const uint8_t> value, uint8_t& flags
+) {
+    if (externalizesValue(value.size())) {
+        if (reservation.current() >= LOCAL_BLOB_ID_LIMIT) {
+            throw std::overflow_error("AkkEngine: local Blob sequence is outside encodable range");
+        }
+        reservation.beginPersistentEffects();
+    }
+    return maybeExternalize(reservation.current(), value, flags);
 }
 
 void appendAll(
-    uint64_t seq,
+    SequenceReservation& reservation,
     std::span<const uint8_t> key,
     std::span<const uint8_t> storedValue,
     uint8_t flags,
@@ -28,11 +63,14 @@ void appendAll(
     uint64_t timestampNs = 0,
     const LocalRequestApplication* request = nullptr
 ) {
-    validateStoredRecord(key.size(), storedValue.size());
+    const uint64_t seq = reservation.current();
     throwIfBackgroundFailed();
     if (localRequestRecoveryRequired) { throw std::runtime_error("Local request: reopen is required after interrupted publication"); }
     waitForVersionLogRecovery();
     memtable->throwIfFlushFailed();
+    if (seq == abortWriteTestSeq && reservation.ownsSequence()) {
+        throw std::runtime_error("AkkEngine: injected write abort before storage");
+    }
     const uint64_t fp64 = precomputedFp64 != 0 ? precomputedFp64 : computeKeyFp64(key);
     const uint64_t mini = precomputedMiniKey != 0 ? precomputedMiniKey : buildMiniKey(key);
     const bool replayingRaft = clusterConfig.usesDataConsensus() && seq <= snapshotSeq();
@@ -50,7 +88,6 @@ void appendAll(
         }
     }
     if (request) {
-        reserveLocalRequest(*request);
         const auto metadata = localRequestMetadata(*request);
         std::vector<uint8_t> envelope{'A', 'K', 'L', 'A', '1'};
         envelope.append_range(metadata);
@@ -58,23 +95,30 @@ void appendAll(
         if (envelope.size() + key.size() + wal::WalEntryHeader::SIZE > 64ull * 1024 * 1024) {
             throw std::invalid_argument("Local request: mutation exceeds WAL recovery record limit");
         }
+        reservation.beginEffects();
+        reserveLocalRequest(*request);
         localRequestRecoveryRequired = true;
         walWriter->append(key, envelope, seq, walFlags | wal::WAL_FLAG_REQUEST_APPLICATION, fp64, wal::WalAppendAck::SYNCED);
         crashAtTestPoint("request.local.after_wal");
         recordLocalRequest(metadata, seq);
         crashAtTestPoint("request.local.after_checkpoint");
     }
-    else if (walWriter && applyHead) { walWriter->append(key, storedValue, seq, walFlags, fp64, walAckForWriteDurability()); }
+    else if (walWriter && applyHead) {
+        reservation.beginEffects();
+        walWriter->append(key, storedValue, seq, walFlags, fp64, walAckForWriteDurability());
+    }
     if (versionLog) {
         const uint8_t defaultVlogFlags = sourceNodeId == vlog::ROLLBACK_NODE ? flags | vlog::VLOG_FLAG_ROLLBACK : flags;
         const uint8_t vlogFlags = versionLogFlags == 0xFF ? defaultVlogFlags : versionLogFlags;
         const auto timestamp = timestampNs == 0 ? nowNs() : timestampNs;
         if (!replayingRaft || !versionLog->containsStoredRecord(key, seq, sourceNodeId, timestamp, vlogFlags)) {
+            reservation.beginPersistentEffects();
             versionLog->appendDeferred(key, seq, sourceNodeId, timestamp, vlogFlags, storedValue);
         }
     }
 
     if (applyHead) {
+        reservation.beginEffects();
         if ((flags & MemHdr16::FLAG_TOMBSTONE) != 0) { memtable->remove(key, seq, fp64, mini); }
         else { memtable->put(key, storedValue, seq, flags, fp64, mini); }
         noteTransactionMutation(key);
@@ -82,11 +126,11 @@ void appendAll(
     if (clusterReplicationMode == cluster::ReplicationMode::PARTITIONED && !clusterConfig.usesDataConsensus()) {
         replicationStorageSeq.store(std::max(replicationStorageSeq.load(std::memory_order_relaxed), seq), std::memory_order_release);
     }
-    if (clusterConfig.usesDataConsensus()) { publishRaftAppliedSequence(seq); }
-    else {
-        markWriteCommitted(seq, knownContiguousCommit);
-        if (versionLog) { versionLog->markCommitted(seq); }
+    if (clusterConfig.usesDataConsensus()) {
+        publishRaftAppliedSequence(seq);
+        reservation.acknowledgePublished();
     }
+    else { reservation.commit(knownContiguousCommit); }
     if (request) { localRequestRecoveryRequired = false; }
 }
 
@@ -128,32 +172,88 @@ void applySnapshotRecordMemory(
     else { memtable->put(key, storedValue, seq, flags, fp64, mini); }
     if (versionLog && !clusterConfig.usesDataConsensus()) {
         versionLog->appendDeferred(key, seq, 0, nowNs(), flags, storedValue);
-        versionLog->markCommitted(seq);
     }
 }
 
-[[nodiscard]] AppliedWrite applyLocalPut(
+struct PreparedLocalReplicationWrite {
+    std::span<const uint8_t> key;
+    std::span<const uint8_t> value;
+    cluster::ReplOpType op;
+    uint64_t fp64;
+    uint64_t miniKey;
+};
+
+[[nodiscard]] static PreparedLocalReplicationWrite prepareLocalReplicationKey(
+    cluster::ReplOpType op,
     std::span<const uint8_t> key,
     std::span<const uint8_t> value,
     uint64_t fp64 = 0,
-    uint64_t miniKey = 0,
+    uint64_t miniKey = 0
+) noexcept {
+    return {key, value, op, fp64 != 0 ? fp64 : computeKeyFp64(key), miniKey != 0 ? miniKey : buildMiniKey(key)};
+}
+
+[[nodiscard]] std::optional<PreparedLocalReplicationWrite> prepareLocalReplicationWrite(
+    cluster::ReplOpType op,
+    std::span<const uint8_t> key,
+    std::span<const uint8_t> value,
+    uint64_t fp64 = 0,
+    uint64_t miniKey = 0
+) const noexcept {
+    const size_t storedSize = op == cluster::ReplOpType::REMOVE ? 0
+        : (externalizesValue(value.size()) ? blob::BLOB_REF_SIZE : value.size());
+    if (!fitsStoredRecord(key.size(), storedSize)) { return std::nullopt; }
+    return prepareLocalReplicationKey(op, key, value, fp64, miniKey);
+}
+
+[[nodiscard]] std::vector<PreparedLocalReplicationWrite> prepareLocalReplicationBatch(
+    std::span<const BatchPutEntry> entries
+) const {
+    const auto valid = entries.first(validPutPrefix(entries));
+    std::vector<PreparedLocalReplicationWrite> prepared;
+    prepared.reserve(valid.size());
+    for (const auto& [key, value] : valid) {
+        prepared.push_back(prepareLocalReplicationKey(cluster::ReplOpType::PUT, key, value));
+    }
+    return prepared;
+}
+
+[[nodiscard]] AppliedWrite appendLocalReplicationWrite(
+    SequenceReservation& reservation,
+    const PreparedLocalReplicationWrite& prepared,
     uint64_t sourceNodeId = 0,
     const LocalRequestApplication* request = nullptr
 ) {
     AppliedWrite write;
-    write.key = key;
-    write.op = cluster::ReplOpType::PUT;
+    write.seq = reservation.current();
+    write.key = prepared.key;
+    write.op = prepared.op;
     write.sourceNodeId = sourceNodeId == 0 ? nodeId : sourceNodeId;
-    applyWriteBackpressure();
-    {
-        std::lock_guard lock(writeMu);
-        write.seq = reserveWriteSeq(1);
-        write.stored = maybeExternalize(write.seq, value, write.flags);
+    if (write.op == cluster::ReplOpType::REMOVE) {
+        write.flags = MemHdr16::FLAG_TOMBSTONE;
+        removesTotal.fetch_add(1, std::memory_order_relaxed);
+    }
+    else {
+        write.stored = externalizeReserved(reservation, prepared.value, write.flags);
         putsTotal.fetch_add(1, std::memory_order_relaxed);
         if ((write.flags & MemHdr16::FLAG_BLOB) != 0) { blobPutsTotal.fetch_add(1, std::memory_order_relaxed); }
-        appendAll(write.seq, key, write.stored, write.flags, write.sourceNodeId, fp64, miniKey, 0xFF, false, 0, request);
     }
+    appendAll(reservation, write.key, write.stored, write.flags, write.sourceNodeId, prepared.fp64, prepared.miniKey, 0xFF, false, 0, request);
     return write;
+}
+
+[[nodiscard]] AppliedWrite applyLocalReplicationWrite(
+    const std::optional<PreparedLocalReplicationWrite>& prepared,
+    uint64_t sourceNodeId = 0,
+    const LocalRequestApplication* request = nullptr
+) {
+    // Report validation errors under ordered admission to preserve the
+    // ownership checks and outcome classification of the original write.
+    if (!prepared) { rejectOversizedStoredRecord(); }
+    applyWriteBackpressure();
+    std::lock_guard lock(writeMu);
+    SequenceReservation reservation{*this, 1};
+    return appendLocalReplicationWrite(reservation, *prepared, sourceNodeId, request);
 }
 
 void applyLocalPutUnreplicated(
@@ -163,157 +263,73 @@ void applyLocalPutUnreplicated(
     uint64_t miniKey = 0,
     uint64_t sourceNodeId = 0
 ) {
-    uint8_t flags = MemHdr16::FLAG_NORMAL;
+    const bool externalize = externalizesValue(value.size());
+    validateStoredRecord(key.size(), externalize ? blob::BLOB_REF_SIZE : value.size());
     const uint64_t writeSourceNodeId = sourceNodeId == 0 ? nodeId : sourceNodeId;
     applyWriteBackpressure();
-    if (canUseParallelWriteAdmission()) {
-        const uint64_t resolvedFp64 = fp64 != 0 ? fp64 : (key.empty() ? 0 : computeKeyFp64(key.data(), key.size()));
-        const uint64_t resolvedMiniKey = miniKey != 0 ? miniKey : (key.empty() ? 0 : buildMiniKey(key.data(), key.size()));
-        if (usesKeySequenceOrder()) {
-            std::lock_guard lock{keySequenceOrderMutex(resolvedFp64, key.size())};
-            const uint64_t seq = reserveWriteSeq(1);
-            try {
-                putsTotal.fetch_add(1, std::memory_order_relaxed);
-                appendAll(seq, key, value, flags, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
-            }
-            catch (...) {
-                markKeySequenceFailure(std::current_exception());
-                throw;
-            }
-            return;
-        }
-        const uint64_t seq = reserveWriteSeq(1);
-        putsTotal.fetch_add(1, std::memory_order_relaxed);
-        appendAll(seq, key, value, flags, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
-        return;
-    }
-
-    std::lock_guard lock(writeMu);
-    const uint64_t seq = reserveWriteSeq(1);
+    const uint64_t resolvedFp64 = fp64 != 0 ? fp64 : computeKeyFp64(key);
+    const uint64_t resolvedMiniKey = miniKey != 0 ? miniKey : buildMiniKey(key);
+    auto keyLock = lockKeyWriteStripe(resolvedFp64, key.size());
+    SequenceReservation reservation{*this, 1};
     putsTotal.fetch_add(1, std::memory_order_relaxed);
-
-    if (blobManager && value.size() >= blobManager->threshold()) {
-        auto stored = maybeExternalize(seq, value, flags);
-        if ((flags & MemHdr16::FLAG_BLOB) != 0) { blobPutsTotal.fetch_add(1, std::memory_order_relaxed); }
-        appendAll(seq, key, stored, flags, writeSourceNodeId, fp64, miniKey, 0xFF, true);
-        return;
+    if (externalize) {
+        uint8_t flags = MemHdr16::FLAG_NORMAL;
+        auto stored = externalizeReserved(reservation, value, flags);
+        blobPutsTotal.fetch_add(1, std::memory_order_relaxed);
+        appendAll(reservation, key, stored, flags, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
     }
-
-    appendAll(seq, key, value, flags, writeSourceNodeId, fp64, miniKey, 0xFF, true);
+    else {
+        appendAll(reservation, key, value, MemHdr16::FLAG_NORMAL, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
+    }
 }
 
-[[nodiscard]] std::vector<AppliedWrite> applyLocalPutBatch(std::span<const BatchPutEntry> entries) {
+[[nodiscard]] std::vector<AppliedWrite> applyLocalReplicationBatch(
+    std::span<const PreparedLocalReplicationWrite> prepared, size_t entryCount
+) {
     std::vector<AppliedWrite> writes;
-    writes.reserve(entries.size());
-    if (!entries.empty()) { applyWriteBackpressure(); }
+    writes.reserve(prepared.size());
+    if (!prepared.empty()) { applyWriteBackpressure(); }
 
     std::lock_guard lock(writeMu);
-    const uint64_t baseSeq = reserveWriteSeq(entries.size());
-    for (const auto& [i, entry] : std::views::enumerate(entries)) {
-        const auto& [key, value] = entry;
-        AppliedWrite write;
-        write.seq = baseSeq + i;
-        write.key = key;
-        write.op = cluster::ReplOpType::PUT;
-        write.sourceNodeId = nodeId;
-        write.stored = maybeExternalize(write.seq, value, write.flags);
-        putsTotal.fetch_add(1, std::memory_order_relaxed);
-        if ((write.flags & MemHdr16::FLAG_BLOB) != 0) { blobPutsTotal.fetch_add(1, std::memory_order_relaxed); }
-        appendAll(write.seq, write.key, write.stored, write.flags, nodeId);
-        writes.push_back(std::move(write));
+    SequenceReservation reservation{*this, prepared.size()};
+    for (const auto& write : prepared) {
+        writes.push_back(appendLocalReplicationWrite(reservation, write));
     }
+    if (prepared.size() != entryCount) { rejectOversizedStoredRecord(); }
     return writes;
 }
 
 void applyLocalPutBatchUnreplicated(std::span<const BatchPutEntry> entries) {
-    if (!entries.empty()) { applyWriteBackpressure(); }
-    if (canUseParallelWriteAdmission()) {
-        std::vector<std::unique_lock<std::mutex>> keyOrderLocks;
-        const bool keySequenceOrder = usesKeySequenceOrder();
-        if (keySequenceOrder) { keyOrderLocks = lockKeySequenceOrderStripes(entries); }
-        const uint64_t baseSeq = reserveWriteSeq(entries.size());
-        try {
-            for (const auto& [i, entry] : std::views::enumerate(entries)) {
-                const auto& [key, value] = entry;
-                putsTotal.fetch_add(1, std::memory_order_relaxed);
-                appendAll(baseSeq + i, key, value, MemHdr16::FLAG_NORMAL, nodeId);
-            }
-        }
-        catch (...) {
-            if (keySequenceOrder) { markKeySequenceFailure(std::current_exception()); }
-            throw;
-        }
-        return;
-    }
-
-    std::lock_guard lock(writeMu);
-    const uint64_t baseSeq = reserveWriteSeq(entries.size());
-    for (const auto& [i, entry] : std::views::enumerate(entries)) {
-        const auto& [key, value] = entry;
-        uint8_t flags = MemHdr16::FLAG_NORMAL;
+    const size_t prefix = validPutPrefix(entries);
+    const auto valid = entries.first(prefix);
+    if (!valid.empty()) { applyWriteBackpressure(); }
+    const auto keyLocks = lockKeyWriteStripes(valid);
+    SequenceReservation reservation{*this, valid.size()};
+    for (const auto& [key, value] : valid) {
         putsTotal.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t seq = baseSeq + i;
-
-        if (blobManager && value.size() >= blobManager->threshold()) {
-            auto stored = maybeExternalize(seq, value, flags);
-            if ((flags & MemHdr16::FLAG_BLOB) != 0) { blobPutsTotal.fetch_add(1, std::memory_order_relaxed); }
-            appendAll(seq, key, stored, flags, nodeId, 0, 0, 0xFF, true);
+        if (externalizesValue(value.size())) {
+            uint8_t flags = MemHdr16::FLAG_NORMAL;
+            auto stored = externalizeReserved(reservation, value, flags);
+            blobPutsTotal.fetch_add(1, std::memory_order_relaxed);
+            appendAll(reservation, key, stored, flags, nodeId);
         }
-        else { appendAll(seq, key, value, flags, nodeId, 0, 0, 0xFF, true); }
+        else {
+            appendAll(reservation, key, value, MemHdr16::FLAG_NORMAL, nodeId);
+        }
     }
-}
-
-[[nodiscard]] AppliedWrite applyLocalRemove(
-    std::span<const uint8_t> key,
-    uint64_t fp64 = 0,
-    uint64_t miniKey = 0,
-    uint64_t sourceNodeId = 0,
-    const LocalRequestApplication* request = nullptr
-) {
-    AppliedWrite write;
-    write.key = key;
-    write.op = cluster::ReplOpType::REMOVE;
-    write.flags = MemHdr16::FLAG_TOMBSTONE;
-    write.sourceNodeId = sourceNodeId == 0 ? nodeId : sourceNodeId;
-    applyWriteBackpressure();
-    {
-        std::lock_guard lock(writeMu);
-        write.seq = reserveWriteSeq(1);
-        removesTotal.fetch_add(1, std::memory_order_relaxed);
-        appendAll(write.seq, key, {}, write.flags, write.sourceNodeId, fp64, miniKey, 0xFF, false, 0, request);
-    }
-    return write;
+    if (prefix != entries.size()) { validatePutRecord(entries[prefix].key.size(), entries[prefix].value.size()); }
 }
 
 void applyLocalRemoveUnreplicated(std::span<const uint8_t> key, uint64_t fp64 = 0, uint64_t miniKey = 0, uint64_t sourceNodeId = 0) {
+    validateStoredRecord(key.size(), 0);
     const uint64_t writeSourceNodeId = sourceNodeId == 0 ? nodeId : sourceNodeId;
     applyWriteBackpressure();
-    if (canUseParallelWriteAdmission()) {
-        const uint64_t resolvedFp64 = fp64 != 0 ? fp64 : (key.empty() ? 0 : computeKeyFp64(key.data(), key.size()));
-        const uint64_t resolvedMiniKey = miniKey != 0 ? miniKey : (key.empty() ? 0 : buildMiniKey(key.data(), key.size()));
-        if (usesKeySequenceOrder()) {
-            std::lock_guard lock{keySequenceOrderMutex(resolvedFp64, key.size())};
-            const uint64_t seq = reserveWriteSeq(1);
-            try {
-                removesTotal.fetch_add(1, std::memory_order_relaxed);
-                appendAll(seq, key, {}, MemHdr16::FLAG_TOMBSTONE, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
-            }
-            catch (...) {
-                markKeySequenceFailure(std::current_exception());
-                throw;
-            }
-            return;
-        }
-        const uint64_t seq = reserveWriteSeq(1);
-        removesTotal.fetch_add(1, std::memory_order_relaxed);
-        appendAll(seq, key, {}, MemHdr16::FLAG_TOMBSTONE, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
-        return;
-    }
-
-    std::lock_guard lock(writeMu);
-    const uint64_t seq = reserveWriteSeq(1);
+    const uint64_t resolvedFp64 = fp64 != 0 ? fp64 : computeKeyFp64(key);
+    const uint64_t resolvedMiniKey = miniKey != 0 ? miniKey : buildMiniKey(key);
+    auto keyLock = lockKeyWriteStripe(resolvedFp64, key.size());
+    SequenceReservation reservation{*this, 1};
     removesTotal.fetch_add(1, std::memory_order_relaxed);
-    appendAll(seq, key, {}, MemHdr16::FLAG_TOMBSTONE, writeSourceNodeId, fp64, miniKey, 0xFF, true);
+    appendAll(reservation, key, {}, MemHdr16::FLAG_TOMBSTONE, writeSourceNodeId, resolvedFp64, resolvedMiniKey);
 }
 
 void replicateCommitted(const AppliedWrite& write) {
@@ -391,11 +407,9 @@ void applyReplicaRecord(
         }
         if (!accepted) { throw std::runtime_error("AkkEngine: remote STRIPE write is not from its owner or targets the wrong shard"); }
     }
-    const uint64_t storageSeq = clusterReplicationMode == cluster::ReplicationMode::STRIPE
-                                    ? memtable->reserveSeq(1)
-                                    : partitionedRemote
-                                    ? reserveWriteSeq(1)
-                                    : seq;
-    appendAll(storageSeq, key, value, flags, sourceNodeId, 0, 0, vlogFlags, false, timestampNs);
+    const bool allocatedLocally = clusterReplicationMode == cluster::ReplicationMode::STRIPE || partitionedRemote;
+    SequenceReservation reservation{*this, allocatedLocally ? 1u : 0u, seq};
+    const uint64_t storageSeq = reservation.current();
+    appendAll(reservation, key, value, flags, sourceNodeId, 0, 0, vlogFlags, false, timestampNs);
     memtable->advanceSeq(storageSeq);
 }

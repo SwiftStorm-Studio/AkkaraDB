@@ -32,7 +32,6 @@ namespace {
             if (backend == 1) { return std::make_unique<mt::BPTreeMemTable>(); }
             return std::make_unique<mt::ARTMemTable>();
         };
-        options.runtime.writeAdmission = Options::WriteAdmissionMode::PARALLEL;
         options.runtime.writeVisibility = Options::WriteVisibilityMode::APPLIED;
         options.runtime.sequence.allocation = Options::SequenceAllocationMode::THREAD_LOCAL_RANGES;
         options.runtime.sequence.threadLocalRangeSize = 2;

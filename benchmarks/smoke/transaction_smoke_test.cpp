@@ -34,7 +34,7 @@ static AkkEngineOptions memoryOptions() {
     options.components.walEnabled = false; options.components.sstEnabled = false;
     options.components.manifestEnabled = false; options.components.blobEnabled = false;
     options.components.versionLogEnabled = false; options.components.clusterEnabled = false;
-    options.memtable.shardCount = 2; options.runtime.relaxedConcurrentWrites = true;
+    options.memtable.shardCount = 2;
     return options;
 }
 static AkkEngineOptions persistentOptions(const fs::path& dir, int mode = 0) {

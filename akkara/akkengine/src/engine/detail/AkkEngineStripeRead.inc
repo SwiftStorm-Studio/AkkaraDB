@@ -113,9 +113,11 @@ uint64_t writeStripeLocal(
     validateStoredRecord(key.size(), value.size());
     std::lock_guard lock{writeMu};
     try {
-        if (seq == 0) { seq = memtable->reserveSeq(1); }
+        const bool allocatedLocally = seq == 0;
+        SequenceReservation reservation{*this, allocatedLocally ? 1u : 0u, seq};
+        seq = reservation.current();
         const uint8_t flags = op == cluster::ReplOpType::REMOVE ? MemHdr16::FLAG_TOMBSTONE : MemHdr16::FLAG_NORMAL;
-        appendAll(seq, key, value, flags, sourceNodeId == 0 ? nodeId : sourceNodeId, 0, 0, versionLogFlags, true);
+        appendAll(reservation, key, value, flags, sourceNodeId == 0 ? nodeId : sourceNodeId, 0, 0, versionLogFlags, true);
         forceClusterLocalDurable();
         return seq;
     }

@@ -23,10 +23,24 @@ struct QueryRange {
     bool dedupeIndexPks = false;
 };
 
+struct QueryPlanCost {
+    size_t tableRows;
+    double indexCandidates;
+    double tableCost;
+    double indexCost;
+};
+
 struct QueryPlan {
     QuerySourceKind kind = QuerySourceKind::TABLE;
     std::vector<QueryRange> ranges;
     int score = 0;
+    std::optional<std::vector<uint8_t>> pointPkBytes;
+    bool requiredIndexUnavailable = false;
+    std::optional<QueryPlanCost> cost;
+
+    void requireExecutable() const {
+        if (requiredIndexUnavailable) { throw std::logic_error("AkkaraDB query: no usable index for FORCE_INDEX"); }
+    }
 };
 
 class QuerySource {
@@ -49,7 +63,14 @@ class QuerySource {
         friend class PackedTable;
 
         QuerySource(const PackedTable* table, QueryPlan plan)
-            : table_{table}, kind_{plan.kind}, ranges_{std::move(plan.ranges)}, scanArena_{std::make_unique<core::BufferArena>()} {
+            : table_{table}, kind_{plan.kind}, ranges_{std::move(plan.ranges)} {
+            if (plan.pointPkBytes) {
+                Entry entry;
+                if (table_->getByPkBytes(*plan.pointPkBytes, entry)) { pending_ = std::move(entry); }
+                return;
+            }
+            if (ranges_.empty()) { return; }
+            scanArena_ = std::make_unique<core::BufferArena>();
             openNextRange();
             advance();
         }
@@ -202,11 +223,7 @@ class QueryView {
                 std::optional<Entry> current_;
         };
 
-        [[nodiscard]] Iterator begin() const {
-            QueryPlan plan;
-            table_->makeQueryPlan(expr_, plan);
-            return Iterator{QuerySource{table_, std::move(plan)}, expr_, limit_};
-        }
+        [[nodiscard]] Iterator begin() const { return beginWithRowGoal(limit_); }
 
         [[nodiscard]] typename Iterator::Sentinel end() const noexcept { return {}; }
 
@@ -216,7 +233,8 @@ class QueryView {
             return QueryView<query::Logical<query::Op::AND, Expr, StoredNextExpr>>{
                 table_,
                 query::Logical<query::Op::AND, Expr, StoredNextExpr>{expr_, std::forward<NextExpr>(nextExpr)},
-                limit_
+                limit_,
+                scanMode_
             };
         }
 
@@ -228,7 +246,8 @@ class QueryView {
             return QueryView<query::Logical<query::Op::AND, Expr, NextExpr>>{
                 table_,
                 query::Logical<query::Op::AND, Expr, NextExpr>{expr_, std::move(next)},
-                limit_
+                limit_,
+                scanMode_
             };
         }
         #else
@@ -242,8 +261,19 @@ class QueryView {
             return out;
         }
 
+        [[nodiscard]] QueryView scanMode(query::ScanMode mode) const {
+            QueryView out{*this};
+            out.scanMode_ = mode;
+            return out;
+        }
+
+        [[nodiscard]] std::string explain() const {
+            constexpr auto predicate = std::is_same_v<Expr, query::AlwaysTrue> ? "none" : "typed_expression";
+            return table_->explainQueryPlan(planQuery(limit_), scanMode_, limit_, predicate);
+        }
+
         [[nodiscard]] std::optional<Entry> first() const {
-            auto it = begin();
+            auto it = beginWithRowGoal(limit_ == 0 ? 0 : 1);
             if (it != end()) { return *it; }
             return std::nullopt;
         }
@@ -269,13 +299,28 @@ class QueryView {
     private:
         friend class PackedTable;
 
-        QueryView(const PackedTable* table, Expr expr, std::optional<size_t> limit = std::nullopt)
-            : table_{table}, expr_{std::move(expr)}, limit_{limit} {}
+        QueryView(
+            const PackedTable* table, Expr expr, std::optional<size_t> limit = std::nullopt,
+            query::ScanMode scanMode = query::ScanMode::AUTO
+        ) : table_{table}, expr_{std::move(expr)}, limit_{limit}, scanMode_{scanMode} {}
+
+        [[nodiscard]] QueryPlan planQuery(std::optional<size_t> rowGoal) const {
+            return table_->makeQueryPlan(expr_, scanMode_, rowGoal);
+        }
+
+        [[nodiscard]] Iterator beginWithRowGoal(std::optional<size_t> rowGoal) const {
+            auto plan = planQuery(rowGoal);
+            plan.requireExecutable();
+            return Iterator{QuerySource{table_, std::move(plan)}, expr_, limit_};
+        }
 
         const PackedTable* table_;
         Expr expr_;
         std::optional<size_t> limit_;
+        query::ScanMode scanMode_;
 };
+
+void analyzeQueryStatistics() { collectQueryStatistics(); }
 
 [[nodiscard]] QueryView<query::AlwaysTrue> query() const { return QueryView<query::AlwaysTrue>{this, query::AlwaysTrue{}}; }
 

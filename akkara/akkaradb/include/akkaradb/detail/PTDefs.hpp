@@ -61,10 +61,9 @@ struct SetNullDeleteDef {
 
 struct UpdateCascadeDef {
     void* source;
-    void* target;
     std::string fieldName;
     std::string targetFieldName;
-    void (*cascadeUpdate)(const Entity&, const Entity&, void*, void*);
+    void (*cascadeUpdate)(const Entity&, const Entity&, void*, bool validateOnly);
 };
 
 struct UpdateRestrictDef {

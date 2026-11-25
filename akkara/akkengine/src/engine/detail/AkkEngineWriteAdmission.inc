@@ -9,40 +9,29 @@
 
 // akkengine/src/engine/detail/AkkEngineWriteAdmission.inc
 // Included inside AkkEngine::Impl by AkkEngineImpl.hpp.
-[[nodiscard]] bool canUseParallelWriteAdmission() const noexcept {
-    const bool supported = !walWriter && !blobManager && !clusterRuntime;
-    const bool explicitSupported = !blobManager && !clusterRuntime;
-    switch (opts.runtime.writeAdmission) {
-        case AkkEngineOptions::WriteAdmissionMode::SERIAL: return false;
-        case AkkEngineOptions::WriteAdmissionMode::PARALLEL: return explicitSupported;
-        case AkkEngineOptions::WriteAdmissionMode::AUTO: return opts.runtime.relaxedConcurrentWrites && supported;
-    }
-    return false;
-}
-
-[[nodiscard]] bool usesKeySequenceOrder() const noexcept {
-    return canUseParallelWriteAdmission() && opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE;
-}
-
-[[nodiscard]] std::mutex& keySequenceOrderMutex(uint64_t fp64, size_t keySize) noexcept {
+[[nodiscard]] static size_t keyWriteStripeIndex(uint64_t fp64, size_t keySize) noexcept {
     const uint64_t route = fp64 ^ (keySize * 0x9E3779B97F4A7C15ULL);
-    return (*keySequenceOrderMu)[route & (KEY_SEQUENCE_ORDER_STRIPES - 1u)];
+    return route & (KEY_WRITE_STRIPES - 1u);
 }
 
-[[nodiscard]] std::vector<std::unique_lock<std::mutex>> lockKeySequenceOrderStripes(std::span<const BatchPutEntry> entries) {
+[[nodiscard]] std::unique_lock<std::mutex> lockKeyWriteStripe(uint64_t fp64, size_t keySize) {
+    if (!keyWriteStripes) { return {}; }
+    return std::unique_lock{(*keyWriteStripes)[keyWriteStripeIndex(fp64, keySize)]};
+}
+
+[[nodiscard]] std::vector<std::unique_lock<std::mutex>> lockKeyWriteStripes(std::span<const BatchPutEntry> entries) {
+    if (!keyWriteStripes) { return {}; }
     std::vector<size_t> stripes;
     stripes.reserve(entries.size());
     for (const auto& [key, value] : entries) {
-        const uint64_t fp64 = key.empty() ? 0 : computeKeyFp64(key.data(), key.size());
-        const uint64_t route = fp64 ^ (key.size() * 0x9E3779B97F4A7C15ULL);
-        stripes.push_back(route & (KEY_SEQUENCE_ORDER_STRIPES - 1u));
+        stripes.push_back(keyWriteStripeIndex(computeKeyFp64(key), key.size()));
     }
     std::ranges::sort(stripes);
     stripes.erase(std::ranges::unique(stripes).begin(), stripes.end());
 
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(stripes.size());
-    for (const size_t stripe : stripes) { locks.emplace_back((*keySequenceOrderMu)[stripe]); }
+    for (const size_t stripe : stripes) { locks.emplace_back((*keyWriteStripes)[stripe]); }
     return locks;
 }
 

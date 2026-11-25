@@ -280,7 +280,8 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
             return;
         }
     }
-    const uint64_t storageSeq = partitionOwner != 0 ? reserveWriteSeq(1) : seq;
+    SequenceReservation reservation{*this, partitionOwner != 0 ? 1u : 0u, seq};
+    const uint64_t storageSeq = reservation.current();
     bool transactionState = false;
     uint64_t snapshotWalRecordCount = 0;
     auto blobReadPin = blobManager ? blobManager->pinReads() : blob::BlobManager::ReadPin{};
@@ -298,13 +299,14 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
     for (const auto& record : scanGenerator(arena, std::move(mt), std::move(sst), blobManager.get(), std::move(blobReadPin))) {
         const std::string key{reinterpret_cast<const char*>(record.key.data()), record.key.size()};
         if (inScope(record.key) && !pendingSnapshotKeys.contains(key)) {
+            if (walWriter) { reservation.beginEffects(); }
             appendSnapshotWalRecord(storageSeq, record.key, {}, MemHdr16::FLAG_TOMBSTONE, 0);
             ++snapshotWalRecordCount;
         }
     }
 
     for (uint64_t i = 0; i < stagedEntryCount; ++i) {
-        const auto entry = readStagedSnapshotRecord(staged, storageSeq, i + 1, true, storedHistoryThrough);
+        const auto entry = readStagedSnapshotRecord(staged, storageSeq, i + 1, true, storedHistoryThrough, &reservation);
         if (entry.transaction) {
             if (entry.transactionKind == cluster::detail::SnapshotRecordKind::TRANSACTION) {
                 if (transactionState || decodeDistributedState(entry.storedValue).sequence != seq) {
@@ -318,10 +320,12 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
             // Applied Raft prefixes are common to all holders. History
             // reaches disk before the KV snapshot commit advances that prefix.
             if (versionLog && !entry.historyPresent) {
+                reservation.beginEffects();
                 versionLog->appendDeferred(entry.key, entry.sequence, entry.source, entry.timestamp, entry.flags, entry.storedValue);
             }
             continue;
         }
+        if (walWriter) { reservation.beginEffects(); }
         appendSnapshotWalRecord(storageSeq, entry.key, entry.storedValue, entry.flags, entry.fp64);
         ++snapshotWalRecordCount;
     }
@@ -334,6 +338,7 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
     if (versionLog && clusterConfig.usesDataConsensus()) { versionLog->forceSync(); }
 
     if (walWriter) {
+        reservation.beginEffects();
         crashAtTestPoint("snapshot.finish.after_wal_records");
         appendSnapshotWalCommit(storageSeq, snapshotWalRecordCount);
         if (partitionOwner == 0) { durableReplicaSnapshotSeq = std::max(durableReplicaSnapshotSeq, seq); }
@@ -349,6 +354,8 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
     for (const auto& record : scanGenerator(applyArena, std::move(applyMt), std::move(applySst), blobManager.get(), std::move(applyBlobReadPin))) {
         const std::string key{reinterpret_cast<const char*>(record.key.data()), record.key.size()};
         if (inScope(record.key) && !pendingSnapshotKeys.contains(key)) {
+            if (partitionOwner != 0 && versionLog) { reservation.beginPersistentEffects(); }
+            else { reservation.beginEffects(); }
             applySnapshotRecordMemory(storageSeq, record.key, {}, MemHdr16::FLAG_TOMBSTONE);
         }
     }
@@ -364,6 +371,8 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
     for (uint64_t i = 0; i < stagedEntryCount; ++i) {
         const auto entry = readStagedSnapshotRecord(applyStaged, storageSeq, i + 1, false);
         if (entry.history || entry.transaction) { continue; }
+        if (partitionOwner != 0 && versionLog) { reservation.beginPersistentEffects(); }
+        else { reservation.beginEffects(); }
         applySnapshotRecordMemory(storageSeq, entry.key, entry.storedValue, entry.flags, entry.fp64, entry.miniKey);
     }
     if (applyStaged.get(trailing)) { throw std::runtime_error("AkkEngine: trailing bytes in replication snapshot staging file"); }
@@ -389,12 +398,13 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
     memtable->advanceSeq(storageSeq);
     if (partitionOwner != 0) {
         replicationStorageSeq.store(std::max(replicationStorageSeq.load(std::memory_order_relaxed), storageSeq), std::memory_order_release);
-        markWriteCommitted(storageSeq);
+        reservation.commit(false);
     }
     else {
         // A whole-database snapshot replaces the entire prefix.
         resetCommittedSeq(std::max(committedSeq.load(std::memory_order_acquire), seq));
-        if (versionLog && clusterConfig.usesDataConsensus()) { versionLog->seedCommittedSeq(seq); }
+        if (versionLog) { versionLog->seedCommittedSeq(seq); }
+        reservation.acknowledgePublished();
     }
     commitCv.notify_all();
     applyStaged.close();

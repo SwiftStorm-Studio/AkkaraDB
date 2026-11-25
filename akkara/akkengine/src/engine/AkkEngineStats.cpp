@@ -13,7 +13,7 @@
 namespace akkaradb::engine {
     EngineStats AkkEngine::Impl::stats() noexcept {
     EngineStats out;
-    OperationGuard operation{*this, false};
+    OperationGuard operation{*this, false, true};
     if (!operation) { return out; }
 
     out.currentSeq = snapshotSeq();
@@ -36,7 +36,6 @@ namespace akkaradb::engine {
     out.existsTotal = existsTotal.load(std::memory_order_relaxed);
     out.scansTotal = scansTotal.load(std::memory_order_relaxed);
     out.blobPutsTotal = blobPutsTotal.load(std::memory_order_relaxed);
-    out.config.writeAdmission = static_cast<uint32_t>(opts.runtime.writeAdmission);
     out.config.writeDurability = static_cast<uint32_t>(opts.runtime.writeDurability);
     out.config.writeVisibility = static_cast<uint32_t>(opts.runtime.writeVisibility);
     out.config.readVisibility = static_cast<uint32_t>(opts.runtime.visibility.readVisibility);
@@ -238,7 +237,7 @@ namespace akkaradb::engine {
                     continue;
                 }
                 if (child) {
-                    OperationGuard childOperation{*child->impl_, false};
+                    OperationGuard childOperation{*child->impl_, false, true};
                     cluster::RaftRuntimeStats observed;
                     if (childOperation) {
                         observed = child->impl_->clusterRuntime->raftStats();

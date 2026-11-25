@@ -11,9 +11,13 @@
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/core/record/KeyFingerprint.hpp"
+#include "akk/engine/blob/BlobManager.hpp"
 #include "akk/engine/manifest/Manifest.hpp"
 #include "akk/engine/memtable/SkipListMemTable.hpp"
+#include "akk/engine/wal/WalFraming.hpp"
+#include "akk/engine/wal/WalRecovery.hpp"
 #include "akk/engine/wal/WalWriter.hpp"
+#include "akk/cpu/CRC32C.hpp"
 
 #include "TestErrorHandlers.hpp"
 
@@ -112,7 +116,6 @@ namespace {
         namespace wal = akkaradb::engine::wal;
 
         auto options = persistentOptions(dir);
-        options.runtime.writeAdmission = akkaradb::engine::AkkEngineOptions::WriteAdmissionMode::PARALLEL;
         options.runtime.writePolicy = akkaradb::engine::AkkEngineOptions::WritePolicyPreset::CUSTOM;
         options.runtime.writeDurability = walExecution == wal::WalExecutionMode::ASYNC
                                               ? akkaradb::engine::AkkEngineOptions::WriteDurabilityMode::WRITTEN
@@ -465,6 +468,79 @@ namespace {
         }
     }
 
+    akkaradb::engine::AkkEngineOptions blobRecoveryOptions(const fs::path& dir) {
+        auto options = persistentOptions(dir);
+        options.components.blobEnabled = true;
+        options.components.versionLogEnabled = true;
+        options.blob.thresholdBytes = 8;
+        return options;
+    }
+
+    int runBlobCrashWriter(const std::string& point, const fs::path& dir) {
+        auto engine = akkaradb::engine::AkkEngine::open(blobRecoveryOptions(dir));
+        engine->put(bytes("stable"), bytes("stable blob value"));
+        engine->forceSync();
+        setCrashPoint(point);
+        engine->put(bytes("lost"), bytes("orphan blob value"));
+        return 1;
+    }
+
+    void runBlobSequenceRecoveryTest(const fs::path& executable) {
+        using akkaradb::engine::AkkEngine;
+        using akkaradb::engine::blob::BlobManager;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto dir = fs::temp_directory_path() / ("akkaradb_blob_sequence_recovery_" + std::to_string(stamp));
+        auto options = blobRecoveryOptions(dir);
+        const auto command = crashChildCommand(executable, "--blob-crash-writer", "blob.after_write_before_reference", dir);
+        require(std::system(command.c_str()) == expectedCrashStatus(), "writer did not crash after creating the orphan Blob");
+
+        fs::path orphan;
+        {
+            auto blobs = BlobManager::create(dir / "blobs", options.blob);
+            orphan = blobs->blobPath(2);
+            require(fs::is_regular_file(orphan), "crash must leave Blob ID 2 on disk");
+            // A Raft Blob ID in the same directory must not move the local sequence.
+            blobs->write((uint64_t{1} << 62) | 7, bytes("raft blob value"));
+        }
+
+        const std::vector<uint8_t> replacement(32, 'n');
+        {
+            auto engine = AkkEngine::open(options);
+            require(engine->get(bytes("stable")).has_value(), "recovery lost the preceding durable Blob");
+            require(!engine->get(bytes("lost")) && !engine->getAt(bytes("lost"), 2), "recovery exposed the orphan Blob");
+            engine->put(bytes("replacement"), replacement);
+            require(engine->get(bytes("replacement")) == std::optional{replacement}, "new write reused an existing Blob ID");
+            require(engine->stats().currentSeq == 3, "recovery must advance past the local orphan ID only");
+            require(engine->getAt(bytes("replacement"), 3) == std::optional{replacement}, "VersionLog did not publish beyond the orphan ID");
+        }
+        {
+            auto engine = AkkEngine::open(options);
+            require(engine->get(bytes("replacement")) == std::optional{replacement}, "replacement Blob did not survive a second reopen");
+            require(fs::is_regular_file(orphan), "sequence recovery must leave orphan cleanup to Blob GC");
+        }
+        options.components.versionLogEnabled = false;
+        using EngineOptions = akkaradb::engine::AkkEngineOptions;
+        options.runtime.visibility.readVisibility = EngineOptions::ReadVisibilityMode::APPLIED;
+        options.runtime.sequence.allocation = EngineOptions::SequenceAllocationMode::THREAD_LOCAL_RANGES;
+        options.runtime.sequence.threadLocalRangeSize = 8;
+        {
+            auto engine = AkkEngine::open(options);
+            engine->put(bytes("range"), replacement);
+        }
+        {
+            auto blobs = BlobManager::create(dir / "blobs", options.blob);
+            require(fs::is_regular_file(blobs->blobPath(4)), "a fresh range must start after the last recovered sequence");
+            blobs->write(5, bytes("second orphan blob"));
+        }
+        {
+            auto engine = AkkEngine::open(options);
+            engine->put(bytes("new range"), replacement);
+            require(engine->get(bytes("new range")) == std::optional{replacement}, "reopen reused an old thread-local sequence range");
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
     void runRecoveryTest(const fs::path& executable) {
         const fs::path dir = fs::temp_directory_path() / "akkaradb_engine_recovery_smoke";
         std::error_code ec;
@@ -656,6 +732,131 @@ namespace {
             throw;
         }
         clearTestWalSegmentBytes();
+        fs::remove_all(dir, ec);
+    }
+
+    akkaradb::engine::AkkEngineOptions shardedVlogRecoveryOptions(const fs::path& dir) {
+        namespace engine = akkaradb::engine;
+        namespace wal = engine::wal;
+        engine::AkkEngineOptions options;
+        options.paths.dataDir = dir;
+        options.components.blobEnabled = false;
+        options.components.manifestEnabled = false;
+        options.components.sstEnabled = false;
+        options.components.versionLogEnabled = true;
+        options.memtable.shardCount = 1;
+        options.memtable.flushMode = engine::memtable::MemTableFlushMode::MANUAL_ONLY;
+        options.runtime.forceFlushOnClose = false;
+        options.runtime.forceSyncOnClose = true;
+        options.runtime.writeDurability = engine::AkkEngineOptions::WriteDurabilityMode::SYNCED;
+        options.runtime.truncateCorruptWalOnRecovery = true;
+        options.wal.shardCount = 2;
+        options.wal.execution = wal::WalExecutionMode::INLINE;
+        options.wal.syncPolicy = wal::WalSyncPolicy::ALWAYS;
+        options.vlog.syncMode = engine::vlog::VLogSyncMode::SYNC;
+        return options;
+    }
+
+    #include "detail/vlog_startup_failure_regression.inc"
+    #include "detail/vlog_rollback_recovery_regression.inc"
+
+    void runVersionLogSupplementMarkerIntegrityTest() {
+        namespace engine = akkaradb::engine;
+        const fs::path dir = fs::temp_directory_path() / "akkaradb_vlog_supplement_marker_smoke";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        auto options = shardedVlogRecoveryOptions(dir);
+        { auto db = engine::AkkEngine::open(options); db->close(); }
+        const auto path = dir / "wal" / "versionlog-supplement.pending";
+        const auto writeMarker = [&](std::span<const uint8_t> bytes) {
+            std::ofstream out{path, std::ios::binary | std::ios::trunc};
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            require(static_cast<bool>(out), "failed to write test supplement marker");
+        };
+        std::array<uint8_t, 9> marker{'A', 'K', 'V', 'R', '2', 0, 0, 0, 0};
+        const auto crc = akkaradb::cpu::CRC32C(reinterpret_cast<const std::byte*>(marker.data()), 5);
+        for (size_t i = 0; i < 4; ++i) { marker[5 + i] = static_cast<uint8_t>(crc >> (8 * i)); }
+        marker[3] = 'C';
+        writeMarker(marker);
+        requireRuntimeError([&] { (void)engine::AkkEngine::open(options); }, "corrupt supplement marker must fail open");
+        const std::array<uint8_t, 5> legacy{'A', 'K', 'V', 'R', '1'};
+        writeMarker(legacy);
+        { auto db = engine::AkkEngine::open(options); db->close(); }
+        require(!fs::exists(path), "legacy pending supplement marker was not completed");
+        fs::remove_all(dir, ec);
+    }
+
+    void runVersionLogSupplementsCorruptWalAcrossShardsTest(const fs::path& executable, const std::string& crashPoint, bool noWalSync = false) {
+        namespace engine = akkaradb::engine;
+        namespace wal = engine::wal;
+        const fs::path dir = fs::temp_directory_path() / "akkaradb_vlog_wal_shards_smoke";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        require(!ec, "failed to create sharded WAL recovery test directory");
+
+        const std::string lostKey = "lost-key";
+        std::string updatedKey = "updated-key";
+        std::string deletedKey = "deleted-key";
+        const auto shard = [](std::string_view key) { return akkaradb::core::computeKeyFp64(bytes(key)) % 2; };
+        while (shard(updatedKey) == shard(lostKey)) { updatedKey += 'x'; }
+        while (shard(deletedKey) == shard(lostKey)) { deletedKey += 'x'; }
+        auto options = shardedVlogRecoveryOptions(dir);
+        if (noWalSync) {
+            options.wal.syncPolicy = wal::WalSyncPolicy::NEVER;
+            options.runtime.writeDurability = engine::AkkEngineOptions::WriteDurabilityMode::WRITTEN;
+        }
+        {
+            auto db = engine::AkkEngine::open(options);
+            db->put(bytes(lostKey), bytes("lost-value"));
+            db->put(bytes(updatedKey), bytes("old-value"));
+            db->put(bytes(deletedKey), bytes("deleted-value"));
+            db->close();
+        }
+        // These WAL-only records model a history log that does not contain the
+        // latest durable mutation, including a tombstone.
+        {
+            auto writer = wal::WalWriter::create(dir / "wal", options.wal);
+            const auto ack = noWalSync ? wal::WalAppendAck::WRITTEN : wal::WalAppendAck::SYNCED;
+            writer->append(bytes(updatedKey), bytes("new-value"), 4, 0, 0, ack);
+            writer->append(bytes(deletedKey), {}, 5, akkaradb::core::MemHdr16::FLAG_TOMBSTONE, 0, ack);
+            writer->close();
+        }
+        fs::path damaged;
+        for (const auto& path : findWalSegments(dir / "wal")) {
+            std::ifstream in(path, std::ios::binary);
+            std::array<uint8_t, wal::WalSegmentHeader::SIZE> data{};
+            in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            require(static_cast<bool>(in), "failed to read WAL segment header");
+            const auto header = wal::WalSegmentHeader::deserialize(data.data());
+            if (header.shardId == shard(lostKey) && fs::file_size(path) > data.size()) { damaged = path; break; }
+        }
+        require(!damaged.empty(), "failed to find WAL segment for damaged shard");
+        flipByte(damaged, static_cast<std::streamoff>(fs::file_size(damaged) - 1));
+        if (!crashPoint.empty()) {
+            require(std::system(crashChildCommand(executable, "--vlog-wal-crash", crashPoint, dir).c_str()) == expectedCrashStatus(),
+                    "VersionLog WAL repair crash point was not reached");
+        }
+        {
+            auto db = engine::AkkEngine::open(options);
+            const auto restored = db->get(bytes(lostKey));
+            const auto updated = db->get(bytes(updatedKey));
+            require(restored == std::optional<std::vector<uint8_t>>{{'l','o','s','t','-','v','a','l','u','e'}},
+                    "VersionLog did not restore the missing earlier shard record");
+            require(updated == std::optional<std::vector<uint8_t>>{{'n','e','w','-','v','a','l','u','e'}},
+                    "VersionLog replaced a newer WAL value");
+            require(!db->get(bytes(deletedKey)), "VersionLog replaced a newer WAL tombstone");
+            require(db->stats().currentSeq == 5, "sharded recovery restored the wrong sequence");
+            db->close();
+        }
+        {
+            auto db = engine::AkkEngine::open(options);
+            const auto restored = db->get(bytes(lostKey));
+            require(restored == std::optional<std::vector<uint8_t>>{{'l','o','s','t','-','v','a','l','u','e'}},
+                    "VersionLog-supplemented record did not survive a second reopen");
+            require(!db->get(bytes(deletedKey)), "WAL tombstone did not survive a second reopen");
+            db->close();
+        }
         fs::remove_all(dir, ec);
     }
 
@@ -1195,6 +1396,10 @@ namespace {
 int main(int argc, char** argv) {
     akkaradb::test::installMsvcTestErrorHandlers();
     try {
+        if (argc == 2 && std::string_view{argv[1]} == "--blob-sequence-recovery") {
+            runBlobSequenceRecoveryTest(fs::absolute(fs::path{argv[0]}));
+            return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--sst-close-flush") {
             runSstCloseFlushRegression();
             return 0;
@@ -1215,15 +1420,39 @@ int main(int argc, char** argv) {
             runSstIntegrityRegressions();
             return 0;
         }
+        if (argc == 2 && std::string_view{argv[1]} == "--vlog-wal-recovery") {
+            runVersionLogStartupFailurePreservesWalRecoveryTest();
+            runVersionLogSupplementsRollbackTest();
+            runVersionLogSupplementMarkerIntegrityTest();
+            runVersionLogSupplementsCorruptWalRecoveryTest();
+            runVersionLogSupplementsCorruptWalAcrossShardsTest(fs::absolute(fs::path{argv[0]}), "");
+            runVersionLogSupplementsCorruptWalAcrossShardsTest(fs::absolute(fs::path{argv[0]}), "engine.wal_supplement.after_recovery");
+            runVersionLogSupplementsCorruptWalAcrossShardsTest(fs::absolute(fs::path{argv[0]}), "engine.wal_supplement.after_append");
+            runVersionLogSupplementsCorruptWalAcrossShardsTest(fs::absolute(fs::path{argv[0]}), "", true);
+            runVersionLogSupplementsOrderedMutationSuffixTest();
+            runVersionLogSupplementErrorCanBeIgnoredTest();
+            return 0;
+        }
+        if (argc == 4 && std::string_view{argv[1]} == "--vlog-wal-crash") {
+            setCrashPoint(argv[2]);
+            auto db = akkaradb::engine::AkkEngine::open(shardedVlogRecoveryOptions(argv[3]));
+            return 1;
+        }
         if (argc == 3 && std::string{argv[1]} == "--crash-writer") { return runCrashWriter(fs::path{argv[2]}); }
         if (argc == 3 && std::string{argv[1]} == "--parallel-wal-crash-writer") { return runParallelWalCrashWriter(fs::path{argv[2]}); }
         if (argc == 4 && std::string{argv[1]} == "--partial-shard-crash-writer") { return runPartialShardCrashWriter(argv[2], fs::path{argv[3]}); }
         if (argc == 4 && std::string{argv[1]} == "--flush-crash-writer") { return runFlushCrashWriter(argv[2], fs::path{argv[3]}); }
         if (argc == 4 && std::string{argv[1]} == "--compaction-crash-writer") { return runCompactionCrashWriter(argv[2], fs::path{argv[3]}); }
+        if (argc == 4 && std::string_view{argv[1]} == "--blob-crash-writer") { return runBlobCrashWriter(argv[2], fs::path{argv[3]}); }
         if (argc != 1) { throw std::invalid_argument("unexpected command line"); }
         runRecoveryTest(fs::absolute(fs::path{argv[0]}));
+        runBlobSequenceRecoveryTest(fs::absolute(fs::path{argv[0]}));
         runManifestCheckpointSkipsCoveredWalRecoveryTest();
         runVersionLogSupplementsCorruptWalRecoveryTest();
+        runVersionLogStartupFailurePreservesWalRecoveryTest();
+        runVersionLogSupplementsRollbackTest();
+        runVersionLogSupplementMarkerIntegrityTest();
+        runVersionLogSupplementsCorruptWalAcrossShardsTest(fs::absolute(fs::path{argv[0]}), "");
         runVersionLogSupplementsOrderedMutationSuffixTest();
         runVersionLogSupplementErrorCanBeIgnoredTest();
         runManifestCheckpointIntegrityRejectsMissingSstTest();

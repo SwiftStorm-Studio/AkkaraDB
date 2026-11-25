@@ -385,8 +385,8 @@ under a prefix-specific key namespace.
 
 AkkaraDB separates three write concerns:
 
-1. Admission: whether local writes are serialized or use an allowed concurrent
-   path.
+1. Admission: standalone writes run concurrently and cluster writes follow the
+   ordering rules of their replication protocol.
 2. Visibility: when a mutation may be observed by readers.
 3. Durability acknowledgement: how far the WAL path must progress before the
    mutation call returns.
@@ -424,6 +424,14 @@ operations rethrow the stored failure, and `stats()` remains available.
 
 `COMMIT_ORDER` publishes only the largest contiguous completed sequence prefix.
 Readers do not observe sequence `n + 1` while sequence `n` is still incomplete.
+Both successful writes and cancellations before any storage side effect complete
+a sequence. Non-transactional batches keep their successful prefix and resolve
+any unused reservations as cancellations.
+
+A write with uncertain storage effects stops the engine and wakes readers that
+are waiting for publication. Data operations then throw. Close and reopen to
+replay the WAL. If an uncertain write may have left a Blob or VersionLog record,
+the engine requires a complete matching WAL mutation before reopening.
 
 `APPLIED` exposes an entry after it is applied to the MemTable. It does not wait
 for earlier writers. It is suitable for independent-key ingestion where global
@@ -461,20 +469,17 @@ historical reads are provided by VersionLog.
 
 ### 6.5 Write Admission
 
-| Mode | Behavior |
-|---|---|
-| `SERIAL` | Use the engine write mutex |
-| `PARALLEL` | Permit concurrent local writes when Blob and cluster are disabled; WAL may remain enabled. VersionLog admission is configured independently. |
-| `AUTO` | Use the concurrent in-memory fast path only when `relaxedConcurrentWrites` is true and WAL, Blob, and cluster are disabled; otherwise serialize |
+Standalone puts, removes, and batches share the concurrent path, including
+configurations with WAL, Blob, and VersionLog. Cluster writes follow the
+ordering rules of their replication coordinators. VersionLog admission is
+configured independently.
 
-Invalid component combinations fail during `open`.
-
-`runtime.parallelWriteOrder` controls same-key ordering on the parallel path:
+`runtime.parallelWriteOrder` controls same-key ordering for standalone writes:
 
 | Mode | Behavior |
 |---|---|
-| `APPLY_ORDER` | Default fast path without per-key sequence-allocation locking. Memory-only engines read the last applied version; SST-backed engines choose the largest visible retained sequence in both MemTable and SST. |
-| `KEY_SEQUENCE` | Requires `sequence.allocation=GLOBAL_ATOMIC` and `COMMIT_ORDER`. Writes on the same internal ordering stripe reserve and apply their sequence while holding that stripe's mutex. Writes on different stripes remain concurrent. Reads wait for the prefix reserved at read start to commit, so they do not expose an earlier cross-key sequence gap. |
+| `APPLY_ORDER` | Default. Without Blob, writes need no per-key ordering lock. Memory-only engines read the last applied version, and SST-backed engines choose the largest visible retained sequence in both MemTable and SST. |
+| `KEY_SEQUENCE` | Requires `sequence.allocation=GLOBAL_ATOMIC` and `COMMIT_ORDER`. Writes on the same internal ordering stripe reserve and apply their sequence while holding that stripe's mutex. Writes on different stripes remain concurrent. Reads wait for the prefix reserved at read start to resolve. |
 
 ### 6.6 Sequence Allocation
 
@@ -1059,6 +1064,8 @@ query words once; only equal cached prefixes of keys longer than 16 bytes need
 to read the original suffix. Searches reuse the known upper bound across levels
 and return exact matches immediately. Node publication proceeds from level zero
 upwards, so an upper-level hit is already reachable by ordered iteration.
+SkipList scan cursors default to a 4 KiB initial arena block. Flush cursors
+default to 64 KiB. An explicit nonzero generator initial size applies to both.
 The existing single-writer/concurrent-reader contract and persisted formats are
 unchanged. On 64-bit builds this cache adds 16 bytes per node, including the head;
 the approximate memory/flush accounting includes those bytes.
@@ -1076,6 +1083,8 @@ search. They compare compressed prefixes only along paths that still match a
 range bound; interior subtrees stream without reconstructing full key paths.
 The lower bound remains inclusive and the upper bound exclusive, including
 when a bound ends inside a compressed prefix or is absent from the tree.
+ART scan cursors default to a 4 KiB initial arena block. Flush cursors default
+to 64 KiB. An explicit nonzero generator initial size applies to both.
 ART's byte estimate counts each allocated record, node, chain, prefix and external
 payload once; inline payload is already part of the record. Arena padding, unused
 block capacity and iterator-owned allocations are excluded. Retired arena objects
@@ -1097,14 +1106,20 @@ Backend construction selects x86 SSE4.2 after CPU detection, with an identical
 portable fallback. Persisted record fingerprints and SST checksums are unchanged.
 Leaf point operations use a tag-sorted array with speculative positioning and
 complete key checks. Dirty batches of 16 become sorted runs; writes merge only
-equal-sized tail runs totaling at most 64 entries. Scans/splits/freeze consolidate
+equal-sized tail runs totaling at most 64 entries. Splits/freeze consolidate
 remaining adjacent runs, smallest combined pair first, using fixed scratch storage.
+Mutable scans merge a private copy of dirty slot/run indexes instead of modifying
+the writer's leaf order; already sorted leaves require no ordering copy. One
+reader atomically publishes the result into an inline leaf cache for reuse.
+Other concurrent builders use their own result without waiting; key insertion
+and split invalidate the cache under the exclusive writer lock.
 This avoids rewriting the large sorted prefix for each insertion batch.
 Per-key Entry objects own the history/ring metadata directly, with bounded rings
 allocated immediately afterward. No separate version-header pointer/allocation is
 needed. Immutable record objects are never relocated when leaves or rings change.
-Writes and mutable snapshot collection take an exclusive backend lock; point
-reads take a shared lock. Mutable scans capture their requested visible range
+Writes take an exclusive backend lock. Point reads and mutable snapshot collection
+take shared locks, allowing get/scan and scan/scan concurrency while blocking
+writes during capture. Mutable scans capture their requested visible range
 before yielding without a lock. The first 32 rows and bounds of up to 32 bytes
 are owned inside the coroutine; larger inputs spill to dynamic storage. The
 iterator arena defaults to 4 KiB initially, retaining explicit size arguments.
@@ -1270,6 +1285,21 @@ The low-level WAL writer accepts at most 16 shards. Engine-side `writerThreads`
 derivation can otherwise choose a larger logical value, so operators using high
 writer counts should set `wal.shardCount` explicitly within `1..16`.
 
+Changing the resolved shard count on reopen creates a WAL layout generation.
+The writer atomically publishes and synchronizes `wal.generations` before opening
+that generation's segments. Its first segment ID exceeds every retained segment
+ID and all earlier generation boundaries. Reopening with the same count resumes
+the current generation, including after a crash before its first segment exists.
+Recovery orders generations first, then shards and segment IDs within each
+generation; it does not replace physical application order with sequence sorting.
+Pruning also retires obsolete records in shards removed by a count reduction.
+
+The initial WAL v1 format requires `wal.generations` whenever segments or their
+checkpoints exist. Missing or corrupt generation metadata rejects recovery and
+writer startup. Preserve this file together with segments and checkpoints in WAL
+backups. Earlier experimental WAL layouts are unsupported; there is no legacy
+reader or migration. Recreate development data when switching from those layouts.
+
 ### 10.2 Acknowledgement Boundaries
 
 `WalAppendAck::ENQUEUED`, `WRITTEN`, and `SYNCED` are acknowledgement
@@ -1315,11 +1345,24 @@ the recovered MemTable. This is not WAL byte repair; it reconstructs missing
 mutations from an independent durable history source when that source contains
 the corresponding records.
 
+When corrupt-WAL truncation and VersionLog are enabled, recovery durably records
+the pending supplement in `{walDir}/versionlog-supplement.pending` before
+truncating. It writes supplemented mutations, including rollback mutations, to
+the WAL with a sync acknowledgement before completing the intent. An interrupted
+repair is retried on the next open, which requires WAL recovery and VersionLog to
+remain enabled until the pending repair completes. Newer recovered WAL records,
+including tombstones, take precedence over older VersionLog entries for the same key.
+Preserve this intent with the WAL and VersionLog when backing up an interrupted repair.
+
 If `runtime.ignoreVersionLogSupplementErrors` is enabled, a VersionLog startup
 or supplement scan failure during corrupt-WAL recovery is ignored and startup
 continues with the WAL valid prefix only. The opened engine does not use
-VersionLog for that process. The default is to fail startup when VersionLog
-supplementation fails.
+VersionLog for that process. When WAL truncation leaves a pending intent, it is
+retained and supplementation is retried after VersionLog becomes available.
+Writes while operating on a partial WAL prefix can prevent missing history from
+being restored correctly. The default is to fail startup when VersionLog
+supplementation fails; a VersionLog initialization failure is reported before
+destructive WAL recovery.
 
 ## 11. Blob Manager
 
@@ -1339,6 +1382,9 @@ store compact references.
 Blob id currently equals the creating sequence. Blob files carry a 48-byte v1
 header and CRCs for both header and original content. Reads validate the header,
 codec, stored size, and expected content CRC before returning a public value.
+On standalone recovery, the next sequence is greater than every remaining
+local Blob ID, including files created before an interrupted WAL append.
+Unreferenced files remain eligible for orphan collection.
 
 `runBlobGc()` is a no-op when Blob is disabled. It throws when VersionLog is
 enabled because historical records may still reference older Blob ids.
@@ -1355,7 +1401,9 @@ Local scans acquire a Blob read lease before capturing MemTable/SST sources.
 The lease protects an unstarted or suspended cursor and is released when the
 scan completes, throws, or is destroyed, so already queued GC can then resume.
 
-Blob externalization disables parallel write admission.
+Standalone Blob-backed writes use the same per-key stripe from sequence
+reservation through reference publication, including inline writes and deletes.
+GC excludes in-flight mutations while capturing references and identifying orphans.
 
 ## 12. SST and Manifest
 
@@ -1675,7 +1723,7 @@ ROLLBACK_NODE).
 | `syncMode` | `ASYNC` | `SYNC`, `ASYNC`, or `BATCHED_SYNC` |
 | `writeAdmission` | `SERIAL` | `SERIAL`, `PREPARE_PARALLEL`, or `PARALLEL` (described below) |
 | `serialAppendMode` | `PIPELINED` | `SERIAL` admission only: `PIPELINED` or `WAIT_PREVIOUS_APPEND` |
-| `readVisibility` | `COMMIT_ORDER` | `COMMIT_ORDER` exposes only entries whose matching MemTable mutation committed; `APPLIED` exposes an appended entry immediately |
+| `readVisibility` | `COMMIT_ORDER` | `COMMIT_ORDER` follows a contiguous frontier. `APPLIED` exposes individually completed mutations in AkkEngine, and exposes appended entries immediately in standalone VersionLog. |
 | `recoveryMode` | `EAGER` | `EAGER` validates and rebuilds indexes during open; `BACKGROUND` returns after opening the active file, then VersionLog and AkkEngine data operations wait for validation/index reconstruction |
 | `codec` | `NONE` | `NONE` or opt-in `ZSTD` value compression |
 | `zstdCompressionLevel` | 1 | Zstd level for newly written VLog records; validated against the linked Zstd range when `codec = ZSTD` |
@@ -1817,12 +1865,20 @@ extension (for example, `vlog.akvlog`, `vlog-seg-1.akvlog`). Their derived
 indexes replace the VLog extension with `.akvidx` (for example, `vlog.akvidx`
 and `vlog-seg-1.akvidx`).
 VersionLog writes an `.akvtail` sibling at explicit sync boundaries, segment
-rotation, and close. `PARALLEL` keeps one tail for every active lane. It records
+rotation, and close. Each `SYNC` append and completed `BATCHED_SYNC` batch also
+advances this tail after syncing the segment bytes, before reporting append
+completion. `PARALLEL` keeps one tail for every active lane. It records
 the byte length of the durable contiguous VLog prefix. Recovery reads no bytes
 beyond that prefix, so a crash cannot turn an interrupted append into a corrupt
 VLog tail. When a serial ASYNC active segment has no tail file, recovery scans
 only the valid prefix of that final segment and truncates the file to the last
 verified offset. The tail is a recovery boundary, not a historical index.
+Live scans of active segments use a snapshot of the published byte length,
+so flushed records remain visible beyond the last ASYNC durable tail without
+reading an in-flight append. Closed-segment scans retain durable-tail validation.
+Parallel recovery reserves segment ids above every discovered segment before
+retention writes synthetic bases; new parallel segments are created exclusively
+so an existing segment cannot be overwritten.
 A compact in-memory segment directory records each file's id, minimum sequence,
 maximum sequence, and byte size. `getAt` uses those ranges to skip segments
 that begin after its requested sequence. The directory is rebuilt during
@@ -1838,8 +1894,9 @@ recovery error (including VLog corruption) is rethrown by that waiting operation
 
 `AkkEngine` appends VersionLog records before applying their MemTable mutation,
 then publishes the VersionLog commit after that mutation. Consequently,
-`COMMIT_ORDER` history and `getAt` never expose a record ahead of the engine's
-VersionLog commit frontier; `APPLIED` is the opt-in lower-latency alternative.
+`COMMIT_ORDER` history and `getAt` follow the VersionLog commit frontier.
+With `APPLIED`, the engine can expose individually completed writes beyond a gap.
+Both modes keep deferred entries hidden until the matching mutation completes.
 
 ### 13.4 Rollback
 
@@ -2927,6 +2984,11 @@ An unexpected lease-renewal failure is contained by the background worker: it
 stores the failure, demotes the manager to `REPLICA`, and causes the owning
 runtime to stop replication endpoints. Subsequent runtime operations rethrow the
 stored failure through the manager health check instead of terminating the process.
+
+For MIRROR and non-Raft PARTITIONED writes, storage-size checks and key
+fingerprints can be prepared before ordered Primary admission. The ownership
+and authority checks, sequence allocation, local application, and replication
+submission stay within ordered admission.
 
 #### MIRROR fencing policy
 
@@ -4171,7 +4233,7 @@ Response header (`ApiResponseHeader`, 13 bytes):
 | Field | Meaning |
 |---|---|
 | `magic[4]` | `AK1S` |
-| `status` | `OK` (0), `NOT_FOUND` (1), `ROUTING_ERROR` (2, JSON payload), or `ERROR_STATUS` (255) |
+| `status` | `OK` (0), `NOT_FOUND` (1), `ROUTING_ERROR` (2, JSON payload), a transaction status (3–7), or `ERROR_STATUS` (255) |
 | `requestId` | Echoed request id |
 | `valLen` | Response payload byte length |
 
@@ -4198,9 +4260,21 @@ Response header (`ApiResponseHeader`, 13 bytes):
 | `0x11` | `SCAN_STREAM` |
 | `0x12` | `HISTORY_STREAM` |
 | `0x13` | `RUN_BLOB_GC` |
+| `0x14` | `PUT_HINTED` |
+| `0x15` | `REMOVE_HINTED` |
+| `0x16` | `TX_BEGIN` |
+| `0x17` | `TX_COMMIT` |
+| `0x18` | `TX_ROLLBACK` |
+| `0x19` | `TX_ACTIVE` |
+| `0x1A` | `TX_EXEC` |
+| `0x1B` | `STATS_JSON` |
 
 TCP implementations validate framing, payload bounds, and CRC where applicable
 before dispatch.
+
+`PUT_HINTED` takes a key and a value payload containing `fp64:u64`,
+`miniKey:u64`, then the value bytes. `REMOVE_HINTED` has the same two hints
+with no trailing value. Supply the same hints required by the Native API.
 
 ### 16.5 Server Limits
 
@@ -4212,6 +4286,84 @@ API options expose item/content/stream limits:
   timeouts, `TCP_NODELAY`, keepalive, worker configuration.
 - gRPC: worker threads, completion queues, min/max pollers, max concurrent
   streams, resource quota bytes, max batch items, scan items, history entries.
+
+The engine-managed gRPC server uses a 64 MiB limit for each received or sent
+message, independently of the TCP pending-response limit.
+
+### 16.6 Standalone Transactions
+
+HTTP, TCP and gRPC expose the same standalone transaction operations as
+`AkkEngine::Transaction`: begin, get, put, remove, exists, batch get, count,
+scan, commit, rollback, and active status. The configured engine transaction
+limits and isolation semantics in §7.1 apply. The same engine accepts the
+128-bit transaction handle across connections and across its enabled
+transports. Treat the handle as a bearer credential. A disconnect leaves the
+session available for reconnection until its original lifetime expires.
+Expiry or engine shutdown rolls back abandoned sessions and releases their
+snapshots. The server rejects concurrent calls on the same handle as busy.
+Streaming scans hold the handle until the stream finishes.
+
+- HTTP begins with `POST /v1/transaction/begin`. An empty body or byte 0
+  selects Serializable, and byte 1 selects Snapshot Isolation. The body of the
+  200 response is the 16-byte handle. Encode it as 32 hex digits in the
+  `X-Akkara-Transaction` header for subsequent calls. Use
+  `POST /v1/transaction/commit`, `POST /v1/transaction/rollback`, or
+  `GET /v1/transaction/active` for control. Data methods use the same
+  parameters and body as the corresponding `/v1/*` endpoint, under
+  `/v1/transaction/*` (including `scan?stream=1`). Busy and conflict use HTTP
+  409, an inactive handle uses 410 for data or termination, and an unknown
+  commit outcome uses HTTP 500 with body `TRANSACTION_OUTCOME_UNKNOWN`.
+- TCP `TX_BEGIN` has an empty key and the same optional isolation byte, with
+  the same 16-byte result. Commit, rollback and active take an empty key and
+  the raw handle as payload. `TX_EXEC` takes the original operation's key
+  and `handle[16] | opcode:u8 | originalPayload`. Supported opcodes are
+  `GET`, `PUT`, `REMOVE`, `EXISTS`, `BATCH_GET`, `COUNT`, `SCAN` and
+  `SCAN_STREAM`. Responses use the inner operation's encoding. Transaction
+  failures use `TX_NOT_FOUND` (3), `TX_BUSY` (4), `TX_CONFLICT` (5),
+  `TX_OUTCOME_UNKNOWN` (6), or `TX_UNAVAILABLE` (7).
+- gRPC uses `BeginTransaction`, `CommitTransaction`, `RollbackTransaction`,
+  and `TransactionActive`. `ExecuteTransaction` accepts a raw handle and
+  one typed data operation. `ScanTransactionStream` takes the handle and a
+  scan request. An optimistic conflict returns `ABORTED`. An unknown commit
+  outcome returns `UNKNOWN`.
+
+An expired or completed handle returns false for an active-status query.
+Active status does not report whether a previous commit succeeded. A lost
+commit response does not make it safe to repeat the writes in a new transaction.
+Clients use the dedicated transaction endpoints and opcodes for writes so
+older servers reject those requests instead of applying them outside a session.
+
+### 16.7 Standalone Rollback and Stats
+
+The existing scalar-sequence rollback calls retain their empty success replies.
+To supply options and receive the operation ID and all per-item results:
+
+- HTTP: call `POST /v1/rollbackToDetailed` or `POST /v1/rollbackKeyDetailed`.
+  The `execution` and `conflict` query parameters are optional. The
+  server returns HTTP 200 with the binary result.
+- TCP: append the `execution:u8` and `conflict:u8` fields after the existing
+  `targetSeq:u64` in `ROLLBACK_TO` or `ROLLBACK_KEY`. The server returns
+  `OK` with the binary result.
+- gRPC: call `RollbackToDetailed` or `RollbackKeyDetailed` for a typed
+  `RollbackResult`.
+
+Execution values are 0 (immediate), 1 (immediate and defer failures), and 2
+(next startup). Conflict values are 0 (fail if changed) and 1 (overwrite
+latest). The binary result is `operationId[16] | count:u32`, followed per item
+by `status:u8 | keyLen:u32 | messageLen:u32 | key | message`. Status values
+0–3 mean applied, deferred, conflict, and permanent failure. A successful
+detailed response may contain any of these item statuses.
+
+Complete standalone statistics are available as JSON via HTTP
+`GET /v1/stats?format=json`, TCP `STATS_JSON` (empty key and payload), or
+gRPC `Stats` with `include_standalone_json=true`. The object uses the
+field names from Native `EngineStats` and includes the configuration,
+backpressure, API, memtable, WAL, Blob, SST, manifest and version log groups.
+Legacy stats encodings remain available.
+
+For a standalone engine, ordinary `SCAN` also reads the local store.
+`getInto` and `getIntoArena` are local buffer variants of `GET`. The host
+owns the lifecycle of the engine instance that the server exposes.
 
 ## 17. High-Level Typed API
 
@@ -4293,6 +4445,23 @@ Secondary index maintenance, row-id metadata writes, foreign-key actions, and
 primary record updates are composed from ordinary engine mutations. They are not
 transactions.
 
+When a row already has a RowId, `put` reuses it without advancing the
+allocator. It checks the reverse mapping and writes mappings only when they
+need to be restored. It can skip reading the old entity when no index, update
+hook, foreign-key update action, or immutable field needs its previous value.
+Secondary and prefix index entries with unchanged
+encoded keys stay in place. If an unchanged entry is missing, the update
+creates it.
+
+Field update hooks may edit the proposed row. If the primary key differs from
+the requested key after the hooks run, both `put` and `updatePrimaryKey`
+reject the update before writing the row or changing its indexes and RowId
+mapping. Pass the desired destination key to `updatePrimaryKey` to move a row.
+
+Assigning a different value to a sealed `Immutable<T>` throws, including when
+the source is another `Immutable<T>`. Assigning the same value leaves it sealed.
+Decoding into an existing entity can replace its fields with the persisted row.
+
 ### 17.6 RowId and References
 
 `RowId` is currently `uint64_t`. It is allocated on first insert and remains
@@ -4316,6 +4485,33 @@ action sets are rejected.
 
 Foreign-key owner and target tables must be registered in the schema. Ref-field
 foreign keys currently require the target primary key.
+
+Integer foreign-key fields may differ in width or signedness. The reference
+must match the target's numeric value exactly, whether it is a primary key or
+an indexed secondary field. An integer outside the target field's range cannot
+match. Other comparable field types may require scanning the target table
+when their types differ.
+
+For ordinary fields referencing a non-primary-key target field, updating an
+existing target with `put` applies the configured update action when that field
+changes. A `Restrict` rejection or a foreign-key validation failure occurs before
+the target's existing secondary and prefix index entries are removed.
+
+If a cascade changes a child's primary key, the child keeps its RowId and
+its indexes move to the new key. The old key is removed. A collision with an
+existing child key or an out-of-range integer cascade is rejected before
+writing the target row.
+
+### 17.8 Joins
+
+`join<&Left::field, &Right::field>(right)` returns rows whose join fields match.
+Integer join fields may differ in width or signedness. They match by numeric
+value, including when the right field is a primary key. A left value outside
+the right primary key's integer range produces no match.
+
+The primary-key path uses direct lookup for same-type fields and for integer
+fields that may differ in type. Joining a `Ref<T>` to its target's primary key
+uses its RowId. Other join paths scan the right table and compare field values.
 
 ## 18. BinPack and Query Model
 
@@ -4347,9 +4543,77 @@ secondary indexes and prefix indexes when a supported predicate maps to an
 ordered byte range. Otherwise it evaluates predicates over decoded rows from
 the relevant scan.
 
+C++ typed and bytecode query views support `scanMode(query::ScanMode)` and
+`explain()`. The scan mode belongs to the view and is carried through
+supported `where()` and `limit()` calls. The modes are:
+
+- `AUTO` uses predicate-based scores to find an applicable index. When query
+  statistics are available, it compares the cost of that index with the table
+  scan. Primary-key equality stays on its point-lookup path.
+- `FORCE_INDEX` requires an applicable primary-key lookup or secondary/prefix
+  index scan. If none is available, execution throws `std::logic_error`.
+- `FORCE_TABLE_SCAN` uses the table key range, even for a primary-key equality.
+
+`explain()` returns a textual description from the same planner used by
+execution, without opening a scan, fetching rows, or running the predicate.
+It shows the access path, reason, requested mode, number of scan ranges,
+selected index fields when available, predicate evaluation path, and limit.
+An unavailable forced index is reported in the explanation. `limit(0)` produces
+an empty plan under every mode. A changed access path can change traversal order
+and therefore which rows `first()` or a nonzero limit returns.
+
+`PackedTable::analyzeQueryStatistics()` counts table rows and samples up to
+1024 encoded keys from each registered secondary or prefix index. It reads
+existing data and keeps the statistics in that table handle. Call it after
+registering indexes and loading the data, and again after major changes in
+row count or value distribution. Statistics are advisory, are not persisted,
+and do not add work to writes. An unavailable sample or a mismatched index
+row count leaves the predicate-based plan in place.
+
+The estimate compares sequential row visits with index candidates that
+require point lookups. `first()` and `any()` plan for one match, and
+`limit(n)` supplies the requested row count. For bounded queries, the cost
+model estimates when matches will occur from the average candidate fraction.
+The estimates do not filter rows. `explain()` shows both estimated costs and
+candidate counts when `AUTO` uses statistics. To inspect the plan used by
+`first()`, call `limit(1).explain()` on the unfiltered typed or bytecode view.
+
+A primary-key equality on an integral or string key can use a single key
+lookup when it is required by the predicate, including as part of an AND
+expression. The retrieved row still has to satisfy the full predicate. The
+bytecode planner uses this path when a `RequiredEq` hint identifies the primary
+key and the comparison can match only one stored key.
+
+In C++ typed queries, Boolean columns support equality comparisons such as
+`active == true`. The equality and ordering operators compare integral values
+across widths and signedness. An integer literal outside the indexed field's
+representable range does not become an index boundary or equality key. The same
+fallback applies to comparisons between different arithmetic types when one is
+floating point. The planner can evaluate the predicate during a scan, including
+a scan selected by another predicate.
+
+Floating-point comparisons treat `-0.0` and `+0.0` as equal. Index searches for
+equality or membership at zero include both signs, and ordered ranges include
+or exclude both as the operator requires. NaN is unordered, so `<`, `<=`, `>`
+and `>=` against NaN evaluate to false. These predicates have the same
+semantics with or without a secondary index. The existing encoding for
+floating-point index keys continues to distinguish the two signs of zero.
+
 Native query bytecode support exists for the JNI/query rewrite path. It is a
 build/runtime feature on top of the same raw records and BinPack/schema
 contracts, not a separate storage model.
+
+The C++ Clang query plugin requires inline predicate lambdas passed to
+`PackedTable::query` or the resulting query view's `where` to contain a single
+`return <predicate>;` statement with a read-only expression. It reports extra
+statements, mutation, and unrecognized calls as compile errors. Registered query
+opcodes used in these predicates must also be read-only.
+
+When `PackedTable::query` falls back to the original C++ predicate, the Clang
+plugin can emit index hints for leading AND terms that compare a direct integer
+field to a compile-time bound. It does so only when the comparison and index
+encoding agree, preserving left-to-right short-circuit behavior. The C++
+predicate still runs in full for each candidate.
 
 ## 19. JVM and JNI Integration
 
@@ -4407,7 +4671,6 @@ headers unless a high-level `StartupMode` modifies them.
 | `forceSyncOnClose` | `true` | Force WAL/VersionLog sync during close |
 | `sstPromoteReads` | `false` | Promote SST hits back into MemTable |
 | `writePolicy` | `CUSTOM` | Preset resolver |
-| `writeAdmission` | `AUTO` | Serialized/concurrent admission |
 | `parallelWriteOrder` | `APPLY_ORDER` | Same-key ordering policy for parallel admission |
 | `writeDurability` | `SYNCED` | WAL acknowledgement boundary |
 | `writeVisibility` | `COMMIT_ORDER` | Legacy visibility field |
@@ -4419,7 +4682,6 @@ headers unless a high-level `StartupMode` modifies them.
 | `backpressure.maxSstL0Files` | 0 | L0 backlog throttle |
 | `backpressure.waitMicros` | 100 | Blocking poll interval |
 | `backpressure.timeoutMs` | 30000 | Blocking timeout; 0 means unbounded |
-| `relaxedConcurrentWrites` | `false` | Enable in-memory concurrent fast path when safe |
 | `generationLayoutEnabled` | `false` | Use active-generation storage layout |
 
 ### 20.3 API Options
@@ -4703,6 +4965,21 @@ WAL recovery accepts only a contiguous valid prefix. SST and Manifest recovery
 validate their own headers, records, CRCs, and lifecycle state. A compaction
 output without a committed Manifest replacement remains orphaned instead of
 replacing its inputs.
+An invalid or truncated WAL segment header, or a missing segment with a retained
+checkpoint, stops replay of later segments in that shard; other shards can still
+recover their valid prefixes. Recovery identifies damaged headers from their
+checkpoint or canonical segment filename and rejects unidentified damage. Explicit
+corrupt-tail repair removes unreadable segments and their same-shard successors.
+If layouts subsequently changed, later generations are also excluded (and removed
+by explicit repair), since the damaged shard's keys may have moved to any shard.
+
+MemTable WAL recovery validates snapshot record sets and commit markers in a
+read-only pass before replaying committed snapshot records at their original WAL
+positions. Uncommitted snapshot records are ignored, identical retries are applied
+once, and subsequent ordinary updates and tombstones retain their precedence.
+Normal records retain their physical per-shard replay order, including when
+application order differs from sequence order. Request-application callbacks and
+explicit corrupt-tail repair run only in the replay pass.
 
 Native data Raft, PARTITIONED and STRIPE require WAL, WAL recovery, and SST recovery when SST is enabled.
 `truncateCorruptWalOnRecovery` is rejected for all three. Any detected WAL
@@ -4715,7 +4992,7 @@ retained request results for absent values. Durable snapshot-install intent is
 recovered through its existing validated staging transaction. No automatic
 repair or destructive reset of inconsistent storage is performed.
 
-Each v2 WAL segment stores a CRC-covered `publishedBytes` prefix boundary.
+Each v1 WAL segment stores a CRC-covered `publishedBytes` prefix boundary.
 Before acknowledging a synchronized append or forceSync, the writer publishes
 that boundary and synchronizes the header together with its records. Recovery
 requires this boundary to be present and record-aligned even below the SST
@@ -4740,10 +5017,10 @@ the source node's. Native/custom provider `commitStripeMetadata` and
 `installStripeMetadataSnapshot` callbacks now return that durable sequence;
 rebuild providers, engine and Cluster backend together. Placement Raft peer and
 durable-apply fingerprints bind `PLACEMENT-STATE3`, data Raft fingerprints bind
-`WAL-BOUNDARY2`, and non-Raft peer fingerprints use `AKNP5`.
-WAL v1 segments and `AKPC1`/`AKPC2` state are incompatible and rejected. Recreate
-affected pre-release databases, including standalone databases using WAL v1;
-there is no legacy reader or migration. Startup does not delete old databases.
+`WAL-BOUNDARY1`, and non-Raft peer fingerprints use `AKNP5`.
+Earlier experimental WAL layouts and `AKPC1`/`AKPC2` state are unsupported.
+Recreate affected development databases; there is no legacy reader or migration.
+Startup does not delete old databases.
 
 ### 23.4 Failure Propagation
 
@@ -4768,7 +5045,9 @@ dispatch where available.
 
 | Artifact | Magic | Version | Integrity boundary |
 |---|---|---:|---|
-| WAL segment | `AKWA` | 2 | Header CRC, published prefix boundary and entry CRC |
+| WAL segment | `AKWA` | 1 | Header CRC, published prefix boundary and entry CRC |
+| WAL layout generations | `AKWG1` | Encoded in magic | Whole-file CRC32C and atomic replacement |
+| WAL supplement intent | `AKVR2`, `AKVC2` | Encoded in magic | Whole-file CRC32C and atomic replacement; legacy `AKVR1`/`AKVC1` are accepted without CRC |
 | SST file | `AKS1` | 1 | Header, metadata, footer, and block CRCs |
 | SST footer | `A1SF` | 1 | Footer CRC |
 | Blob file | `AKB1` | 1 | Header CRC and original-content CRC |
@@ -4788,6 +5067,7 @@ dispatch where available.
 The serializer/deserializer implementations are the byte-layout authority:
 
 - `WalFraming.hpp/.cpp`
+- `WalGenerations.hpp`
 - `SSTFormat.hpp`, `SSTWriter.cpp`, `SSTReader.cpp`
 - `BlobFraming.hpp/.cpp`
 - `ManifestFraming.hpp/.cpp`
@@ -4814,6 +5094,14 @@ The serializer/deserializer implementations are the byte-layout authority:
 | 44 | 2 | `shardId` |
 | 46 | 2 | `flags` |
 | 48 | 8 | `publishedBytes` |
+
+The WAL directory's required `wal.generations` file starts with an 8-byte
+`AKWG1\0\0\0` magic, a little-endian 32-bit generation count, and a
+32-bit CRC32C computed over the entire file with its checksum field zeroed.
+Each following 16-byte generation record contains a little-endian 64-bit first
+segment ID, a 16-bit shard count (`1..16`), and six zero reserved bytes. The first
+boundary is zero and subsequent boundaries must strictly increase. Boundaries
+remain in the metadata after their covered segments have been pruned.
 
 ### 24.3 WAL Entry Header
 

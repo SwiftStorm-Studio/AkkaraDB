@@ -429,7 +429,7 @@ void writeDataApplyContract(std::vector<uint8_t>& bytes, const ClusterRuntimeOpt
     const ClusterEngineCallbacks& callbacks) {
     if (options.raftGroupKind != RaftGroupKind::DATA && options.raftGroupKind != RaftGroupKind::PARTITION_DATA) { return; }
     bytes.insert(bytes.end(), {'D', 'A', 'T', 'A', '-', 'R', 'E', 'C', 'O', 'R', 'D', '1'});
-    bytes.insert(bytes.end(), {'W', 'A', 'L', '-', 'B', 'O', 'U', 'N', 'D', 'A', 'R', 'Y', '2'});
+    bytes.insert(bytes.end(), {'W', 'A', 'L', '-', 'B', 'O', 'U', 'N', 'D', 'A', 'R', 'Y', '1'});
     if (options.raftBlobPolicy == RaftBlobPolicy::RAFT_LOG) { writeU8(bytes, hasRaftBlobStorage(callbacks) ? 1 : 0); }
 }
 

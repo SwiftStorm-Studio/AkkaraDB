@@ -18,6 +18,8 @@ class JoinView {
         using RightEntry = typename RightTable::Entry;
         using RightEntity = typename RightTable::Entity;
         using RightPK = typename RightTable::PK;
+        using LeftField = binpack::detail::memberOf<LeftFieldPtr>;
+        using RightField = binpack::detail::memberOf<RightFieldPtr>;
 
         struct JoinRow {
             LeftEntry left;
@@ -54,10 +56,17 @@ class JoinView {
                         while (scan_.hasNext()) {
                             auto left = scan_.next();
                             std::optional<RightEntity> right;
-                            if constexpr (isRef<binpack::detail::memberOf<LeftFieldPtr>>) {
+                            if constexpr (isRef<LeftField>) {
                                 right = view_->right_->getByRowId((left.value.*LeftFieldPtr).rowId());
                             }
-                            else { right = view_->right_->get(view_->joinKey(left.value.*LeftFieldPtr)); }
+                            else if constexpr (std::is_same_v<LeftField, RightPK>) {
+                                right = view_->right_->get(left.value.*LeftFieldPtr);
+                            }
+                            else {
+                                const auto& key = left.value.*LeftFieldPtr;
+                                if (!query::integerFits<RightPK>(key)) { continue; }
+                                right = view_->right_->get(static_cast<RightPK>(key));
+                            }
                             if (!right) { continue; }
                             if (!view_->predicate_(left.value, *right)) { continue; }
                             current_ = JoinRow{std::move(left), std::move(*right)};
@@ -153,13 +162,14 @@ class JoinView {
 
         static consteval bool usesRightPrimaryKey() {
             if constexpr (std::is_same_v<decltype(RightFieldPtr), decltype(TargetPrimaryKeyPtr)>) {
-                return RightFieldPtr == TargetPrimaryKeyPtr;
+                return RightFieldPtr == TargetPrimaryKeyPtr && (isRef<LeftField> || std::is_same_v<LeftField, RightField> ||
+                       (std::is_integral_v<LeftField> && std::is_integral_v<RightField>));
             }
             else { return false; }
         }
 
         [[nodiscard]] bool joinFieldsEqual(const Entity& left, const RightEntity& right) const {
-            return joinKey(left.*LeftFieldPtr) == joinKey(right.*RightFieldPtr);
+            return query::valueEq(joinKey(left.*LeftFieldPtr), joinKey(right.*RightFieldPtr));
         }
 
         const PackedTable* left_;

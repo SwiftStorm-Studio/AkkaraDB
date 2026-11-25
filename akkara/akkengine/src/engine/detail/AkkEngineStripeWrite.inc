@@ -121,11 +121,13 @@ void writeStripeValue(std::span<const uint8_t> publicKey, std::span<const uint8_
         {
             std::lock_guard lock{writeMu};
             try {
-                const uint64_t intentSeq = memtable->reserveSeq(1);
+                SequenceReservation reservation{*this, 1};
+                const uint64_t intentSeq = reservation.current();
                 if (next.version == 0) { next.version = intentSeq; }
                 const auto intentKey = stripeTransactionKey(publicKey, next.version);
                 const auto intentValue = encodeStripeTransaction(next, previous);
-                appendAll(intentSeq, intentKey, intentValue, MemHdr16::FLAG_NORMAL, nodeId, 0, 0, 0xFF, true);
+                validateStoredRecord(intentKey.size(), intentValue.size());
+                appendAll(reservation, intentKey, intentValue, MemHdr16::FLAG_NORMAL, nodeId, 0, 0, 0xFF, true);
                 forceClusterLocalDurable();
                 std::lock_guard stateLock{stripeStateMu};
                 stripePending[intentKey] = intentValue;

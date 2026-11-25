@@ -1,0 +1,87 @@
+#include <string>
+#include <string_view>
+
+namespace akkaradb {
+    template <typename Row>
+    struct Ref {
+        const Row* operator->() const;
+    };
+
+    template <typename Row>
+    struct PackedTable {
+        struct QueryView {
+            QueryView scanMode(int) const { return {}; }
+            QueryView limit(unsigned) const { return {}; }
+
+            template <typename Predicate>
+            QueryView where(Predicate&&) const { return {}; }
+        };
+
+        QueryView query() const { return {}; }
+
+        template <typename Predicate>
+        QueryView query(Predicate&&) const { return {}; }
+    };
+}
+
+struct Contact { std::string_view name; };
+
+struct ContractRow {
+    int id;
+    std::string_view name;
+    int age;
+    akkaradb::Ref<Contact> contact;
+};
+
+bool updateState(int);
+
+void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) {
+    table.query([key](const ContractRow& row) { return row.id == key; })
+        .scanMode(1).limit(10)
+        .where([](const ContractRow& row) { return row.name.starts_with("a"); });
+    table.query([](auto row) { return row.name.startsWith("a"); });
+
+#if CONTRACT_CASE == 0
+    const std::string title = "a";
+    table.query([title](const ContractRow& row) { return row.name == title; });
+    table.query([](const ContractRow& row) { return row.name == std::string{"a"}; });
+#elif CONTRACT_CASE == 1
+    table.query([&](const ContractRow& row) {
+        ++touched;
+        return row.id == key;
+    });
+#elif CONTRACT_CASE == 2
+    table.query([&](const ContractRow& row) { return row.id == ++touched; });
+#elif CONTRACT_CASE == 3
+    table.query().where([](auto row) {
+        auto id = row.id;
+        return id == 1;
+    });
+#elif CONTRACT_CASE == 4
+    table.query([](const ContractRow& row) { return updateState(row.id); });
+#elif CONTRACT_CASE == 5
+    table.query([&](auto row) { return row.id == (touched = key); });
+#elif CONTRACT_CASE == 6
+    std::string title = "a";
+    table.query([title, &touched](const ContractRow& row) {
+        ++touched;
+        return row.name == title;
+    });
+#elif CONTRACT_CASE == 7
+    table.query([](const ContractRow& row) {
+        return row.name.starts_with(updateState(row.id) ? "a" : "b");
+    });
+#elif CONTRACT_CASE == 8
+    table.query([](const ContractRow& row) { return row.age >= 18 && row.contact->name == "a"; });
+#elif CONTRACT_CASE == 9
+    table.query([](const ContractRow& row) { return row.age >= 18 || row.contact->name == "a"; });
+#elif CONTRACT_CASE == 10
+    table.query([](const ContractRow& row) { return row.contact->name == "a" && row.age >= 18; });
+#elif CONTRACT_CASE == 11
+    table.query([](const ContractRow& row) { return row.age >= 18U && row.contact->name == "a"; });
+#elif CONTRACT_CASE == 12
+    table.query([&key](const ContractRow& row) { return row.age >= key && row.contact->name == "a"; });
+#elif CONTRACT_CASE == 13
+    table.query([](const ContractRow& row) { return 18 <= row.age && row.id == 42 && row.contact->name == "a"; });
+#endif
+}

@@ -566,7 +566,6 @@ namespace {
 
     [[nodiscard]] akkaradb::engine::AkkEngineOptions engineOptions(
         const fs::path& dir,
-        akkaradb::engine::AkkEngineOptions::WriteAdmissionMode engineAdmission,
         vlog::VLogWriteAdmissionMode logAdmission
     ) {
         using EngineOptions = akkaradb::engine::AkkEngineOptions;
@@ -577,7 +576,6 @@ namespace {
         options.components.manifestEnabled = false;
         options.components.sstEnabled = false;
         options.components.versionLogEnabled = true;
-        options.runtime.writeAdmission = engineAdmission;
         options.runtime.writeVisibility = EngineOptions::WriteVisibilityMode::COMMIT_ORDER;
         options.runtime.visibility.readVisibility = EngineOptions::ReadVisibilityMode::COMMIT_ORDER;
         options.memtable.thresholdBytesPerShard = 0;
@@ -588,12 +586,7 @@ namespace {
     }
 
     void verifyEngineBackgroundRecovery(const fs::path& dir) {
-        using EngineOptions = akkaradb::engine::AkkEngineOptions;
-        auto options = engineOptions(
-            dir,
-            EngineOptions::WriteAdmissionMode::SERIAL,
-            vlog::VLogWriteAdmissionMode::SERIAL
-        );
+        auto options = engineOptions(dir, vlog::VLogWriteAdmissionMode::SERIAL);
         options.vlog.recoveryMode = vlog::VLogRecoveryMode::BACKGROUND;
         auto engine = akkaradb::engine::AkkEngine::open(options);
 
@@ -609,10 +602,9 @@ namespace {
 
     void verifyEngineAdmission(
         const fs::path& dir,
-        akkaradb::engine::AkkEngineOptions::WriteAdmissionMode engineAdmission,
         vlog::VLogWriteAdmissionMode logAdmission
     ) {
-        auto options = engineOptions(dir, engineAdmission, logAdmission);
+        auto options = engineOptions(dir, logAdmission);
         auto engine = akkaradb::engine::AkkEngine::open(options);
 
         constexpr uint32_t writerCount = 8;
@@ -655,27 +647,9 @@ namespace {
     }
 
     void verifyIndependentAdmission(const fs::path& dir) {
-        using EngineOptions = akkaradb::engine::AkkEngineOptions;
-        verifyEngineAdmission(
-            dir / "serial-memtable-serial-vlog",
-            EngineOptions::WriteAdmissionMode::SERIAL,
-            vlog::VLogWriteAdmissionMode::SERIAL
-        );
-        verifyEngineAdmission(
-            dir / "serial-memtable-prepare-parallel-vlog",
-            EngineOptions::WriteAdmissionMode::SERIAL,
-            vlog::VLogWriteAdmissionMode::PREPARE_PARALLEL
-        );
-        verifyEngineAdmission(
-            dir / "parallel-memtable-serial-vlog",
-            EngineOptions::WriteAdmissionMode::PARALLEL,
-            vlog::VLogWriteAdmissionMode::SERIAL
-        );
-        verifyEngineAdmission(
-            dir / "parallel-memtable-parallel-vlog",
-            EngineOptions::WriteAdmissionMode::PARALLEL,
-            vlog::VLogWriteAdmissionMode::PARALLEL
-        );
+        verifyEngineAdmission(dir / "serial-vlog", vlog::VLogWriteAdmissionMode::SERIAL);
+        verifyEngineAdmission(dir / "prepare-parallel-vlog", vlog::VLogWriteAdmissionMode::PREPARE_PARALLEL);
+        verifyEngineAdmission(dir / "parallel-vlog", vlog::VLogWriteAdmissionMode::PARALLEL);
     }
 }
 

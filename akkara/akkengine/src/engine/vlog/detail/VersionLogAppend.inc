@@ -112,10 +112,27 @@ void recordAsyncError(std::exception_ptr error) noexcept {
     asyncFailed_.store(true, std::memory_order_release);
 }
 
-[[nodiscard]] uint64_t visibleSeq() const noexcept {
-    return opts_.readVisibility == VLogReadVisibilityMode::COMMIT_ORDER
-               ? committedSeq_.load(std::memory_order_acquire)
-               : std::numeric_limits<uint64_t>::max();
+struct Visibility {
+    uint64_t prefix;
+    std::unordered_set<uint64_t> resolvedAbovePrefix;
+
+    [[nodiscard]] uint64_t upperBound() const noexcept {
+        return resolvedAbovePrefix.empty() ? prefix : UINT64_MAX;
+    }
+    [[nodiscard]] bool contains(uint64_t seq) const noexcept {
+        return seq <= prefix || resolvedAbovePrefix.contains(seq);
+    }
+};
+
+[[nodiscard]] Visibility captureVisibility() {
+    if (opts_.readVisibility == VLogReadVisibilityMode::COMMIT_ORDER) {
+        return {committedSeq_.load(std::memory_order_acquire), {}};
+    }
+    if (!engineOwned_) { return {UINT64_MAX, {}}; }
+    // Engine APPLIED history may include out-of-order successes. Deferred
+    // entries still wait for their own matching MemTable mutation.
+    std::lock_guard lock{commitMu_};
+    return {committedSeq_.load(std::memory_order_relaxed), completedSeqs_};
 }
 
 void resetCommittedSeq(uint64_t seq) {
@@ -124,12 +141,32 @@ void resetCommittedSeq(uint64_t seq) {
     committedSeq_.store(seq, std::memory_order_release);
 }
 
-void markCommitted(uint64_t seq) {
+void markResolvedRange(uint64_t first, uint64_t last, void (*publishEngine)(void*) = nullptr, void* context = nullptr) {
     std::lock_guard lock{commitMu_};
     uint64_t current = committedSeq_.load(std::memory_order_relaxed);
-    if (seq <= current) { return; }
-
-    completedSeqs_.insert(seq);
+    if (publishEngine) {
+        // Prepare any allocation before publishing either tracker. APPLIED
+        // readers take this mutex, and prefix readers still see the old cut.
+        const bool outOfOrder = first > current && first - current > 1u;
+        const bool inserted = outOfOrder && completedSeqs_.insert(first).second;
+        try { publishEngine(context); }
+        catch (...) {
+            if (inserted) { completedSeqs_.erase(first); }
+            throw;
+        }
+        if (outOfOrder) { return; }
+    }
+    if (last <= current) { return; }
+    if (first <= current + 1u) {
+        // Only the engine can resolve ranges, and it owns these unused slots.
+        current = last;
+    }
+    else {
+        for (auto seq = first;; ++seq) {
+            completedSeqs_.insert(seq);
+            if (seq == last) { break; }
+        }
+    }
     while (current != std::numeric_limits<uint64_t>::max() && completedSeqs_.erase(current + 1u) != 0) { ++current; }
     committedSeq_.store(current, std::memory_order_release);
 }
@@ -211,6 +248,9 @@ void flushLoop() {
                 std::lock_guard lock{writeMu_};
                 knownWrittenBytes_ += batchBytes;
                 for (const auto& entry : batch) { notePersistedLocked(entry); }
+                if (opts_.syncMode == VLogSyncMode::BATCHED_SYNC) {
+                    writeTailFile(segmentPath(activeSegmentId_), activeSegmentBytes_, true);
+                }
                 rotateSegmentIfNeededLocked();
             }
             for (const auto& entry : batch) { completeAppend(entry.completion); }
@@ -263,6 +303,7 @@ void stopAsyncWorker() {
         fdatasyncChecked(file_);
         knownWrittenBytes_ += static_cast<uint64_t>(write.bytes.size());
         notePersistedLocked(write);
+        writeTailFile(segmentPath(activeSegmentId_), activeSegmentBytes_, true);
         rotateSegmentIfNeededLocked();
         completeAppend(write.completion);
         return false;

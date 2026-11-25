@@ -198,6 +198,23 @@ void writeRowIdMapping(const PK& pk, RowId rowId) {
     putHinted(pkKeyBuffer_, valueBuffer_);
 }
 
+void ensureExistingRowIdMapping(const PK& pk, RowId rowId, std::span<const uint8_t> pkBytes) {
+    const auto putIfDifferent = [&](std::span<const uint8_t> expected) {
+        std::span<const uint8_t> stored;
+        if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, stored) || !std::ranges::equal(stored, expected)) {
+            putHinted(pkKeyBuffer_, expected);
+        }
+    };
+    // User callbacks and Ref writes can re-enter the table after we read the forward mapping.
+    if (!updateFieldHooks_.empty() || !refFields_.empty() || refBindingLookup_ != nullptr) {
+        makePkToRowIdKey(pk, pkKeyBuffer_);
+        encodeRowIdValue(rowId, valueBuffer_);
+        putIfDifferent(valueBuffer_);
+    }
+    makeRowIdToPkKey(rowId, pkKeyBuffer_);
+    putIfDifferent(pkBytes);
+}
+
 void rewriteRowIdMapping(const PK& oldPk, const PK& newPk, RowId rowId) {
     makePkToRowIdKey(oldPk, pkKeyBuffer_);
     removeHinted(pkKeyBuffer_);
@@ -280,6 +297,37 @@ void makePrefixIndexKey(
     out.insert(out.end(), prefix.begin(), prefix.end());
     out.insert(out.end(), escapedFieldBytes.begin(), escapedFieldBytes.end());
     out.insert(out.end(), pkKey.begin() + static_cast<std::ptrdiff_t>(pkPrefix_.size()), pkKey.end());
+}
+
+struct IndexChange {
+    std::span<const uint8_t> oldKey;
+    std::span<const uint8_t> newKey;
+};
+
+[[nodiscard]] std::vector<IndexChange> collectIndexChanges(
+    const Entity& oldEntity, const Entity& newEntity, std::span<const uint8_t> pkKey
+) {
+    std::vector<IndexChange> changes;
+    ArenaByteBuffer oldField{tempArena_.get()};
+    const auto collect = [&](const auto& indexes, auto makeKey) {
+        for (const auto& index : indexes) {
+            index.encodeField(oldEntity, oldField);
+            index.encodeField(newEntity, fieldBuffer_);
+            const bool sameKey = std::ranges::equal(oldField, fieldBuffer_);
+
+            ArenaByteBuffer newKey{tempArena_.get()};
+            (this->*makeKey)(index.prefix, fieldBuffer_, pkKey, newKey);
+            // A later index registration or interrupted write can leave this entry missing.
+            if (sameKey && engine_->exists(newKey)) { continue; }
+
+            ArenaByteBuffer oldKey{tempArena_.get()};
+            if (!sameKey) { (this->*makeKey)(index.prefix, oldField, pkKey, oldKey); }
+            changes.push_back({oldKey, newKey});
+        }
+    };
+    collect(indexes_, &PackedTable::makeIndexKey);
+    collect(prefixIndexes_, &PackedTable::makePrefixIndexKey);
+    return changes;
 }
 
 void writeIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey) {

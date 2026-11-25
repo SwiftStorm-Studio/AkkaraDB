@@ -25,9 +25,8 @@ using RetentionStateMap = std::unordered_map<std::string, RetentionBaseState, St
     RetentionStateMap states;
     for (const auto& segment : segments) {
         if (segment.hasEntries && segment.firstSeq > baseSeq) { continue; }
-        (void)scanSegment(
-            segment.path,
-            false,
+        (void)scanPublishedSegment(
+            segment,
             [&](std::string_view key, const AkvlogV1EntryHeader& header, std::span<const uint8_t> value) {
                 if (header.seq > baseSeq) { return; }
                 const auto it = states.find(key);
@@ -104,7 +103,10 @@ void persistRetentionBasesLocked(const RetentionStateMap& states, const std::uno
             FILE* baseFile = base.file;
             base.file = nullptr;
             closeChecked(baseFile);
-            parallelActiveSegmentIds_.erase(base.segmentId);
+            {
+                std::unique_lock segmentLock{segmentMu_};
+                segments_.back().active = false;
+            }
             persistedGeneration_.fetch_add(1, std::memory_order_release);
             retentionBaseEntriesWritten_.fetch_add(baseEntriesWritten, std::memory_order_relaxed);
             retentionCompacting_ = false;
@@ -140,6 +142,7 @@ void persistRetentionBasesLocked(const RetentionStateMap& states, const std::uno
         if (file_) {
             flushChecked(file_);
             fdatasyncChecked(file_);
+            writeTailFile(segmentPath(activeSegmentId_), activeSegmentBytes_, true);
         }
         retentionBaseEntriesWritten_.fetch_add(baseEntriesWritten, std::memory_order_relaxed);
         retentionCompacting_ = false;

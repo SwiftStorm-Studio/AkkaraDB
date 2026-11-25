@@ -22,7 +22,10 @@ void rotateParallelLaneIfNeeded(ParallelLane& lane) {
     closeChecked(oldFile);
 
     std::lock_guard writeLock{writeMu_};
-    parallelActiveSegmentIds_.erase(oldId);
+    {
+        std::unique_lock segmentLock{segmentMu_};
+        for (auto& segment : segments_) { if (segment.id == oldId) { segment.active = false; break; } }
+    }
     addParallelLaneSegmentLocked(lane);
     if (!retentionCompacting_ && retentionEnabled()) { retentionPrunePending_.store(true, std::memory_order_release); }
 }
@@ -195,7 +198,8 @@ void closeParallelLanes() {
         closeChecked(file);
     }
     std::lock_guard writeLock{writeMu_};
-    parallelActiveSegmentIds_.clear();
+    std::unique_lock segmentLock{segmentMu_};
+    for (auto& segment : segments_) { segment.active = false; }
 }
 
 void forceSyncParallelLanes() {

@@ -186,7 +186,7 @@ void applyTransactionDecision(const TransactionDecision& decision, bool recoveri
         crashAtTestPoint("transaction.after_apply_record");
     }
     if (recovering) { resetCommittedSeq(std::max(snapshotSeq(), decision.seq)); }
-    else { for (auto seq = decision.base; seq <= decision.seq; ++seq) { markWriteCommitted(seq); } }
+    else { markWriteResolved(decision.base, decision.seq); }
     if (versionLog) { versionLog->seedCommittedSeq(std::max(snapshotSeq(), decision.seq)); }
 }
 void recoverTransactions() {

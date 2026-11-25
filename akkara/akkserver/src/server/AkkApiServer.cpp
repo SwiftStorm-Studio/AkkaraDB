@@ -101,11 +101,16 @@ namespace akkaradb::engine::server {
     }
 
     void AkkApiServer::close() {
-        for (auto& transport : transports_) { if (transport) { transport->close(); } }
-        transports_.clear();
+        decltype(transports_) transports;
+        {
+            std::lock_guard lock{transportsMutex_};
+            transports.swap(transports_);
+        }
+        for (auto& transport : transports) { if (transport) { transport->close(); } }
     }
 
     EngineStats::ApiStats AkkApiServer::stats() const noexcept {
+        std::lock_guard lock{transportsMutex_};
         EngineStats::ApiStats out;
         for (const auto& transport : transports_) {
             if (!transport) { continue; }

@@ -11,6 +11,19 @@
 #pragma once
 
 template <typename X>
+static consteval bool hasImmutableFields() {
+    using Field = std::remove_cvref_t<X>;
+    if constexpr (isImmutableField<Field>) { return true; }
+    else if constexpr (query::isOptional<Field>) { return hasImmutableFields<typename Field::value_type>(); }
+    else if constexpr (std::is_aggregate_v<Field> && !std::is_array_v<Field>) {
+        return []<size_t... I>(std::index_sequence<I...>) {
+            return (hasImmutableFields<boost::pfr::tuple_element_t<I, Field>>() || ...);
+        }(std::make_index_sequence<boost::pfr::tuple_size_v<Field>>{});
+    }
+    else { return false; }
+}
+
+template <typename X>
 static void sealImmutableFields(const X& value) {
     using Field = std::remove_cvref_t<X>;
     if constexpr (isImmutableField<Field>) { value.seal(); }

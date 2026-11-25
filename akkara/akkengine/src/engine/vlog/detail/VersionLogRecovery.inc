@@ -9,25 +9,14 @@
 
 // akkengine/src/engine/vlog/detail/VersionLogRecovery.inc
 // Included inside VersionLog::Impl in VersionLog.cpp.
-[[nodiscard]] uint64_t trailingReadSegmentId() const {
-    if (usesTrueParallelWrites() || opts_.syncMode != VLogSyncMode::ASYNC) { return std::numeric_limits<uint64_t>::max(); }
-    std::lock_guard lock{writeMu_};
-    return activeSegmentId_;
-}
-
-[[nodiscard]] bool allowTrailingReadForSegment(const SegmentInfo& segment, uint64_t trailingSegmentId) const noexcept {
-    return segment.id == trailingSegmentId;
-}
-
 template <typename Visitor>
 [[nodiscard]] ScanSummary scanLog(uint64_t maxSeq, Visitor&& visitor) const {
-    const uint64_t trailingSegmentId = trailingReadSegmentId();
     std::shared_lock scanLock{scanMu_};
     ScanSummary total;
     const auto segments = segmentSnapshot();
     for (const auto& segment : segments) {
         if (segment.hasEntries && segment.firstSeq > maxSeq) { continue; }
-        mergeScanSummary(total, scanSegment(segment.path, allowTrailingReadForSegment(segment, trailingSegmentId), visitor));
+        mergeScanSummary(total, scanPublishedSegment(segment, visitor));
     }
     return total;
 }
@@ -41,6 +30,13 @@ void applyRecoverySummary(const ScanSummary& summary, std::vector<SegmentInfo> s
         knownWrittenBytes_ = summary.durableBytes;
         activeSegmentId_ = segments.empty() ? 0 : segments.back().id;
         activeSegmentBytes_ = segments.empty() ? 0 : segments.back().bytes;
+        if (usesTrueParallelWrites()) {
+            if (activeSegmentId_ == std::numeric_limits<uint64_t>::max()) {
+                throw std::runtime_error("VersionLog: parallel segment ids exhausted");
+            }
+            nextParallelSegmentId_ = activeSegmentId_ + 1u;
+        }
+        else if (!segments.empty()) { segments.back().active = true; }
         std::unique_lock segmentLock{segmentMu_};
         segments_ = std::move(segments);
     }

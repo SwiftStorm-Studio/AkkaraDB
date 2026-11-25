@@ -25,6 +25,7 @@
 #include "akk/engine/server/AkkApiTransportProvider.hpp"
 
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace akkaradb::engine::server {
@@ -44,6 +45,7 @@ namespace akkaradb::engine::server {
         private:
             AkkApiServer();
 
+            mutable std::mutex transportsMutex_;
             std::vector<std::unique_ptr<IAkkApiTransport>> transports_;
     };
 }

@@ -64,3 +64,16 @@ target_link_libraries(akkara_query_clang_plugin
 set_target_properties(akkara_query_clang_plugin PROPERTIES
         OUTPUT_NAME "akkara-query"
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    find_program(AKKARA_QUERY_TEST_CLANGXX NAMES clang++ HINTS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
+    if(AKKARA_QUERY_TEST_CLANGXX)
+        add_test(NAME akkara_query_lambda_contract
+                COMMAND "${CMAKE_COMMAND}"
+                "-DCLANGXX=${AKKARA_QUERY_TEST_CLANGXX}"
+                "-DPLUGIN=$<TARGET_FILE:akkara_query_clang_plugin>"
+                "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/query-lambda-contract.rewritten.cpp"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/CheckLambdaContract.cmake")
+    endif()
+endif()

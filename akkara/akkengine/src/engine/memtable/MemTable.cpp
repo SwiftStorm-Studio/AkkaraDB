@@ -541,7 +541,7 @@ namespace akkaradb::engine::memtable {
                     table = std::make_unique<SkipListMemTable>(
                         core::BufferArena::DEFAULT_INITIAL_BLOCK_SIZE,
                         core::BufferArena::DEFAULT_MAX_BLOCK_SIZE,
-                        64 * 1024,
+                        0,
                         2 * 1024 * 1024,
                         options_.backendOptions
                     );

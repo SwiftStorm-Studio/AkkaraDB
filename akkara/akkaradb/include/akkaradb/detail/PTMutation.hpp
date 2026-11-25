@@ -13,7 +13,7 @@
 void put(const Entity& entity) {
     resetTempBuffers();
     Entity workingEntity = entity;
-    const PK& pk = workingEntity.*PrimaryKeyPtr;
+    const PK& pk = entity.*PrimaryKeyPtr;
     const auto existingRowId = rowIdOf(pk);
     makePkKey(pk, pkKeyBuffer_);
     std::vector<uint8_t> pkKeyCopy{pkKeyBuffer_.begin(), pkKeyBuffer_.end()};
@@ -25,20 +25,19 @@ void put(const Entity& entity) {
             oldEntity = binpack::BinPack::decode<Entity>(oldBytes);
             attachRefBindings(*oldEntity);
             sealImmutableFields(*oldEntity);
-            if (!updateFieldHooks_.empty()) { runUpdateFieldHooks(*oldEntity, workingEntity); }
-            ensureImmutableFieldsUnchanged(*oldEntity, workingEntity);
-            if (!indexes_.empty()) { removeIndexEntries(*oldEntity, pkKeyBuffer_); }
-            if (!prefixIndexes_.empty()) { removePrefixIndexEntries(*oldEntity, pkKeyBuffer_); }
         }
     }
-    else if (existingRowId.has_value()) {
+    else if (existingRowId && (hasImmutableFields<Entity>() || !restrictUpdates_.empty() ||
+                              !cascadeUpdates_.empty() || !setNullUpdates_.empty())) {
         oldEntity = get(pk);
-        if (oldEntity) {
-            if (!updateFieldHooks_.empty()) { runUpdateFieldHooks(*oldEntity, workingEntity); }
-            ensureImmutableFieldsUnchanged(*oldEntity, workingEntity);
-        }
     }
 
+    if (oldEntity) {
+        runUpdateFieldHooks(*oldEntity, workingEntity, pk);
+        ensureImmutableFieldsUnchanged(*oldEntity, workingEntity);
+        runRestrictUpdates(*oldEntity, workingEntity);
+        runCascadeUpdates(*oldEntity, workingEntity, true);
+    }
     attachRefBindings(workingEntity);
     flushDirtyRefs(workingEntity);
     validateForeignKeys(workingEntity);
@@ -46,10 +45,24 @@ void put(const Entity& entity) {
     valueBuffer_.reserve(binpack::BinPack::estimateSize(workingEntity));
     binpack::BinPack::encodeInto(workingEntity, valueBuffer_);
 
+    const auto indexChanges = oldEntity ? collectIndexChanges(*oldEntity, workingEntity, pkKeyCopy) : std::vector<IndexChange>{};
+    for (const auto& change : indexChanges) {
+        if (!change.oldKey.empty()) { removeHinted(change.oldKey); }
+    }
     putHinted(pkKeyCopy, valueBuffer_);
-    writeRowIdMapping(pk, existingRowId.value_or(allocateRowId()));
-    if (!indexes_.empty()) { writeIndexEntries(workingEntity, pkKeyCopy); }
-    if (!prefixIndexes_.empty()) { writePrefixIndexEntries(workingEntity, pkKeyCopy); }
+    if (existingRowId) {
+        ensureExistingRowIdMapping(pk, *existingRowId, std::span<const uint8_t>{pkKeyCopy}.subspan(pkPrefix_.size()));
+    }
+    else { writeRowIdMapping(pk, allocateRowId()); }
+    if (oldEntity) {
+        for (const auto& change : indexChanges) { putHinted(change.newKey, {}); }
+        runSetNullUpdates(*oldEntity, workingEntity);
+        runCascadeUpdates(*oldEntity, workingEntity);
+    }
+    else {
+        writeIndexEntries(workingEntity, pkKeyCopy);
+        writePrefixIndexEntries(workingEntity, pkKeyCopy);
+    }
     sealImmutableFields(workingEntity);
 }
 
@@ -149,9 +162,10 @@ void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
     if (!oldEntity) { throw std::runtime_error("PackedTable::updatePrimaryKey: source entity was not found"); }
     if (exists(newPk)) { throw std::runtime_error("PackedTable::updatePrimaryKey: destination primary key already exists"); }
     Entity workingEntity = entity;
-    runUpdateFieldHooks(*oldEntity, workingEntity);
+    runUpdateFieldHooks(*oldEntity, workingEntity, newPk);
     ensureImmutableFieldsUnchanged(*oldEntity, workingEntity);
     runRestrictUpdates(*oldEntity, workingEntity);
+    runCascadeUpdates(*oldEntity, workingEntity, true);
 
     attachRefBindings(workingEntity);
     flushDirtyRefs(workingEntity);

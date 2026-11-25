@@ -21,6 +21,10 @@
 #include "akk/engine/server/HttpApiServer.hpp"
 
 #include "akk/engine/server/ApiFraming.hpp"
+#include "akk/engine/server/detail/ApiRollback.hpp"
+#include "akk/engine/detail/ApiTransactions.hpp"
+#include "akk/engine/server/detail/StandaloneStats.hpp"
+#include "akk/engine/server/detail/ScanResponse.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +74,7 @@ namespace akkaradb::engine::server {
                 case 400: return "Bad Request";
                 case 404: return "Not Found";
                 case 409: return "Conflict";
+                case 410: return "Gone";
                 case 413: return "Content Too Large";
                 case 503: return "Service Unavailable";
                 default: return "Internal Server Error";
@@ -97,18 +102,6 @@ namespace akkaradb::engine::server {
         void encodeU64(uint64_t value, std::vector<uint8_t>& out) {
             out.clear();
             appendPlain(out, value);
-        }
-
-        void encodeScan(std::span<const AkkEngine::ScanRecordView> records, bool truncated, std::vector<uint8_t>& out) {
-            out.clear();
-            appendPlain(out, static_cast<uint32_t>(records.size()));
-            appendPlain(out, static_cast<uint8_t>(truncated ? 1 : 0));
-            for (const auto& record : records) {
-                appendPlain(out, static_cast<uint16_t>(record.key.size()));
-                appendPlain(out, static_cast<uint32_t>(record.value.size()));
-                appendBytes(out, record.key);
-                appendBytes(out, record.value);
-            }
         }
 
         void encodeHistory(core::ArenaGenerator<VersionEntry> entries, uint32_t limit, std::vector<uint8_t>& out) {
@@ -169,6 +162,19 @@ namespace akkaradb::engine::server {
             return result.ec == std::errc{} && result.ptr == text.data() + text.size();
         }
 
+        [[nodiscard]] std::optional<std::string_view> findQueryParam(std::string_view query, std::string_view name) {
+            while (!query.empty()) {
+                const auto amp = query.find('&');
+                const auto part = query.substr(0, amp);
+                const auto eq = part.find('=');
+                if (part.substr(0, eq) == name) {
+                    return eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
+                }
+                query = amp == std::string_view::npos ? std::string_view{} : query.substr(amp + 1);
+            }
+            return std::nullopt;
+        }
+
         [[nodiscard]] bool readPlain(std::span<const uint8_t>& payload, uint32_t& out) noexcept {
             if (payload.size() < sizeof(out)) { return false; }
             std::memcpy(&out, payload.data(), sizeof(out));
@@ -184,7 +190,7 @@ namespace akkaradb::engine::server {
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t keyLen = 0;
                 uint32_t valueLen = 0;
-                if (!readPlain(payload, keyLen) || !readPlain(payload, valueLen) || payload.size() < keyLen + valueLen) { return false; }
+                if (!readPlain(payload, keyLen) || !readPlain(payload, valueLen) || keyLen > payload.size() || valueLen > payload.size() - keyLen) { return false; }
                 const uint8_t* key = payload.data();
                 payload = payload.subspan(keyLen);
                 const uint8_t* value = payload.data();
@@ -496,11 +502,9 @@ namespace akkaradb::engine::server {
         }
     }
 
-    bool HttpApiServer::readRequest(detail::Connection& connection, ParsedRequest& request, bool& protocolError) {
+    bool HttpApiServer::readRequest(detail::Connection& connection, ParsedRequest& request, bool& protocolError,
+                                    std::vector<uint8_t>& buffer, size_t& pos, size_t& len) {
         protocolError = false;
-        std::array<uint8_t, kRecvBufferBytes> buffer{};
-        size_t pos = 0;
-        size_t len = 0;
 
         const auto refill = [&]() -> bool {
             len = connection.recvSome(buffer.data(), buffer.size());
@@ -544,10 +548,12 @@ namespace akkaradb::engine::server {
         request.path = qmark == std::string::npos ? target : target.substr(0, qmark);
         request.query = qmark == std::string::npos ? "" : target.substr(qmark + 1);
         request.body.clear();
+        request.transactionId.reset();
         request.keepAlive = true;
 
         size_t contentLength = 0;
-        while (readLine(line)) {
+        for (;;) {
+            if (!readLine(line)) { protocolError = true; return false; }
             if (line.empty()) { break; }
             if (iequalPrefix(line, "content-length:")) {
                 const auto colon = line.find(':');
@@ -563,6 +569,20 @@ namespace akkaradb::engine::server {
                 const auto colon = line.find(':');
                 const std::string_view value{line.data() + colon + 1, line.size() - colon - 1};
                 if (icontains(value, "close")) { request.keepAlive = false; }
+            }
+            else if (iequalPrefix(line, "x-akkara-transaction:")) {
+                if (request.transactionId) { protocolError = true; return false; }
+                auto value = std::string_view{line}.substr(sizeof("x-akkara-transaction:") - 1);
+                while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) { value.remove_prefix(1); }
+                while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) { value.remove_suffix(1); }
+                detail::ApiTransactions::Id id{};
+                if (value.size() != id.size() * 2) { protocolError = true; return false; }
+                for (size_t i = 0; i < id.size(); ++i) {
+                    const auto first = value.data() + i * 2;
+                    const auto parsed = std::from_chars(first, first + 2, id[i], 16);
+                    if (parsed.ec != std::errc{} || parsed.ptr != first + 2) { protocolError = true; return false; }
+                }
+                request.transactionId = id;
             }
         }
 
@@ -583,14 +603,7 @@ namespace akkaradb::engine::server {
     }
 
     std::string HttpApiServer::queryParam(std::string_view query, std::string_view name) {
-        while (!query.empty()) {
-            const auto amp = query.find('&');
-            const auto part = query.substr(0, amp);
-            const auto eq = part.find('=');
-            if (eq != std::string_view::npos && part.substr(0, eq) == name) { return std::string{part.substr(eq + 1)}; }
-            query = amp == std::string_view::npos ? std::string_view{} : query.substr(amp + 1);
-        }
-        return {};
+        return std::string{findQueryParam(query, name).value_or(std::string_view{})};
     }
 
     std::vector<uint8_t> HttpApiServer::urlDecode(std::string_view encoded) {
@@ -686,9 +699,14 @@ namespace akkaradb::engine::server {
     bool HttpApiServer::route(detail::Connection& connection, const ParsedRequest& request, std::vector<uint8_t>& valueBuffer) {
         requestsTotal_.fetch_add(1, std::memory_order_relaxed);
 
-        const bool needsKey = request.path == "/v1/put" || request.path == "/v1/putHinted" || request.path == "/v1/get" || request.path ==
-            "/v1/remove" || request.path == "/v1/removeHinted" || request.path == "/v1/getAt" || request.path == "/v1/exists" || request.
-            path == "/v1/history" || request.path == "/v1/rollbackKey";
+        constexpr std::string_view transactionPrefix = "/v1/transaction/";
+        const std::string_view path = request.path;
+        const bool scoped = path.starts_with(transactionPrefix);
+        const auto dataPath = scoped ? path.substr(transactionPrefix.size()) :
+            path.starts_with("/v1/") ? path.substr(4) : std::string_view{};
+        const bool needsKey = dataPath == "put" || dataPath == "putHinted" || dataPath == "get" || dataPath == "remove" ||
+            dataPath == "removeHinted" || dataPath == "getAt" || dataPath == "exists" || dataPath == "history" ||
+            dataPath == "rollbackKey" || dataPath == "rollbackKeyDetailed";
         const std::string rawKey = queryParam(request.query, "key");
         if (needsKey && rawKey.empty()) {
             sendEmpty(connection, 400);
@@ -697,13 +715,53 @@ namespace akkaradb::engine::server {
 
         const std::vector<uint8_t> key = urlDecode(rawKey);
         const std::span<const uint8_t> keySpan{key.data(), key.size()};
+        const bool active = request.path == "/v1/transaction/active" && request.method == "GET";
 
         try {
-            if (request.path == "/v1/put" && request.method == "POST") {
-                engine_.put(keySpan, std::span<const uint8_t>{request.body.data(), request.body.size()});
+            if (request.path == "/v1/transaction/begin" && request.method == "POST") {
+                if (request.transactionId || request.body.size() > 1 ||
+                    (!request.body.empty() && request.body.front() > 1)) {
+                    sendEmpty(connection, 400);
+                    return request.keepAlive;
+                }
+                const auto isolation = request.body.empty() ? TransactionIsolation::SERIALIZABLE :
+                    static_cast<TransactionIsolation>(request.body.front());
+                const auto id = detail::ApiEngineAccess::begin(engine_, {isolation});
+                sendResponse(connection, 200, id);
+                return request.keepAlive;
+            }
+
+            const bool commit = request.path == "/v1/transaction/commit" && request.method == "POST";
+            const bool abort = request.path == "/v1/transaction/rollback" && request.method == "POST";
+            const bool transactionControl = commit || abort || active;
+            const bool transactionData =
+                (dataPath == "put" && request.method == "POST") ||
+                (dataPath == "remove" && request.method == "DELETE") ||
+                (dataPath == "batchGet" && request.method == "POST") ||
+                (request.method == "GET" && (dataPath == "get" || dataPath == "exists" ||
+                    dataPath == "count" || dataPath == "scan"));
+            if ((!scoped && request.transactionId) ||
+                (scoped && (!request.transactionId || (transactionControl ? !request.body.empty() : !transactionData)))) {
+                sendEmpty(connection, 400);
+                return request.keepAlive;
+            }
+            auto transaction = request.transactionId ? detail::ApiEngineAccess::transactions(engine_).acquire(*request.transactionId)
+                                                     : detail::ApiTransactions::Lease{};
+            if (transactionControl) {
+                if (commit) { transaction->end(); }
+                else if (abort) { transaction->rollback(); }
+                if (active) {
+                    encodeBool(true, valueBuffer);
+                    sendResponse(connection, 200, valueBuffer);
+                }
+                else { sendEmpty(connection, 204); }
+            }
+            else if (dataPath == "put" && request.method == "POST") {
+                if (transaction) { transaction->put(keySpan, request.body); }
+                else { engine_.put(keySpan, request.body); }
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/putHinted" && request.method == "POST") {
+            else if (dataPath == "putHinted" && request.method == "POST") {
                 uint64_t fp64 = 0;
                 uint64_t miniKey = 0;
                 if (!readU64Text(queryParam(request.query, "fp64"), fp64) || !readU64Text(queryParam(request.query, "miniKey"), miniKey)) {
@@ -713,18 +771,24 @@ namespace akkaradb::engine::server {
                 engine_.putHinted(keySpan, std::span<const uint8_t>{request.body.data(), request.body.size()}, fp64, miniKey);
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/get" && request.method == "GET") {
+            else if (dataPath == "get" && request.method == "GET") {
                 valueBuffer.clear();
-                if (engine_.getInto(keySpan, valueBuffer)) {
+                bool found = false;
+                if (transaction) {
+                    if (auto value = transaction->get(keySpan)) { valueBuffer = std::move(*value); found = true; }
+                }
+                else { found = engine_.getInto(keySpan, valueBuffer); }
+                if (found) {
                     sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
                 }
                 else { sendEmpty(connection, 404); }
             }
-            else if (request.path == "/v1/remove" && request.method == "DELETE") {
-                engine_.remove(keySpan);
+            else if (dataPath == "remove" && request.method == "DELETE") {
+                if (transaction) { transaction->remove(keySpan); }
+                else { engine_.remove(keySpan); }
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/removeHinted" && request.method == "DELETE") {
+            else if (dataPath == "removeHinted" && request.method == "DELETE") {
                 uint64_t fp64 = 0;
                 uint64_t miniKey = 0;
                 if (!readU64Text(queryParam(request.query, "fp64"), fp64) || !readU64Text(queryParam(request.query, "miniKey"), miniKey)) {
@@ -734,7 +798,7 @@ namespace akkaradb::engine::server {
                 engine_.removeHinted(keySpan, fp64, miniKey);
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/getAt" && request.method == "GET") {
+            else if (dataPath == "getAt" && request.method == "GET") {
                 uint64_t seq = 0;
                 if (!readU64Text(queryParam(request.query, "seq"), seq)) {
                     sendEmpty(connection, 400);
@@ -744,23 +808,17 @@ namespace akkaradb::engine::server {
                 if (value) { sendResponse(connection, 200, std::span<const uint8_t>{value->data(), value->size()}); }
                 else { sendEmpty(connection, 404); }
             }
-            else if (request.path == "/v1/exists" && request.method == "GET") {
-                encodeBool(engine_.exists(keySpan), valueBuffer);
+            else if (dataPath == "exists" && request.method == "GET") {
+                encodeBool(transaction ? transaction->exists(keySpan) : engine_.exists(keySpan), valueBuffer);
                 sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
             }
-            else if (request.path == "/v1/count" && request.method == "GET") {
+            else if (dataPath == "count" && request.method == "GET") {
                 const auto start = urlDecode(queryParam(request.query, "start"));
                 const auto end = urlDecode(queryParam(request.query, "end"));
-                encodeU64(
-                    static_cast<uint64_t>(engine_.count(
-                        std::span<const uint8_t>{start.data(), start.size()},
-                        std::span<const uint8_t>{end.data(), end.size()}
-                    )),
-                    valueBuffer
-                );
+                encodeU64(static_cast<uint64_t>(transaction ? transaction->count(start, end) : engine_.count(start, end)), valueBuffer);
                 sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
             }
-            else if (request.path == "/v1/scan" && request.method == "GET") {
+            else if (dataPath == "scan" && request.method == "GET") {
                 uint64_t requestedLimit = 0;
                 const auto limitText = queryParam(request.query, "limit");
                 if (!limitText.empty() && !readU64Text(limitText, requestedLimit)) {
@@ -774,11 +832,7 @@ namespace akkaradb::engine::server {
                 const auto end = urlDecode(queryParam(request.query, "end"));
                 const bool stream = wantsStreaming(queryParam(request.query, "stream"));
                 core::BufferArena arena;
-                auto scanRange = engine_.scan(
-                    arena,
-                    std::span<const uint8_t>{start.data(), start.size()},
-                    std::span<const uint8_t>{end.data(), end.size()}
-                );
+                auto scanRange = transaction ? transaction->scan(arena, start, end) : engine_.scan(arena, start, end);
                 if (stream) {
                     uint64_t sentBytes = 0;
                     if (!sendChunkedResponseHeader(connection, 200, "application/vnd.akkaradb.scan-stream", sentBytes) || !sendChunk(
@@ -808,21 +862,12 @@ namespace akkaradb::engine::server {
                     if (!finishChunkedResponse(connection, 200, sentBytes)) { return false; }
                 }
                 else {
-                    std::vector<AkkEngine::ScanRecordView> records;
-                    records.reserve(limit);
-                    bool truncated = false;
-                    for (const auto& record : scanRange) {
-                        if (records.size() >= limit) {
-                            truncated = true;
-                            break;
-                        }
-                        records.push_back(record);
-                    }
-                    encodeScan(std::span<const AkkEngine::ScanRecordView>{records.data(), records.size()}, truncated, valueBuffer);
-                    sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
+                    std::vector<uint8_t> scanResponse;
+                    detail::encodeScanResponse(scanRange, limit, scanResponse);
+                    sendResponse(connection, 200, std::span<const uint8_t>{scanResponse.data(), scanResponse.size()});
                 }
             }
-            else if (request.path == "/v1/history" && request.method == "GET") {
+            else if (dataPath == "history" && request.method == "GET") {
                 const bool stream = wantsStreaming(queryParam(request.query, "stream"));
                 auto entries = engine_.history(keySpan);
                 if (stream) {
@@ -859,27 +904,35 @@ namespace akkaradb::engine::server {
                     sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
                 }
             }
-            else if (request.path == "/v1/rollbackTo" && request.method == "POST") {
+            else if ((dataPath == "rollbackTo" || dataPath == "rollbackKey" || dataPath == "rollbackToDetailed" ||
+                      dataPath == "rollbackKeyDetailed") && request.method == "POST") {
+                const bool detailed = dataPath == "rollbackToDetailed" || dataPath == "rollbackKeyDetailed";
+                const bool allKeys = dataPath == "rollbackTo" || dataPath == "rollbackToDetailed";
                 uint64_t targetSeq = 0;
-                if (!readU64Text(queryParam(request.query, "seq"), targetSeq)) {
+                uint64_t execution = 0;
+                uint64_t conflict = 0;
+                const auto executionText = findQueryParam(request.query, "execution");
+                const auto conflictText = findQueryParam(request.query, "conflict");
+                if (!readU64Text(queryParam(request.query, "seq"), targetSeq) ||
+                    (!detailed && (executionText || conflictText)) ||
+                    (executionText && !readU64Text(*executionText, execution)) ||
+                    (conflictText && !readU64Text(*conflictText, conflict))) {
                     sendEmpty(connection, 400);
                     return request.keepAlive;
                 }
-                const auto result = engine_.rollbackTo(targetSeq);
-                if (!result.complete()) { throw std::runtime_error("rollbackTo did not complete"); }
-                sendEmpty(connection, 204);
-            }
-            else if (request.path == "/v1/rollbackKey" && request.method == "POST") {
-                uint64_t targetSeq = 0;
-                if (!readU64Text(queryParam(request.query, "seq"), targetSeq)) {
-                    sendEmpty(connection, 400);
-                    return request.keepAlive;
+                const auto options = detail::parseRollbackOptions(execution, conflict);
+                const auto result = allKeys ? engine_.rollbackTo(targetSeq, options) :
+                    engine_.rollbackKey(keySpan, targetSeq, options);
+                if (detailed) {
+                    detail::encodeRollbackResult(result, valueBuffer);
+                    sendResponse(connection, 200, valueBuffer);
                 }
-                const auto result = engine_.rollbackKey(keySpan, targetSeq);
-                if (!result.complete()) { throw std::runtime_error("rollbackKey did not complete"); }
-                sendEmpty(connection, 204);
+                else {
+                    if (!result.complete()) { throw std::runtime_error("rollback did not complete"); }
+                    sendEmpty(connection, 204);
+                }
             }
-            else if (request.path == "/v1/batchPut" && request.method == "POST") {
+            else if (dataPath == "batchPut" && request.method == "POST") {
                 uint32_t count = 0;
                 std::vector<ApiBatchPutItem> items;
                 if (request.body.size() < sizeof(uint32_t)) {
@@ -902,13 +955,13 @@ namespace akkaradb::engine::server {
                 batchPutItemsTotal_.fetch_add(items.size(), std::memory_order_relaxed);
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/batchGet" && request.method == "POST") {
+            else if (dataPath == "batchGet" && request.method == "POST") {
                 std::vector<std::span<const uint8_t>> keys;
                 if (!decodeHttpBatchGet(std::span<const uint8_t>{request.body.data(), request.body.size()}, maxBatchItems(), keys)) {
                     sendEmpty(connection, 400);
                     return request.keepAlive;
                 }
-                const auto values = engine_.getBatch(std::span<const std::span<const uint8_t>>{keys.data(), keys.size()});
+                const auto values = transaction ? transaction->getBatch(keys) : engine_.getBatch(keys);
                 std::vector<ApiBatchGetResult> results;
                 results.reserve(values.size());
                 for (const auto& value : values) {
@@ -923,28 +976,51 @@ namespace akkaradb::engine::server {
                 batchGetItemsTotal_.fetch_add(keys.size(), std::memory_order_relaxed);
                 sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
             }
-            else if (request.path == "/v1/forceSync" && request.method == "POST") {
+            else if (dataPath == "forceSync" && request.method == "POST") {
                 engine_.forceSync();
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/forceFlush" && request.method == "POST") {
+            else if (dataPath == "forceFlush" && request.method == "POST") {
                 engine_.forceFlush();
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/runBlobGc" && request.method == "POST") {
+            else if (dataPath == "runBlobGc" && request.method == "POST") {
                 engine_.runBlobGc();
                 sendEmpty(connection, 204);
             }
-            else if (request.path == "/v1/stats" && request.method == "GET") {
-                encodeStatsPayload(engine_.stats(), valueBuffer);
-                sendResponse(connection, 200, std::span<const uint8_t>{valueBuffer.data(), valueBuffer.size()});
+            else if (dataPath == "stats" && request.method == "GET") {
+                const auto stats = engine_.stats();
+                if (queryParam(request.query, "format") == "json") {
+                    const auto json = detail::standaloneStatsJson(stats);
+                    sendResponse(connection, 200, {reinterpret_cast<const uint8_t*>(json.data()), json.size()}, "application/json");
+                }
+                else {
+                    encodeStatsPayload(stats, valueBuffer);
+                    sendResponse(connection, 200, valueBuffer);
+                }
             }
-            else if (request.path == "/v1/ping" && request.method == "GET") {
+            else if (dataPath == "ping" && request.method == "GET") {
                 static constexpr std::string_view pong = "pong";
                 sendText(connection, 200, pong);
             }
             else { sendEmpty(connection, 404); }
         }
+        catch (const detail::TransactionError& error) {
+            using Code = detail::TransactionErrorCode;
+            if (active && error.code == Code::NOT_FOUND) {
+                encodeBool(false, valueBuffer);
+                sendResponse(connection, 200, valueBuffer);
+            }
+            else {
+                const int status = error.code == Code::NOT_FOUND ? 410 : error.code == Code::BUSY ? 409 :
+                    error.code == Code::UNAVAILABLE ? 503 : 400;
+                sendText(connection, status, error.what());
+            }
+        }
+        catch (const TransactionConflict& error) { sendText(connection, 409, error.what()); }
+        catch (const TransactionSnapshotUnavailable& error) { sendText(connection, 503, error.what()); }
+        catch (const TransactionOutcomeUnknown&) { sendText(connection, 500, "TRANSACTION_OUTCOME_UNKNOWN"); }
+        catch (const std::invalid_argument& error) { sendText(connection, 400, error.what()); }
         catch (const cluster::ClusterRoutingError& error) {
             errorsTotal_.fetch_add(1, std::memory_order_relaxed);
             const auto json = cluster::routingErrorJson(error);
@@ -962,10 +1038,13 @@ namespace akkaradb::engine::server {
 
     void HttpApiServer::handleConnection(detail::Connection& connection) {
         std::vector<uint8_t> valueBuffer;
+        std::vector<uint8_t> buffer(kRecvBufferBytes);
+        size_t pos = 0;
+        size_t len = 0;
         while (running_.load(std::memory_order_relaxed)) {
             ParsedRequest request;
             bool protocolError = false;
-            if (!readRequest(connection, request, protocolError)) {
+            if (!readRequest(connection, request, protocolError, buffer, pos, len)) {
                 if (protocolError) { protocolErrorsTotal_.fetch_add(1, std::memory_order_relaxed); }
                 break;
             }

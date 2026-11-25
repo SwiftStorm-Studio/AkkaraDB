@@ -43,13 +43,35 @@ PackedTable& foreignKey(PackedTable<TargetPrimaryKeyPtr>& target) {
                 auto* targetTable = static_cast<TargetTable*>(rawTarget);
                 const auto& field = entity.*FieldPtr;
                 if (!foreignKeyHasValue(field)) { return; }
-                const auto& value = foreignKeyComparable(entity.*FieldPtr);
-                bool exists = false;
-                if constexpr (sameMemberPointer<TargetFieldPtr, TargetPrimaryKeyPtr>()) {
-                    if constexpr (isRef<Field>) { exists = targetTable->primaryKeyOf(value).has_value(); }
-                    else { exists = targetTable->exists(value); }
+                const auto& value = foreignKeyComparable(field);
+                constexpr bool targetsPrimaryKey = sameMemberPointer<TargetFieldPtr, TargetPrimaryKeyPtr>();
+                const auto lookup = [&](const ComparableTargetField& key) {
+                    if constexpr (targetsPrimaryKey) { return targetTable->exists(key); }
+                    else { return targetTable->template hasAnyByIndexedFieldValue<TargetFieldPtr>(key); }
+                };
+                bool exists;
+                if constexpr (targetsPrimaryKey && isRef<Field>) {
+                    exists = targetTable->primaryKeyOf(value).has_value();
                 }
-                else { exists = targetTable->template hasAnyByIndexedFieldValue<TargetFieldPtr>(value); }
+                else if constexpr (std::is_same_v<ComparableField, ComparableTargetField>) {
+                    exists = lookup(value);
+                }
+                else if constexpr (std::is_integral_v<ComparableField> && std::is_integral_v<ComparableTargetField>) {
+                    exists = query::integerFits<ComparableTargetField>(value) && lookup(static_cast<ComparableTargetField>(value));
+                }
+                else {
+                    // Comparable types need not share a key representation or a lossless conversion.
+                    exists = false;
+                    auto scan = targetTable->scanAll();
+                    while (scan.hasNext()) {
+                        const auto entry = scan.next();
+                        const auto& targetField = entry.value.*TargetFieldPtr;
+                        if (foreignKeyHasValue(targetField) && query::valueEq(value, foreignKeyComparable(targetField))) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                }
                 if (!exists) { throw std::runtime_error("AkkaraDB foreign key: referenced entity was not found"); }
             }
         }

@@ -309,9 +309,10 @@ namespace akkaradb::engine::blob {
                 for (uint32_t i = 0; i < 256; ++i) { fs::create_directories(blobDir / hex2(static_cast<uint8_t>(i))); }
             }
 
-            void startupCleanup() const {
+            [[nodiscard]] uint64_t startupCleanup(uint64_t exclusiveIdLimit) const {
                 std::error_code ec;
-                if (!fs::exists(blobDir, ec)) { return; }
+                uint64_t highestId = 0;
+                constexpr std::string_view blobExtension = ".akblob";
                 for (const auto& entry : fs::recursive_directory_iterator(blobDir, ec)) {
                     if (ec) { break; }
                     if (!entry.is_regular_file(ec)) { continue; }
@@ -319,7 +320,16 @@ namespace akkaradb::engine::blob {
                     if (name.find(".akblob.tmp.") != std::string::npos || name.ends_with(".akblob.tmp") || name.ends_with(".akblob.del")) {
                         (void)removeQuiet(entry.path());
                     }
+                    else if (exclusiveIdLimit != 0 && name.ends_with(blobExtension)) {
+                        uint64_t id = 0;
+                        const auto stem = std::string_view{name}.substr(0, name.size() - blobExtension.size());
+                        if (parseHex16(stem, id) && id < exclusiveIdLimit) { highestId = std::max(highestId, id); }
+                    }
                 }
+                if (ec && exclusiveIdLimit != 0) {
+                    throw fs::filesystem_error("BlobManager: could not recover existing Blob IDs", blobDir, ec);
+                }
+                return highestId;
             }
 
             [[nodiscard]] std::vector<uint8_t> maybeCompress(std::span<const uint8_t> content, BlobCodec& actualCodec) const {
@@ -558,15 +568,18 @@ namespace akkaradb::engine::blob {
 
     BlobManager::~BlobManager() { close(); }
 
-    void BlobManager::start() {
-        if (!impl_) { return; }
+    void BlobManager::start() { (void)startAndFindHighestId(0); }
+
+    uint64_t BlobManager::startAndFindHighestId(uint64_t exclusiveIdLimit) {
+        if (!impl_) { return 0; }
         bool expected = false;
-        if (!impl_->started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) { return; }
+        if (!impl_->started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) { return 0; }
 
         impl_->createShards();
-        impl_->startupCleanup();
+        const uint64_t highestId = impl_->startupCleanup(exclusiveIdLimit);
         impl_->running.store(true, std::memory_order_release);
         impl_->gcThread = std::thread([this] { impl_->gcLoop(); });
+        return highestId;
     }
 
     void BlobManager::close() {

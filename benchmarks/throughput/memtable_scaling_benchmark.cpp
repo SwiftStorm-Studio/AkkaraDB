@@ -207,9 +207,9 @@ namespace {
                     }
                     if ((i + 1) % 1000000 == 0) { std::cout << "Verified " << i + 1 << '\n' << std::flush; }
                 }
-                // Normalize lazy key-order indexes before comparing seek/range
-                // lengths. Bounded chunks avoid materializing the entire large
-                // dataset while verifying every record's order and contents.
+                // Warm and verify every key range before timing. Backends may
+                // sort private indexes without persisting that order. Bounded
+                // chunks avoid materializing the entire large dataset at once.
                 for (size_t first = 0; first < c_.keys;) {
                     const size_t count = std::min<size_t>(65536, c_.keys - first);
                     (void)scan(first, count, true);

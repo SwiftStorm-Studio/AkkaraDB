@@ -15,6 +15,7 @@
 #include "akk/engine/wal/WalFraming.hpp"
 #include "akk/cpu/CRC32C.hpp"
 #include "WalCheckpoint.hpp"
+#include "WalGenerations.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@ namespace akkaradb::engine::wal {
         struct SegmentFile {
             fs::path path;
             WalSegmentHeader header;
+            bool validHeader = true;
         };
 
         struct SegmentRecoveryStatus {
@@ -50,7 +52,9 @@ namespace akkaradb::engine::wal {
             return file.good() || file.gcount() == static_cast<std::streamsize>(len);
         }
 
-        [[nodiscard]] std::vector<SegmentFile> listSegments(const WalRecoveryOptions& options, WalRecoveryResult& result) {
+        [[nodiscard]] std::vector<SegmentFile> listSegments(
+            const WalRecoveryOptions& options, WalRecoveryResult& result, const detail::WalGenerations& generations
+        ) {
             const auto& walDir = options.walDir;
             std::vector<SegmentFile> files;
             if (!fs::exists(walDir)) { return files; }
@@ -63,7 +67,7 @@ namespace akkaradb::engine::wal {
                 const auto checkpoint = detail::readCheckpoint(segment);
                 if (checkpoint && !fs::exists(segment)) {
                     ++result.corruptSegments;
-                    if (options.truncateCorruptTail) { detail::retireCheckpoint(segment); }
+                    files.push_back(SegmentFile{segment, detail::corruptSegmentIdentity(segment), false});
                 }
             }
 
@@ -75,24 +79,19 @@ namespace akkaradb::engine::wal {
                 if (!file) { throw std::runtime_error("WAL recovery failed to open segment: " + entry.path().string()); }
 
                 uint8_t hdrBuf[WalSegmentHeader::SIZE]{};
-                // Inspect the common prefix before reading the larger v2 header.
-                constexpr size_t prefixSize = 48;
-                if (!readExact(file, hdrBuf, prefixSize)) {
+                if (!readExact(file, hdrBuf, WalSegmentHeader::SIZE)) {
                     ++result.corruptSegments;
-                    continue;
-                }
-                const auto version = static_cast<uint16_t>(hdrBuf[40] | (uint16_t{hdrBuf[41]} << 8));
-                if (version == 1) {
-                    throw std::runtime_error("WAL recovery: incompatible v1 segment; recreate the pre-release database");
-                }
-                if (!readExact(file, hdrBuf + prefixSize, WalSegmentHeader::SIZE - prefixSize)) {
-                    ++result.corruptSegments;
+                    files.push_back(SegmentFile{entry.path(), detail::corruptSegmentIdentity(entry.path()), false});
                     continue;
                 }
 
                 WalSegmentHeader hdr = WalSegmentHeader::deserialize(hdrBuf);
-                if (!hdr.verifyMagic() || !hdr.verifyVersion() || !hdr.verifyChecksum()) {
+                if (hdr.verifyMagic() && !hdr.verifyVersion()) {
+                    throw std::runtime_error("WAL recovery: unsupported segment format; recreate the pre-release database");
+                }
+                if (!hdr.verifyMagic() || !hdr.verifyChecksum()) {
                     ++result.corruptSegments;
+                    files.push_back(SegmentFile{entry.path(), detail::corruptSegmentIdentity(entry.path()), false});
                     continue;
                 }
 
@@ -101,15 +100,20 @@ namespace akkaradb::engine::wal {
                         throw std::runtime_error("WAL recovery: foreign segment checkpoint");
                     }
                     hdr.publishedBytes = std::max(hdr.publishedBytes, checkpoint->publishedBytes);
+                    detail::validateGeneration(generations, *checkpoint);
                 }
 
                 files.push_back(SegmentFile{entry.path(), hdr});
             }
 
+            for (const auto& segment : files) { detail::validateGeneration(generations, segment.header); }
             std::sort(
                 files.begin(),
                 files.end(),
-                [](const SegmentFile& a, const SegmentFile& b) {
+                [&](const SegmentFile& a, const SegmentFile& b) {
+                    const auto generationA = detail::generationFor(generations, a.header.segmentId);
+                    const auto generationB = detail::generationFor(generations, b.header.segmentId);
+                    if (generationA != generationB) { return generationA < generationB; }
                     if (a.header.shardId != b.header.shardId) { return a.header.shardId < b.header.shardId; }
                     return a.header.segmentId < b.header.segmentId;
                 }
@@ -242,11 +246,16 @@ namespace akkaradb::engine::wal {
     WalRecoveryResult WalRecovery::recover(const WalRecoveryOptions& options, const Callback& callback) {
         if (!callback) { throw std::invalid_argument("WAL recovery callback is empty"); }
         WalRecoveryResult result{};
-        const std::vector<SegmentFile> files = listSegments(options, result);
+        const auto generations = detail::readGenerations(options.walDir);
+        const std::vector<SegmentFile> files = listSegments(options, result, generations);
         bool skipShard = false;
         uint16_t skippedShard = 0;
+        std::optional<size_t> corruptGeneration;
         for (const SegmentFile& segment : files) {
-            if (skipShard && segment.header.shardId == skippedShard) {
+            const auto generation = detail::generationFor(generations, segment.header.segmentId);
+            // A later layout may route the damaged shard's keys anywhere.
+            if ((corruptGeneration && generation > *corruptGeneration) ||
+                (skipShard && segment.header.shardId == skippedShard)) {
                 if (options.truncateCorruptTail) {
                     detail::retireCheckpoint(segment.path);
                     if (fs::remove(segment.path)) { ++result.segmentsRemoved; }
@@ -254,11 +263,22 @@ namespace akkaradb::engine::wal {
                 continue;
             }
             if (skipShard && segment.header.shardId != skippedShard) { skipShard = false; }
+            if (!segment.validHeader) {
+                if (options.truncateCorruptTail) {
+                    detail::retireCheckpoint(segment.path);
+                    if (fs::remove(segment.path)) { ++result.segmentsRemoved; }
+                }
+                skipShard = true;
+                skippedShard = segment.header.shardId;
+                corruptGeneration = generation;
+                continue;
+            }
             const SegmentRecoveryStatus status = recoverSegment(segment, options, callback, result);
             if (!status.clean) {
                 if (options.truncateCorruptTail) { truncateCorruptSegmentTail(segment, status, result); }
                 skipShard = true;
                 skippedShard = segment.header.shardId;
+                corruptGeneration = generation;
             }
         }
         return result;
@@ -285,8 +305,14 @@ namespace akkaradb::engine::wal {
             );
         };
 
-        WalRecoveryResult result = recover(
-            options,
+        // A commit marker may be in a different shard from its records. Validate
+        // complete snapshot batches before replaying them at their WAL positions;
+        // applying them after ordinary records would overwrite newer mutations.
+        auto validationOptions = options;
+        validationOptions.truncateCorruptTail = false;
+        validationOptions.requestApplication = {};
+        (void)recover(
+            validationOptions,
             [&](const WalRecoveredEntry& entry) {
                 if ((entry.flags & WAL_FLAG_SNAPSHOT_COMMIT) != 0) {
                     const auto expectedCount = decodeSnapshotCommitCount(entry.value);
@@ -311,8 +337,6 @@ namespace akkaradb::engine::wal {
                     }
                     return;
                 }
-                replayEntry(entry);
-                appliedMaxSeq = std::max(appliedMaxSeq, entry.seq);
             }
         );
         for (const auto& [seq, expectedCount] : committedSnapshotCounts) {
@@ -321,11 +345,19 @@ namespace akkaradb::engine::wal {
             if (it == pendingSnapshotBatches.end() || it->second.size() != expectedCount) {
                 throw std::runtime_error("WAL recovery found incomplete committed snapshot transaction");
             }
-            for (const auto& snapshotEntry : it->second) {
-                replayEntry(snapshotEntry);
-                appliedMaxSeq = std::max(appliedMaxSeq, snapshotEntry.seq);
-            }
         }
+        pendingSnapshotBatches.clear();
+        WalRecoveryResult result = recover(options, [&](const WalRecoveredEntry& entry) {
+            if ((entry.flags & WAL_FLAG_SNAPSHOT_COMMIT) != 0) { return; }
+            if ((entry.flags & WAL_FLAG_SNAPSHOT_RECORD) != 0) {
+                if (!committedSnapshotCounts.contains(entry.seq)) { return; }
+                auto& positions = snapshotKeyPositions.at(entry.seq);
+                const std::string key{reinterpret_cast<const char*>(entry.key.data()), entry.key.size()};
+                if (positions.erase(key) == 0) { return; }
+            }
+            replayEntry(entry);
+            appliedMaxSeq = std::max(appliedMaxSeq, entry.seq);
+        });
         if (appliedMaxSeq > 0) { memtable.advanceSeq(appliedMaxSeq); }
         return result;
     }

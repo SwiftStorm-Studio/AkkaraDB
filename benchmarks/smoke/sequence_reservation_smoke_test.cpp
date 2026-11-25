@@ -1,0 +1,414 @@
+/*
+ * AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
+ * Copyright (C) 2026 Swift Storm Studio
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+#include "TestErrorHandlers.hpp"
+
+#include "akk/core/record/KeyFingerprint.hpp"
+#include "akk/engine/AkkEngine.hpp"
+#include "akk/engine/blob/BlobFraming.hpp"
+#include "akk/engine/detail/ProtocolBulkWriter.hpp"
+#include "akk/engine/memtable/SkipListMemTable.hpp"
+#include "akk/engine/sstable/SSTManager.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+    using namespace akkaradb::engine;
+    using namespace akkaradb::core;
+    using namespace std::chrono_literals;
+    using Options = AkkEngineOptions;
+    namespace fs = std::filesystem;
+
+    constexpr std::array<uint8_t, 1> first{'a'}, failed{'b'}, unused{'c'}, later{'d'}, value{'x'};
+
+    void require(bool condition, const char* message) {
+        if (!condition) { throw std::runtime_error(message); }
+    }
+
+    template<class Error = std::runtime_error, class Function>
+    void expectFailure(Function&& operation, std::string_view message = {}) {
+        try { operation(); }
+        catch (const Error& ex) {
+            require(std::string_view{ex.what()}.find(message) != std::string_view::npos, ex.what());
+            return;
+        }
+        throw std::runtime_error("operation unexpectedly succeeded");
+    }
+
+    void setAbortSequence(const char* value) {
+        constexpr const char* name = "AKKARADB_TEST_ABORT_WRITE_SEQUENCE";
+#ifdef _WIN32
+        require(_putenv_s(name, value) == 0, "could not set abort injection");
+#else
+        require((*value ? ::setenv(name, value, 1) : ::unsetenv(name)) == 0, "could not set abort injection");
+#endif
+    }
+
+    std::unique_ptr<AkkEngine> openWithAbort(const Options& options, const char* seq) {
+        setAbortSequence(seq);
+        try {
+            auto engine = AkkEngine::open(options);
+            setAbortSequence("");
+            return engine;
+        }
+        catch (...) {
+            setAbortSequence("");
+            throw;
+        }
+    }
+
+    Options memoryOptions(bool sharded, bool keySequence = false) {
+        Options options;
+        options.components.walEnabled = options.components.blobEnabled = false;
+        options.components.manifestEnabled = options.components.sstEnabled = options.components.versionLogEnabled = false;
+        options.runtime.forceFlushOnClose = options.runtime.forceSyncOnClose = false;
+        if (keySequence) { options.runtime.parallelWriteOrder = Options::ParallelWriteOrderMode::KEY_SEQUENCE; }
+        options.memtable.shardCount = sharded ? 16 : 1;
+        options.memtable.flushMode = memtable::MemTableFlushMode::MANUAL_ONLY;
+        return options;
+    }
+
+    Options durableOptions(const fs::path& path, bool sharded) {
+        auto options = memoryOptions(sharded, sharded);
+        options.paths.dataDir = path;
+        options.components.walEnabled = options.components.versionLogEnabled = true;
+        options.runtime.forceSyncOnClose = true;
+        options.runtime.writeDurability = Options::WriteDurabilityMode::SYNCED;
+        options.wal.shardCount = 1;
+        options.wal.execution = wal::WalExecutionMode::INLINE;
+        options.wal.syncPolicy = wal::WalSyncPolicy::ALWAYS;
+        options.vlog.syncMode = vlog::VLogSyncMode::SYNC;
+        return options;
+    }
+
+    struct TempDir {
+        fs::path path = fs::temp_directory_path() /
+            ("akkaradb-sequence-reservation-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ~TempDir() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    };
+
+    void verifySingleWrites(bool sharded, bool keySequence) {
+        auto engine = openWithAbort(memoryOptions(sharded, keySequence), "2");
+        const std::vector<uint8_t> tooLarge(65'536);
+        engine->put(first, value);
+        expectFailure<std::length_error>([&] { engine->put(failed, tooLarge); });
+        require(engine->stats().currentSeq == 1, "validation must precede reservation");
+        expectFailure([&] { engine->put(failed, value); }, "injected");
+        require(engine->stats().currentSeq == 2, "safe abort must advance the frontier");
+        engine->put(later, value);
+        require(engine->stats().currentSeq == 3 && engine->get(first) && !engine->get(failed) && engine->get(later),
+                "writes after a safe abort must be visible");
+        const std::array invalidBatch{
+            akkaradb::engine::detail::BulkPutEntry{failed, value},
+            akkaradb::engine::detail::BulkPutEntry{unused, tooLarge},
+            akkaradb::engine::detail::BulkPutEntry{unused, value}
+        };
+        expectFailure<std::length_error>([&] { akkaradb::engine::detail::ProtocolBulkWriter::put(*engine, invalidBatch); });
+        require(engine->stats().currentSeq == 4 && engine->get(failed) && !engine->get(unused),
+                "input validation must preserve the successful batch prefix without reserving the invalid suffix");
+    }
+
+    void verifyBatchAndVersionLog(bool sharded) {
+        const TempDir dir;
+        auto options = durableOptions(dir.path, sharded);
+        options.runtime.sequence.commitWindowSize = 64;
+        {
+            auto engine = openWithAbort(options, "2");
+            std::vector<akkaradb::engine::detail::BulkPutEntry> entries(140, {unused, value});
+            entries[0] = {first, value};
+            entries[1] = {failed, value};
+            expectFailure([&] { akkaradb::engine::detail::ProtocolBulkWriter::put(*engine, entries); }, "injected");
+            require(engine->stats().currentSeq == entries.size(), "batch must resolve the unused range");
+            engine->put(later, value);
+            require(engine->get(first) && !engine->get(failed) && !engine->get(unused) && engine->get(later),
+                    "non-transactional bulk must retain only its successful prefix");
+            require(engine->getAt(first, 1) && !engine->getAt(failed, 2) &&
+                    engine->getAt(later, entries.size() + 1), "VersionLog must resolve the batch's safe gaps");
+        }
+        auto engine = AkkEngine::open(options);
+        require(engine->stats().currentSeq == 141 && engine->get(first) && !engine->get(failed) && !engine->get(unused) &&
+                engine->get(later) && engine->getAt(later, 141), "WAL recovery must preserve the gap and later writes");
+    }
+
+    void verifyExternalizedSizeValidation() {
+        const TempDir dir;
+        auto options = memoryOptions(false);
+        options.paths.dataDir = dir.path;
+        options.components.blobEnabled = true;
+        options.blob.thresholdBytes = 4'096;
+        auto engine = AkkEngine::open(options);
+        const std::vector<uint8_t> largeValue(65'536, 1);
+        const std::vector<uint8_t> tooLargeKey(UINT16_MAX - blob::BLOB_REF_SIZE + 1, 2);
+        expectFailure<std::length_error>([&] { engine->put(tooLargeKey, largeValue); });
+        require(engine->stats().currentSeq == 0, "BlobRef bounds must be checked before reserving");
+        engine->put(first, largeValue);
+        require(engine->stats().currentSeq == 1 && engine->get(first) == largeValue, "large Blob values must remain legal");
+    }
+
+    struct WriteGate {
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool entered{};
+        bool released{};
+        bool fail{};
+        bool afterPut{};
+        uint64_t seq{};
+        std::atomic<const void*> lastBackend{};
+
+        void pause() {
+            std::unique_lock lock{mutex};
+            entered = true;
+            ready.notify_all();
+            require(ready.wait_for(lock, 5s, [&] { return released; }), "timed out waiting for test writer release");
+        }
+
+        void waitUntilEntered() {
+            std::unique_lock lock{mutex};
+            require(ready.wait_for(lock, 5s, [&] { return entered; }), "test writer never reached MemTable");
+        }
+
+        void release() {
+            std::lock_guard lock{mutex};
+            released = true;
+            ready.notify_all();
+        }
+    };
+
+    class GatedMemTable final : public memtable::IMemTable {
+        public:
+            explicit GatedMemTable(WriteGate& gate) : gate_(gate) {}
+            void useSequenceOrder() override { table_.useSequenceOrder(); }
+            void retainAllVersions() override { table_.retainAllVersions(); }
+            Status put(ByteView key, ByteView value, uint64_t seq, uint8_t flags, uint64_t fp, uint64_t mini) override {
+                gate_.lastBackend.store(this, std::memory_order_relaxed);
+                if (seq == gate_.seq && !gate_.afterPut) { fault(); }
+                auto result = table_.put(key, value, seq, flags, fp, mini);
+                if (seq == gate_.seq && gate_.afterPut) { fault(); }
+                return result;
+            }
+            bool get(ByteView key, uint64_t seq, RecordView* out) const override { return table_.get(key, seq, out); }
+            ArenaGenerator<RecordView> iterator(ByteView start, ByteView end, uint64_t seq) const override {
+                return table_.iterator(start, end, seq);
+            }
+            ArenaGenerator<RecordView> flushIterator() const override { return table_.flushIterator(); }
+            void freeze() override { table_.freeze(); }
+            size_t sizeBytes() const override { return table_.sizeBytes(); }
+            size_t entryCount() const override { return table_.entryCount(); }
+
+        private:
+            WriteGate& gate_;
+            memtable::SkipListMemTable table_;
+
+            void fault() {
+                gate_.pause();
+                if (gate_.fail) { throw std::runtime_error("injected MemTable failure"); }
+            }
+    };
+
+    void verifyOutOfOrder() {
+        const TempDir dir;
+        WriteGate gate;
+        gate.seq = 17;
+        auto options = memoryOptions(true);
+        options.paths.dataDir = dir.path;
+        options.components.versionLogEnabled = true;
+        options.vlog.syncMode = vlog::VLogSyncMode::ASYNC;
+        options.vlog.readVisibility = vlog::VLogReadVisibilityMode::APPLIED;
+        options.runtime.sequence.commitWindowSize = 64;
+        options.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+        auto engine = openWithAbort(options, "18");
+        engine->put(first, value);
+        const void* firstShard = gate.lastBackend.load(std::memory_order_relaxed);
+        std::array<uint8_t, 2> other{};
+        for (uint8_t i = 1; i < 16; ++i) {
+            const std::array<uint8_t, 2> key{'z', i};
+            engine->put(key, value);
+            if (gate.lastBackend.load(std::memory_order_relaxed) != firstShard) { other = key; }
+        }
+        require(other[0] != 0, "test keys must route to different shards");
+        auto early = std::async(std::launch::async, [&] { engine->put(first, value); });
+        gate.waitUntilEntered();
+        try {
+            expectFailure([&] { engine->put(failed, value); }, "injected");
+            for (int i = 0; i < 130; ++i) { engine->put(other, value); }
+            require(engine->stats().currentSeq == 16, "out-of-order commits and aborts must wait for the gap");
+            require(engine->getAt(other, 148).has_value(), "APPLIED history must include resolved writes across the gap");
+            uint64_t latest = 0;
+            for (const auto& entry : engine->history(other)) { latest = entry.seq; }
+            require(latest == 148, "APPLIED history must preserve the out-of-order successes");
+        }
+        catch (...) {
+            gate.release();
+            throw;
+        }
+        gate.release();
+        early.get();
+        require(engine->stats().currentSeq == 148 && !engine->get(failed) && engine->get(other),
+                "resolving the gap must drain the ring and overflow");
+    }
+
+    void verifyParallelBlobWrites() {
+        const TempDir dir;
+        WriteGate gate;
+        gate.seq = 17;
+        auto options = durableOptions(dir.path, true);
+        options.runtime.parallelWriteOrder = Options::ParallelWriteOrderMode::APPLY_ORDER;
+        options.components.versionLogEnabled = false;
+        options.components.blobEnabled = true;
+        options.blob.thresholdBytes = 8;
+        options.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+        auto engine = AkkEngine::open(options);
+        engine->put(first, value);
+        const void* firstShard = gate.lastBackend.load(std::memory_order_relaxed);
+        std::array<uint8_t, 1> other{};
+        for (uint8_t i = 1; i < 16; ++i) {
+            const std::array<uint8_t, 1> key{static_cast<uint8_t>('j' + i)};
+            engine->put(key, value);
+            // Equal-length keys with different low fingerprint bytes use different stripes.
+            if (gate.lastBackend.load(std::memory_order_relaxed) != firstShard &&
+                static_cast<uint8_t>(computeKeyFp64(key)) != static_cast<uint8_t>(computeKeyFp64(first))) {
+                other = key;
+            }
+        }
+        require(other[0] != 0, "test keys must use different write stripes and MemTable shards");
+
+        const std::array<uint8_t, 8> firstBlob{'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a'};
+        const std::array<uint8_t, 8> secondBlob{'b', 'b', 'b', 'b', 'b', 'b', 'b', 'b'};
+        auto early = std::async(std::launch::async, [&] { engine->put(first, firstBlob); });
+        gate.waitUntilEntered();
+        auto late = std::async(std::launch::async, [&] { engine->put(other, secondBlob); });
+        const bool completedAcrossGap = late.wait_for(3s) == std::future_status::ready;
+        gate.release();
+        early.get();
+        late.get();
+        require(completedAcrossGap, "a pending Blob write must allow another shard to complete");
+        require(engine->get(first) == std::optional{std::vector<uint8_t>(firstBlob.begin(), firstBlob.end())} &&
+                engine->get(other) == std::optional{std::vector<uint8_t>(secondBlob.begin(), secondBlob.end())},
+                "both parallel writes must publish readable Blob references");
+    }
+
+    void verifyFailStop(bool afterPut) {
+        const TempDir dir;
+        WriteGate gate;
+        gate.seq = 2;
+        gate.fail = true;
+        gate.afterPut = afterPut;
+        auto recovery = durableOptions(dir.path, true);
+        if (afterPut) {
+            recovery.components.sstEnabled = true;
+            recovery.memtable.flushInputMode = memtable::MemTableFlushInputMode::STREAMING;
+            recovery.runtime.forceFlushOnClose = true;
+            recovery.vlog.readVisibility = vlog::VLogReadVisibilityMode::APPLIED;
+        }
+        {
+            auto options = recovery;
+            options.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+            auto engine = AkkEngine::open(options);
+            engine->put(first, value);
+            auto writer = std::async(std::launch::async, [&] {
+                expectFailure([&] { engine->put(failed, value); }, "injected MemTable");
+            });
+            gate.waitUntilEntered();
+            require(!engine->getAt(failed, 2), "a deferred VersionLog entry must remain hidden while its mutation is pending");
+            auto history = engine->history(failed);
+            require(history.begin() == history.end(), "deferred VersionLog history must stay hidden");
+            history = {};
+            auto reader = std::async(std::launch::async, [&] {
+                expectFailure([&] { (void)engine->get(first); }, "write outcome is uncertain");
+            });
+            std::future<void> flusher;
+            if (afterPut) {
+                flusher = std::async(std::launch::async, [&] {
+                    expectFailure([&] { engine->forceFlush(); }, "write outcome is uncertain");
+                });
+            }
+            const auto blocked = reader.wait_for(100ms);
+            gate.release();
+            writer.get();
+            require(blocked == std::future_status::timeout, "KEY_SEQUENCE reader must wait for the pending write");
+            if (reader.wait_for(5s) != std::future_status::ready) {
+                std::fprintf(stderr, "fail-stop did not wake publication waiters\n");
+                std::abort();
+            }
+            reader.get();
+            if (flusher.valid()) { flusher.get(); }
+            require(engine->stats().currentSeq == 1, "uncertain sequence must remain outside the publication frontier");
+            expectFailure([&] { engine->put(later, value); }, "write outcome is uncertain");
+            expectFailure([&] { (void)engine->getAt(failed, 2); }, "write outcome is uncertain");
+            expectFailure([&] { engine->forceFlush(); }, "write outcome is uncertain");
+        }
+        if (afterPut) {
+            auto manager = sst::SSTManager::create(dir.path / "sstable", recovery.sst, nullptr);
+            manager->recover();
+            require(!manager->get(failed), "the uncertain record must not have reached SST");
+        }
+        auto engine = AkkEngine::open(recovery);
+        require(engine->get(first) && engine->get(failed) && !engine->get(later) && engine->getAt(failed, 2),
+                "recovery must retain the complete WAL record for an uncertain write");
+        engine->put(later, value);
+        require(engine->stats().currentSeq == 3 && engine->get(later), "recovered engine must accept new writes");
+    }
+
+    void verifyRecoveryRefusesUnverifiedRedo() {
+        const TempDir dir;
+        WriteGate gate;
+        gate.seq = 1;
+        gate.fail = gate.released = true;
+        auto options = memoryOptions(false);
+        options.paths.dataDir = dir.path;
+        options.components.versionLogEnabled = true;
+        options.vlog.syncMode = vlog::VLogSyncMode::SYNC;
+        {
+            auto faultingOptions = options;
+            faultingOptions.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+            auto engine = AkkEngine::open(faultingOptions);
+            expectFailure([&] { engine->put(failed, value); }, "injected MemTable");
+            require(engine->stats().currentSeq == 0, "failed VersionLog write must stay unpublished");
+        }
+        expectFailure([&] { (void)AkkEngine::open(options); }, "complete WAL redo is missing");
+    }
+}
+
+int main() {
+    try {
+        akkaradb::test::installMsvcTestErrorHandlers();
+        verifySingleWrites(false, false);
+        verifySingleWrites(true, false);
+        verifySingleWrites(true, true);
+        verifyBatchAndVersionLog(false);
+        verifyBatchAndVersionLog(true);
+        verifyExternalizedSizeValidation();
+        verifyOutOfOrder();
+        verifyParallelBlobWrites();
+        verifyFailStop(false);
+        verifyFailStop(true);
+        verifyRecoveryRefusesUnverifiedRedo();
+    }
+    catch (const std::exception& ex) {
+        std::fprintf(stderr, "%s\n", ex.what());
+        return 1;
+    }
+    return 0;
+}

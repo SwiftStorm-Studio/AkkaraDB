@@ -76,7 +76,6 @@ namespace {
         options.components.versionLogEnabled = false;
         options.runtime.forceFlushOnClose = false;
         options.runtime.forceSyncOnClose = false;
-        options.runtime.writeAdmission = EngineOptions::WriteAdmissionMode::PARALLEL;
         options.runtime.parallelWriteOrder = EngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE;
         options.runtime.sequence.allocation = EngineOptions::SequenceAllocationMode::GLOBAL_ATOMIC;
         options.memtable.flushMode = akkaradb::engine::memtable::MemTableFlushMode::MANUAL_ONLY;
@@ -89,18 +88,16 @@ namespace {
         const auto observed = engine->get(bytes(key));
         require(observed.has_value() && *observed == value, "KEY_SEQUENCE write/read path must remain usable");
 
-        // A failed write reserves its sequence before storage validation rejects
-        // the oversized value. Reads must report that terminal failure, rather
-        // than waiting forever for the now-unfillable commit prefix.
+        // Input validation runs before reservation and leaves the engine usable.
         const std::vector<uint8_t> oversizedValue(65'536, 0xA5);
         bool writeRejected = false;
         try { engine->put(bytes(key), bytes(oversizedValue)); }
         catch (const std::length_error&) { writeRejected = true; }
         require(writeRejected, "oversized KEY_SEQUENCE write must be rejected");
-        bool readRejected = false;
-        try { (void)engine->get(bytes(key)); }
-        catch (const std::length_error&) { readRejected = true; }
-        require(readRejected, "KEY_SEQUENCE read must fail after a reserved-sequence write failure");
+        require(engine->stats().currentSeq == 1, "rejected KEY_SEQUENCE write must not reserve a sequence");
+        engine->put(bytes(key), bytes(value));
+        require(engine->stats().currentSeq == 2 && engine->get(bytes(key)) == observed,
+                "KEY_SEQUENCE read must publish the next successful write");
         engine->close();
 
         options.runtime.sequence.allocation = EngineOptions::SequenceAllocationMode::THREAD_LOCAL_RANGES;

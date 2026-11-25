@@ -91,18 +91,6 @@ namespace akkaradb::engine::server::tcp {
         appendPlain(out, value);
     }
 
-    void encodeScanPayload(std::span<const AkkEngine::ScanRecordView> records, bool truncated, std::vector<uint8_t>& out) {
-        out.clear();
-        appendPlain(out, static_cast<uint32_t>(records.size()));
-        appendPlain(out, static_cast<uint8_t>(truncated ? 1 : 0));
-        for (const auto& record : records) {
-            appendPlain(out, static_cast<uint16_t>(record.key.size()));
-            appendPlain(out, static_cast<uint32_t>(record.value.size()));
-            appendBytes(out, record.key);
-            appendBytes(out, record.value);
-        }
-    }
-
     void encodeHistoryPayload(core::ArenaGenerator<VersionEntry> entries, std::vector<uint8_t>& out, uint64_t maxBytes) {
         out.clear();
         uint32_t count = 0; appendPlain(out, count);

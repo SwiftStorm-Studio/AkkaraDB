@@ -114,8 +114,8 @@ void pruneClosedSegments() {
             segments = segmentSnapshot();
             expired.reserve(segments.size());
             for (const auto& segment : segments) {
-                if ((usesTrueParallelWrites() ? parallelActiveSegmentIds_.contains(segment.id) : segment.id == activeSegmentId_) || (segment
-                   .hasEntries && segment.lastSeq > committedSeq) || !segmentReachedRetentionBoundary(segment, now)) { continue; }
+                if (segment.active || (segment.hasEntries && segment.lastSeq > committedSeq) ||
+                    !segmentReachedRetentionBoundary(segment, now)) { continue; }
                 expired.push_back(segment);
             }
             if (expired.empty()) { return; }
@@ -199,7 +199,10 @@ void writeActiveSegmentIndexLocked() {
                 false,
                 [&rebuilt](std::string_view key, const AkvlogV1EntryHeader& header, std::span<const uint8_t>, uint64_t offset) {
                     rebuilt[std::string{key}].push_back(IndexVersion{header.seq, offset});
-                }
+                },
+                false,
+                false,
+                activeSegmentBytes_
             );
             tryWriteSegmentIndex(segmentPath(activeSegmentId_), summary.durableBytes, rebuilt);
         }
@@ -244,7 +247,8 @@ void rotateSegmentIfNeededLocked() {
     activeSegmentBytes_ = FILE_HDR_SIZE;
     {
         std::unique_lock lock{segmentMu_};
-        segments_.push_back(SegmentInfo{nextId, path, 0, 0, activeSegmentBytes_});
+        segments_.back().active = false;
+        segments_.push_back(SegmentInfo{.id = nextId, .path = path, .bytes = activeSegmentBytes_, .active = true});
     }
     resetActiveIndex(nextId, {});
     if (!retentionCompacting_ && retentionEnabled()) { retentionPrunePending_.store(true, std::memory_order_release); }
@@ -257,12 +261,15 @@ void rotateSegmentIfNeededLocked() {
 }
 
 void addParallelLaneSegmentLocked(ParallelLane& lane) {
+    if (nextParallelSegmentId_ == std::numeric_limits<uint64_t>::max()) {
+        throw std::runtime_error("VersionLog: parallel segment ids exhausted");
+    }
     const uint64_t id = nextParallelSegmentId_++;
     const auto path = segmentPath(id);
     #ifdef _WIN32
-    FILE* file = _wfopen(path.wstring().c_str(), L"wb");
+    FILE* file = _wfopen(path.wstring().c_str(), L"wbx");
     #else
-    FILE* file = fopen(path.string().c_str(), "wb");
+    FILE* file = fopen(path.string().c_str(), "wbx");
     #endif
     if (!file) { throw std::runtime_error("VersionLog: cannot create parallel segment: " + path.string()); }
     try {
@@ -277,13 +284,12 @@ void addParallelLaneSegmentLocked(ParallelLane& lane) {
     lane.segmentId = id;
     lane.bytes = FILE_HDR_SIZE;
     lane.index.clear();
-    parallelActiveSegmentIds_.insert(id);
     activeSegmentId_ = id;
     activeSegmentBytes_ = lane.bytes;
     knownWrittenBytes_ += lane.bytes;
     {
         std::unique_lock segmentLock{segmentMu_};
-        segments_.push_back(SegmentInfo{id, path, 0, 0, lane.bytes});
+        segments_.push_back(SegmentInfo{.id = id, .path = path, .bytes = lane.bytes, .active = true});
     }
 }
 
@@ -294,10 +300,6 @@ void initializeParallelLanesAfterRecovery() {
         FILE* file = file_;
         file_ = nullptr;
         closeChecked(file);
-    }
-    {
-        std::shared_lock segmentLock{segmentMu_};
-        if (!segments_.empty()) { nextParallelSegmentId_ = segments_.back().id + 1u; }
     }
     parallelLanes_.reserve(parallelLaneCount());
     for (uint32_t i = 0; i < parallelLaneCount(); ++i) {

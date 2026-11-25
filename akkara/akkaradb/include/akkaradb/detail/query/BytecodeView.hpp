@@ -40,6 +40,13 @@ class BytecodeQueryView {
                     : table_{table}, plan_{std::move(plan)}, query_{std::move(query)}, limit_{limit}, raw_{query_.canEvalRaw()} {
                     if (raw_) {
                         rawArena_ = std::make_unique<core::BufferArena>();
+                        if (const auto& pkBytes = plan_.pointPkBytes) {
+                            std::span<const uint8_t> valueBytes;
+                            if (rawValueByPkBytes(*pkBytes, valueBytes) && query::bytecode::evalRaw(query_, valueBytes)) {
+                                yieldRawMatch(*pkBytes, valueBytes);
+                            }
+                            return;
+                        }
                         openNextRawRange();
                     }
                     else { source_ = std::unique_ptr<QuerySource>(new QuerySource{table_, std::move(plan_)}); }
@@ -251,8 +258,18 @@ class BytecodeQueryView {
                 [[nodiscard]] Iterator begin() const { return Iterator{base_.begin(), base_.end(), predicate_}; }
                 [[nodiscard]] typename Iterator::Sentinel end() const noexcept { return {}; }
 
+                [[nodiscard]] FilteredView scanMode(query::ScanMode mode) const {
+                    return FilteredView{base_.scanMode(mode), predicate_};
+                }
+
+                [[nodiscard]] std::string explain() const {
+                    auto text = base_.explain();
+                    text += "\nfilter=decoded_cpp";
+                    return text;
+                }
+
                 [[nodiscard]] std::optional<Entry> first() const {
-                    auto it = begin();
+                    auto it = Iterator{base_.beginWithRowGoal(base_.firstRowGoal()), base_.end(), predicate_};
                     if (it != end()) { return *it; }
                     return std::nullopt;
                 }
@@ -284,11 +301,7 @@ class BytecodeQueryView {
                 Pred predicate_;
         };
 
-        [[nodiscard]] Iterator begin() const {
-            QueryPlan plan;
-            table_->makeBytecodeQueryPlan(query_, plan);
-            return Iterator{table_, std::move(plan), query_, limit_};
-        }
+        [[nodiscard]] Iterator begin() const { return beginWithRowGoal(limit_); }
 
         [[nodiscard]] typename Iterator::Sentinel end() const noexcept { return {}; }
 
@@ -296,6 +309,18 @@ class BytecodeQueryView {
             BytecodeQueryView out{*this};
             out.limit_ = n;
             return out;
+        }
+
+        [[nodiscard]] BytecodeQueryView scanMode(query::ScanMode mode) const {
+            BytecodeQueryView out{*this};
+            out.scanMode_ = mode;
+            return out;
+        }
+
+        [[nodiscard]] std::string explain() const {
+            const auto predicate = query_.usesHostCalls() ? "bytecode_with_cpp" :
+                query_.canEvalRaw() ? "raw_bytecode" : "decoded_bytecode";
+            return table_->explainQueryPlan(planQuery(limit_), scanMode_, limit_, predicate);
         }
 
         template <typename Pred>
@@ -306,11 +331,11 @@ class BytecodeQueryView {
 
         [[nodiscard]] BytecodeQueryView where(query::bytecode::CompiledQueryDescriptor<Entity> descriptor) const {
             Prepared next{descriptor};
-            return BytecodeQueryView{table_, Prepared{query::bytecode::composeAnd(query_.descriptor(), next.descriptor())}, limit_};
+            return BytecodeQueryView{table_, Prepared{query::bytecode::composeAnd(query_.descriptor(), next.descriptor())}, limit_, scanMode_};
         }
 
         [[nodiscard]] std::optional<Entry> first() const {
-            auto it = begin();
+            auto it = beginWithRowGoal(firstRowGoal());
             if (it != end()) { return *it; }
             return std::nullopt;
         }
@@ -336,12 +361,27 @@ class BytecodeQueryView {
     private:
         friend class PackedTable;
 
-        BytecodeQueryView(const PackedTable* table, Prepared query, std::optional<size_t> limit = std::nullopt)
-            : table_{table}, query_{std::move(query)}, limit_{limit} {}
+        BytecodeQueryView(
+            const PackedTable* table, Prepared query, std::optional<size_t> limit = std::nullopt,
+            query::ScanMode scanMode = query::ScanMode::AUTO
+        ) : table_{table}, query_{std::move(query)}, limit_{limit}, scanMode_{scanMode} {}
+
+        [[nodiscard]] size_t firstRowGoal() const noexcept { return limit_ == 0 ? 0 : 1; }
+
+        [[nodiscard]] QueryPlan planQuery(std::optional<size_t> rowGoal) const {
+            return table_->selectBytecodeQueryPlan(query_, scanMode_, rowGoal);
+        }
+
+        [[nodiscard]] Iterator beginWithRowGoal(std::optional<size_t> rowGoal) const {
+            auto plan = planQuery(rowGoal);
+            plan.requireExecutable();
+            return Iterator{table_, std::move(plan), query_, limit_};
+        }
 
         const PackedTable* table_;
         Prepared query_;
         std::optional<size_t> limit_;
+        query::ScanMode scanMode_;
 };
 
 [[nodiscard]] BytecodeQueryView __query_compiled(query::bytecode::CompiledQueryDescriptor<Entity> descriptor) const {
@@ -353,11 +393,17 @@ class BytecodeQueryView {
 }
 
 void makeBytecodeQueryPlan(const query::bytecode::PreparedQuery<Entity>& query, QueryPlan& plan) const {
-    resetTempBuffers();
+    plan = selectBytecodeQueryPlan(query, query::ScanMode::AUTO, std::nullopt);
+}
+
+[[nodiscard]] bool tryMakeBytecodeIndexedPlan(const query::bytecode::PreparedQuery<Entity>& query, QueryPlan& plan) const {
     const auto& descriptor = query.descriptor();
     QueryPlan bestPlan;
     bool hasBestPlan = false;
     for (const auto& hint : descriptor.planHints) {
+        if constexpr (primaryKeySupportsPointEquality) {
+            if (tryMakeBytecodePrimaryKeyPlan(descriptor, hint, plan)) { return true; }
+        }
         QueryPlan hintPlan;
         if (!tryMakeBytecodeQueryPlanHint(descriptor, hint, hintPlan)) { continue; }
         if (!hasBestPlan) {
@@ -370,16 +416,46 @@ void makeBytecodeQueryPlan(const query::bytecode::PreparedQuery<Entity>& query, 
         if (tryIntersectIndexPlans(bestPlan, hintPlan, intersection)) { bestPlan = std::move(intersection); }
         else if (hintPlan.score > bestPlan.score) { bestPlan = std::move(hintPlan); }
     }
-    if (hasBestPlan) {
-        plan = std::move(bestPlan);
-        return;
-    }
+    if (!hasBestPlan) { return false; }
+    plan = std::move(bestPlan);
+    return true;
+}
 
-    plan.kind = QuerySourceKind::TABLE;
-    plan.ranges.clear();
-    plan.score = 0;
-    makePrefixStartEnd(pkPrefix_, scanStartBuffer_, scanEndBuffer_);
-    addQueryRange(plan, scanStartBuffer_, scanEndBuffer_, 0);
+[[nodiscard]] bool tryMakeBytecodePrimaryKeyPlan(
+    const query::bytecode::CompiledQueryDescriptor<Entity>& descriptor,
+    const query::bytecode::PlanHint& hint,
+    QueryPlan& plan
+) const {
+    namespace bc = query::bytecode;
+    if (hint.op != bc::PlanHintOp::RequiredEq || hint.field >= descriptor.fields.size() ||
+        hint.constant >= descriptor.constants.size()) { return false; }
+    if (descriptor.fields[hint.field].read != &bc::readMemberField<PrimaryKeyPtr>) { return false; }
+
+    const auto& constant = descriptor.constants[hint.constant];
+    PK key{};
+    if constexpr (std::is_integral_v<PK> && !std::is_same_v<PK, bool>) {
+        if (constant.kind == bc::ValueKind::Int) {
+            if (!literalToField<PK>(constant.i, key)) { return false; }
+        }
+        else if (constant.kind == bc::ValueKind::UInt) {
+            if (!literalToField<PK>(constant.u, key)) { return false; }
+        }
+        else { return false; }
+
+        // Bytecode compares numbers as long double. Adjacent keys can compare equal on some platforms.
+        if constexpr (std::numeric_limits<PK>::digits >= std::numeric_limits<long double>::digits) {
+            if (key != std::numeric_limits<PK>::lowest() && bc::valuesEqual(constant, bc::valueFrom(static_cast<PK>(key - 1)))) {
+                return false;
+            }
+            if (key != std::numeric_limits<PK>::max() && bc::valuesEqual(constant, bc::valueFrom(static_cast<PK>(key + 1)))) {
+                return false;
+            }
+        }
+    }
+    else if (!bc::valueToField(constant, key)) { return false; }
+
+    makePrimaryKeyPointPlan(key, plan);
+    return true;
 }
 
 bool tryMakeBytecodeQueryPlanHint(
@@ -432,7 +508,7 @@ bool tryMakeBytecodeQueryPlanHint(
     if (index == nullptr) { return false; }
     if (field.encodeIndexValue == nullptr || !field.encodeIndexValue(descriptor.constants[hint.constant], encodedField)) { return false; }
 
-    if (hint.op == PlanHintOp::Eq) {
+    if (hint.op == PlanHintOp::Eq || hint.op == PlanHintOp::RequiredEq) {
         makeIndexSearchPrefix(index->prefix, encodedField, scanStartBuffer_);
         scanEndBuffer_ = scanStartBuffer_;
         if (!detail::incrementLexicographicBytes(scanEndBuffer_.data(), scanEndBuffer_.size())) { scanEndBuffer_.clear(); }

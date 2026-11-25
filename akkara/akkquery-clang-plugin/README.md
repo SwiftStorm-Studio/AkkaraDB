@@ -147,8 +147,17 @@ auto result = profiles.query(
 ```
 
 The bytecode rewrite currently requires a typed non-generic lambda parameter. Expressions rooted at the entity parameter become field loads and VM operations.
-Row-independent values become descriptor constants; when those constants need runtime storage, the generated descriptor owns a small capture block. Unsupported
-row-dependent predicates fall back to a generated `HostCallBool` thunk that owns the original lambda.
+The body of an inline lambda passed to `PackedTable::query` or its query view's `where` must be exactly one `return <predicate>;` statement. The predicate must
+be read-only. Extra statements, mutation inside the expression, and calls the plugin cannot recognize as read-only are compile errors. Compute values outside
+the predicate and capture the results, or use a registered read-only query opcode for a row-dependent operation.
+
+Row-independent values become descriptor constants; when those constants need runtime storage, the generated descriptor owns a small capture block. Read-only
+predicates that cannot be represented as bytecode, such as a supported `Ref<T>` lookup, can still fall back to a generated `HostCallBool` thunk that owns the
+original lambda.
+
+For a host-call fallback in `query(...)`, the plugin can still emit index hints for leading AND terms such as `row.age >= 18`. It uses direct integer
+field comparisons with compile-time bounds when the C++ comparison and index encoding agree. It stops at the first term it cannot use as a guard, so a later
+condition does not skip a C++ expression that might throw. The original lambda still evaluates the whole predicate on every candidate.
 
 Example dump:
 
@@ -197,19 +206,21 @@ Current rewrite coverage:
   as bytecode string operations,
 - integer, floating, bool, character, and string literals,
 - row-independent capture expressions as owned constants,
-- whole-lambda host-call fallback for unsupported row-dependent expressions such as custom function calls or `Ref<T>` resolution in `query(...)`,
+- whole-lambda host-call fallback for read-only expressions that cannot be lowered, such as `Ref<T>` resolution in `query(...)`,
 - user-registered stack opcodes through
   `akkaradb::query::bytecode::CustomOpcodeRegistry`,
 - statically registered user opcode calls through `AKKARADB_QUERY_OPCODE(...)`
   are lowered to `CallCustom`,
 - plan hints are emitted for value-vs-field comparisons and string prefixes, and sorted so equality/prefix hints are considered before ordered range hints.
-  Hints are emitted only where using one side as the scan source is safe; `||`
-  and `!` subexpressions keep residual filtering without unsafe index narrowing.
+  Hints come from the root predicate or required `&&` terms. Equality hints
+  emitted as `RequiredEq` also allow a single primary-key lookup when the
+  comparison identifies one stored key.
 
 ## User Opcodes
 
 User opcodes are registered as stack functions. A custom opcode receives the already-evaluated stack values declared by its arity and returns one
-`akkaradb::query::bytecode::Value`.
+`akkaradb::query::bytecode::Value`. Registered functions and thunks used in a query predicate must be read-only. Query execution may skip rows without calling
+them.
 
 The runtime contract is:
 
@@ -290,5 +301,4 @@ join/resolve semantics instead of a local raw-row field path rewrite. For
 
 ## Next Steps
 
-1. Add integration tests using `clang -cc1 -load`.
-2. Add optional Ref-aware join bytecode only after the public join API exposes a stable bytecode descriptor shape for two-table predicates.
+1. Add optional Ref-aware join bytecode only after the public join API exposes a stable bytecode descriptor shape for two-table predicates.

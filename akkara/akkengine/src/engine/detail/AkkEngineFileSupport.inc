@@ -73,6 +73,14 @@
         }
     }
 
+    inline uint64_t testAbortWriteSequence() noexcept {
+        const auto* value = std::getenv("AKKARADB_TEST_ABORT_WRITE_SEQUENCE");
+        if (value == nullptr) { return 0; }
+        char* end = nullptr;
+        const auto seq = std::strtoull(value, &end, 10);
+        return end != value && *end == '\0' ? seq : 0;
+    }
+
     inline void corruptSnapshotStagingAtTestPoint(const fs::path& path, const char* point) {
         if (const auto* requested = std::getenv("AKKARADB_TEST_CORRUPT_SNAPSHOT_STAGING_POINT"); requested == nullptr || std::strcmp(requested, point) != 0) {
             return;

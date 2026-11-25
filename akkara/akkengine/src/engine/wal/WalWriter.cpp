@@ -14,8 +14,10 @@
 #include "akk/cpu/CRC32C.hpp"
 #include "akk/engine/wal/WalFraming.hpp"
 #include "WalCheckpoint.hpp"
+#include "WalGenerations.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -209,10 +211,10 @@ namespace akkaradb::engine::wal {
             return result;
         }
 
-        [[nodiscard]] uint64_t findLastSegmentId(const fs::path& walDir, uint16_t shardId) {
-            uint64_t maxSegment = 0;
+        [[nodiscard]] uint64_t findLastSegmentId(const fs::path& walDir, uint16_t shardId, uint64_t firstSegmentId) {
+            uint64_t maxSegment = firstSegmentId;
             bool found = false;
-            if (!fs::exists(walDir)) { return 0; }
+            if (!fs::exists(walDir)) { return firstSegmentId; }
 
             for (const auto& entry : fs::directory_iterator(walDir)) {
                 if (!entry.is_regular_file() || entry.path().extension() != ".akwal") { continue; }
@@ -221,11 +223,12 @@ namespace akkaradb::engine::wal {
                 uint8_t hdrBuf[WalSegmentHeader::SIZE]{};
                 if (!readExact(file, hdrBuf, WalSegmentHeader::SIZE)) { continue; }
                 const WalSegmentHeader hdr = WalSegmentHeader::deserialize(hdrBuf);
-                if (!hdr.verifyMagic() || !hdr.verifyVersion() || !hdr.verifyChecksum() || hdr.shardId != shardId) { continue; }
+                if (!hdr.verifyMagic() || !hdr.verifyVersion() || !hdr.verifyChecksum() || hdr.shardId != shardId ||
+                    hdr.segmentId < firstSegmentId) { continue; }
                 maxSegment = found ? std::max(maxSegment, hdr.segmentId) : hdr.segmentId;
                 found = true;
             }
-            return found ? maxSegment : 0;
+            return found ? maxSegment : firstSegmentId;
         }
 
         [[nodiscard]] uint16_t shardFor(uint64_t fp64, uint16_t shardCount) noexcept {
@@ -259,7 +262,7 @@ namespace akkaradb::engine::wal {
 
             class ShardWriter {
                 public:
-                    ShardWriter(fs::path walDir, WalOptions options, uint16_t shardId)
+                    ShardWriter(fs::path walDir, WalOptions options, uint16_t shardId, uint64_t firstSegmentId)
                         : walDir_{std::move(walDir)},
                           options_{std::move(options)},
                           shardId_{shardId},
@@ -267,7 +270,7 @@ namespace akkaradb::engine::wal {
                           segmentBytes_{resolveTestSegmentBytes()},
                           running_{options_.execution == WalExecutionMode::ASYNC} {
                         fs::create_directories(walDir_);
-                        segmentId_ = findLastSegmentId(walDir_, shardId_);
+                        segmentId_ = findLastSegmentId(walDir_, shardId_, firstSegmentId);
                         openSegment(segmentId_);
 
                         if (options_.execution == WalExecutionMode::ASYNC) { thread_ = std::thread([this] { runFlusher(); }); }
@@ -459,6 +462,7 @@ namespace akkaradb::engine::wal {
                             if (!header_.verifyMagic() || !header_.verifyChecksum() || header_.shardId !=
                                 shardId_) {
                                 closeFile(file_);
+                                if (segmentId_ == UINT64_MAX) { throw std::runtime_error("WAL: segment ID exhausted"); }
                                 ++segmentId_;
                                 openSegment(segmentId_);
                                 return;
@@ -494,6 +498,7 @@ namespace akkaradb::engine::wal {
                     }
 
                     void rotateLocked() {
+                        if (segmentId_ == UINT64_MAX) { throw std::runtime_error("WAL: segment ID exhausted"); }
                         updateHeaderLocked();
                         flushFile(file_);
                         if (options_.syncPolicy != WalSyncPolicy::NEVER) {
@@ -704,9 +709,10 @@ namespace akkaradb::engine::wal {
                 if (options_.asyncMaxPendingBytes == 0) { options_.asyncMaxPendingBytes = 64ULL * 1024ULL * 1024ULL; }
                 if (options_.asyncMaxPendingBytes < options_.groupBytes) { options_.asyncMaxPendingBytes = options_.groupBytes; }
 
+                const uint64_t firstSegmentId = detail::prepareGeneration(walDir_, options_.shardCount);
                 shards_.reserve(options_.shardCount);
                 for (uint16_t i = 0; i < options_.shardCount; ++i) {
-                    shards_.push_back(std::make_unique<ShardWriter>(walDir_, options_, i));
+                    shards_.push_back(std::make_unique<ShardWriter>(walDir_, options_, i, firstSegmentId));
                 }
             }
 
@@ -730,7 +736,24 @@ namespace akkaradb::engine::wal {
 
             void forceSync() { for (const auto& shard : shards_) { shard->forceSync(); } }
 
-            void pruneUntil(uint64_t checkpointSeq) { for (const auto& shard : shards_) { shard->pruneUntil(checkpointSeq); } }
+            void pruneUntil(uint64_t checkpointSeq) {
+                for (const auto& shard : shards_) { shard->pruneUntil(checkpointSeq); }
+                // Shrinking the layout leaves closed shards with no current writer.
+                for (const auto& entry : fs::directory_iterator(walDir_)) {
+                    if (!entry.is_regular_file() || entry.path().extension() != ".akwal") { continue; }
+                    std::array<uint8_t, WalSegmentHeader::SIZE> bytes{};
+                    std::ifstream input{entry.path(), std::ios::binary};
+                    if (!readExact(input, bytes.data(), bytes.size())) { continue; }
+                    const auto header = WalSegmentHeader::deserialize(bytes.data());
+                    if (!header.verifyMagic() || !header.verifyVersion() || !header.verifyChecksum() || header.shardId < options_.shardCount) { continue; }
+                    const auto scan = scanSegmentSequences(entry.path());
+                    if (scan.validHeader && scan.lastSeq != 0 && scan.lastSeq <= checkpointSeq) {
+                        input.close();
+                        detail::retireCheckpoint(entry.path());
+                        fs::remove(entry.path());
+                    }
+                }
+            }
 
             void requestClose() noexcept { for (const auto& shard : shards_) { shard->requestClose(); } }
 
