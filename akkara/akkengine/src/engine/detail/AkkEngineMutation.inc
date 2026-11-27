@@ -150,11 +150,11 @@ void appendSnapshotWalRecord(
     walWriter->append(key, storedValue, seq, flags | wal::WAL_FLAG_SNAPSHOT_RECORD, fp64, wal::WalAppendAck::WRITTEN);
 }
 
-void appendSnapshotWalCommit(uint64_t seq, uint64_t recordCount) {
+void appendSnapshotWalCommit(uint64_t seq, uint64_t recordCount, uint64_t routeFp64 = 0) {
     if (!walWriter) { return; }
     static constexpr std::array<uint8_t, 5> COMMIT_KEY = {'A', 'K', 'S', 'C', '1'};
     const std::vector<uint8_t> value = encodeSnapshotCommitValue(recordCount);
-    walWriter->append(COMMIT_KEY, value, seq, wal::WAL_FLAG_SNAPSHOT_COMMIT, 0, snapshotCommitWalAck());
+    walWriter->append(COMMIT_KEY, value, seq, wal::WAL_FLAG_SNAPSHOT_COMMIT, routeFp64, snapshotCommitWalAck());
 }
 
 void applySnapshotRecordMemory(

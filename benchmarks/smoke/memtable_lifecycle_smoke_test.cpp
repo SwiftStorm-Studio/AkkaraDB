@@ -13,6 +13,7 @@
 
 #include "TestErrorHandlers.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -184,6 +185,59 @@ namespace {
         require(!unexpectedFailure.load(std::memory_order_acquire), "close must not expose invalid storage to concurrent operations");
     }
 
+    void testShardedPointReadStats() {
+        auto options = memoryOptions();
+        options.memtable.shardCount = 64;
+        auto engine = akkaradb::engine::AkkEngine::open(options);
+        constexpr size_t workerCount = 4;
+        constexpr size_t repeats = 64;
+        for (size_t i = 0; i < workerCount; ++i) {
+            const std::array<uint8_t, 1> key{static_cast<uint8_t>(i)};
+            engine->put(key, key);
+        }
+
+        std::atomic<bool> failed{false};
+        std::vector<std::jthread> workers;
+        for (size_t i = 0; i < workerCount; ++i) {
+            workers.emplace_back([&, i] {
+                try {
+                    const std::array<uint8_t, 1> present{static_cast<uint8_t>(i)}, absent{static_cast<uint8_t>(i + workerCount)};
+                    const std::array<uint8_t, 1> other{static_cast<uint8_t>((i + 1) % workerCount)};
+                    const std::array<std::span<const uint8_t>, 4> keys{present, absent, other, present};
+                    std::vector<akkaradb::engine::AkkEngine::BatchGetResult> batch(keys.size());
+                    for (auto& row : batch) {
+                        row.value.assign(32, 0xff);
+                        row.found = true;
+                    }
+                    const auto* const rows = batch.data();
+                    const auto* const firstValue = batch[0].value.data();
+                    const auto missCapacity = batch[1].value.capacity();
+                    for (size_t n = 0; n < repeats; ++n) {
+                        const auto single = engine->get(present);
+                        engine->getBatchInto(keys, batch);
+                        require(single && batch.size() == keys.size() && batch[0].found && !batch[1].found &&
+                                batch[2].found && batch[3].found && batch[0].value == *single &&
+                                std::ranges::equal(batch[2].value, other) && batch[3].value == *single,
+                                "sharded batch lost input order, a duplicate, or a miss");
+                        require(batch.data() == rows && batch[0].value.data() == firstValue &&
+                                batch[1].value.empty() && batch[1].value.capacity() == missCapacity,
+                                "sharded batch must reuse output storage and clear a prior value on a miss");
+                    }
+                    const auto capacity = batch.capacity();
+                    engine->getBatchInto({}, batch);
+                    require(batch.empty() && batch.capacity() == capacity, "empty batch must clear the result vector");
+                } catch (...) { failed.store(true, std::memory_order_relaxed); }
+            });
+        }
+        workers.clear();
+        require(!failed.load(std::memory_order_relaxed), "parallel point reads failed");
+
+        const auto stats = engine->stats();
+        require(stats.getsTotal == workerCount * repeats * 5, "sharded reads must count each requested key");
+        require(stats.getsMemtableHit == workerCount * repeats * 4 && stats.getsSstHit == 0, "sharded reads lost hit counts");
+        require(stats.getsMiss == workerCount * repeats, "sharded reads lost miss counts");
+    }
+
     void testCloseWaitsForActiveScan() {
         auto engine = akkaradb::engine::AkkEngine::open(memoryOptions());
         const std::vector<uint8_t> key{'s', 'c', 'a', 'n'};
@@ -263,6 +317,8 @@ namespace {
         auto options = memoryOptions();
         options.paths.dataDir = dir;
         options.components.sstEnabled = true;
+        options.memtable.shardCount = 4;
+        options.runtime.sstPromoteReads = false;
         options.memtable.flushInputMode = memtable::MemTableFlushInputMode::STREAMING;
         options.sst.compactionMode = sst::SSTCompactionMode::DISABLED;
         options.sst.compactThreads = 0;
@@ -272,9 +328,14 @@ namespace {
             const std::vector<uint8_t> key{'s', 's', 't', '-', 's', 't', 'r', 'e', 'a', 'm'};
             const std::vector<uint8_t> value{'v'};
             akkaradb->put(bytes(key), bytes(value));
+            std::vector<uint8_t> beforeFlush;
+            require(akkaradb->getInto(bytes(key), beforeFlush) && beforeFlush == value, "expected a MemTable hit before flush");
             akkaradb->forceFlush();
             const auto found = akkaradb->get(bytes(key));
             require(found.has_value() && *found == value, "streaming SST flush must preserve flushed values");
+            const auto stats = akkaradb->stats();
+            require(stats.getsTotal == 2 && stats.getsMemtableHit == 1 && stats.getsSstHit == 1 && stats.getsMiss == 0,
+                    "sharded read counts must survive a flush and distinguish MemTable from SST hits");
             akkaradb->close();
         }
 
@@ -386,6 +447,7 @@ int main() {
         testStreamingFlushCallback();
         testSealedSnapshotDoesNotBlockOrDriftWithConcurrentWrites();
         testConcurrentOperationsAndClose();
+        testShardedPointReadStats();
         testCloseWaitsForActiveScan();
         testSstBackpressureFailFast();
         testEngineStreamingSstFlush();

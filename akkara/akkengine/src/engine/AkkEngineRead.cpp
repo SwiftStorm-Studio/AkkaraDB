@@ -12,44 +12,59 @@
 
 namespace akkaradb::engine {
     std::optional<std::vector<uint8_t>> AkkEngine::Impl::get(std::span<const uint8_t> key) {
-        OperationGuard operation{*this};
+        PointReadAdmission read{*this};
         throwIfBackgroundFailed();
         waitForVersionLogRecovery();
-        // Routed reads may wait for Raft application, which needs exclusive
-        // visibility. The destination admits its local read after ReadIndex.
-        std::shared_lock transactionRead{transactionVisibilityMu, std::defer_lock};
-        if (!clusterReadMustRoute()) { transactionRead.lock(); }
+        read.lockClusterVisibility(*this, clusterReadMustRoute());
         throwIfBackgroundFailed();
         return getValueClusterAware(key);
     }
 
-    std::vector<AkkEngine::BatchGetResult> AkkEngine::Impl::getBatch(std::span<const std::span<const uint8_t>> keys) {
-        OperationGuard operation{*this};
+    void AkkEngine::Impl::getBatchInto(std::span<const std::span<const uint8_t>> keys, std::vector<BatchGetResult>& out) {
+        PointReadAdmission read{*this};
         throwIfBackgroundFailed();
         waitForVersionLogRecovery();
-        std::shared_lock transactionRead{transactionVisibilityMu, std::defer_lock};
-        if (!clusterReadMustRoute()) { transactionRead.lock(); }
+        const bool mustRoute = clusterReadMustRoute();
+        read.lockClusterVisibility(*this, mustRoute);
         throwIfBackgroundFailed();
-        if (!clusterReadMustRoute()) { waitForKeySequenceReadVisibility(); }
-        if (usesPartitionRaft() && !clusterReadMustRoute()) {
-            std::vector<BatchGetResult> results(keys.size());
+        if (!mustRoute) { waitForKeySequenceReadVisibility(); }
+        if (usesPartitionRaft() && !mustRoute) {
+            out.resize(keys.size());
             std::map<uint16_t, std::vector<size_t>> grouped;
             for (const auto& [i, key] : std::views::enumerate(keys)) { grouped[partitionIndex(key)].push_back(i); }
             for (const auto& [partition, indexes] : grouped) {
                 const auto children = partitionSnapshot();
-                if (!children[partition]) { continue; }
+                if (!children[partition]) {
+                    for (const auto index : indexes) {
+                        out[index].found = false;
+                        out[index].value.clear();
+                    }
+                    continue;
+                }
                 std::vector<std::span<const uint8_t>> batch;
-                for (const auto index : indexes) { batch.push_back(keys[index]); }
-                auto values = children[partition]->getBatch(batch);
-                for (const auto& [index, value] : std::views::zip(indexes, values)) { results[index] = std::move(value); }
+                batch.reserve(indexes.size());
+                std::vector<BatchGetResult> values(indexes.size());
+                for (const auto& [index, value] : std::views::zip(indexes, values)) {
+                    batch.push_back(keys[index]);
+                    value.value = std::move(out[index].value);
+                }
+                children[partition]->getBatchInto(batch, values);
+                for (const auto& [index, value] : std::views::zip(indexes, values)) { out[index] = std::move(value); }
             }
-            return results;
+            return;
         }
-        auto blobReadPin = blobManager ? blobManager->pinReads() : blob::BlobManager::ReadPin{};
-        std::optional<StoredReadSnapshot> snapshot;
-        if (!clusterReadMustRoute()) { snapshot = captureStoredReadSnapshot(); }
-
-        if (clusterReadMustRoute() && keys.size() > 1) {
+        if (mustRoute) {
+            auto blobReadPin = blobManager ? blobManager->pinReads() : blob::BlobManager::ReadPin{};
+            out.resize(keys.size());
+            const auto readKey = [&](size_t index) {
+                auto& result = out[index];
+                result.found = getIntoClusterAware(keys[index], result.value);
+                if (!result.found) { result.value.clear(); }
+            };
+            if (keys.size() <= 1) {
+                if (!keys.empty()) { readKey(0); }
+                return;
+            }
             cluster::detail::BoundedExecutor* executor;
             {
                 std::lock_guard lock{batchReadExecutorMu};
@@ -58,37 +73,52 @@ namespace akkaradb::engine {
                 }
                 executor = batchReadExecutor.get();
             }
-            std::vector<BatchGetResult> results(keys.size());
             const auto context = cluster::detail::ReconfigurationDeadline::current();
             executor->forEach(keys.size(), [&](size_t index) {
                 cluster::detail::ReconfigurationDeadline scope{context};
-                results[index].found = getIntoClusterAware(keys[index], results[index].value);
+                readKey(index);
             }, context.deadline);
-            return results;
+            return;
         }
 
-        std::vector<BatchGetResult> out;
-        out.reserve(keys.size());
-
-        for (const auto& key : keys) {
-            BatchGetResult result;
-            result.found = clusterReadMustRoute()
-                               ? getIntoClusterAware(key, result.value)
-                               : getIntoInternal(key, result.value, true, snapshot->memory.snapshotSeq(), &*snapshot);
-            out.push_back(std::move(result));
+        if (keys.empty()) {
+            out.clear();
+            return;
         }
+        using PointReadShard = memtable::MemTable::PointReadShard;
+        std::array<PointReadShard, 32> inlineRoutes;
+        std::vector<PointReadShard> largeRoutes;
+        std::span<PointReadShard> routes;
+        const auto shardCount = memtable->pointReadShardCount();
+        // Large batches typically touch almost every shard, making the routing
+        // workspace more expensive than retaining the full set of sources.
+        if (!opts.components.clusterEnabled && shardCount > 1 && keys.size() < 4 * shardCount) {
+            if (keys.size() <= inlineRoutes.size()) {
+                routes = std::span{inlineRoutes}.first(keys.size());
+            } else {
+                largeRoutes.resize(keys.size());
+                routes = largeRoutes;
+            }
+        }
+        const auto snapshot = captureStoredReadSnapshot(keys, routes);
 
-        return out;
+        out.resize(keys.size());
+        for (const auto& [index, key] : std::views::enumerate(keys)) {
+            auto& result = out[index];
+            const auto* route = routes.empty() ? nullptr : &routes[index];
+            result.found = getIntoInternal(key, result.value, true, &snapshot, route);
+            if (!result.found) { result.value.clear(); }
+        }
     }
 
     bool AkkEngine::Impl::exists(std::span<const uint8_t> key) {
-        OperationGuard operation{*this};
+        PointReadAdmission read{*this};
         throwIfBackgroundFailed();
         waitForVersionLogRecovery();
-        std::shared_lock transactionRead{transactionVisibilityMu, std::defer_lock};
-        if (!clusterReadMustRoute()) { transactionRead.lock(); }
+        const bool mustRoute = clusterReadMustRoute();
+        read.lockClusterVisibility(*this, mustRoute);
         throwIfBackgroundFailed();
-        if (clusterReadMustRoute()) {
+        if (mustRoute) {
             existsTotal.fetch_add(1, std::memory_order_relaxed);
             return getValueClusterAware(key, false).has_value();
         }
@@ -103,23 +133,23 @@ namespace akkaradb::engine {
     }
 
     bool AkkEngine::Impl::getInto(std::span<const uint8_t> key, std::vector<uint8_t>& out) {
-        OperationGuard operation{*this};
+        PointReadAdmission read{*this};
         throwIfBackgroundFailed();
         waitForVersionLogRecovery();
-        std::shared_lock transactionRead{transactionVisibilityMu, std::defer_lock};
-        if (!clusterReadMustRoute()) { transactionRead.lock(); }
+        const bool mustRoute = clusterReadMustRoute();
+        read.lockClusterVisibility(*this, mustRoute);
         throwIfBackgroundFailed();
-        return getIntoClusterAware(key, out);
+        return mustRoute ? getIntoClusterAware(key, out) : getIntoInternal(key, out, true);
     }
 
     bool AkkEngine::Impl::getIntoArena(std::span<const uint8_t> key, BufferArena& arena, std::span<const uint8_t>& out) {
-        OperationGuard operation{*this};
+        PointReadAdmission read{*this};
         throwIfBackgroundFailed();
         waitForVersionLogRecovery();
-        std::shared_lock transactionRead{transactionVisibilityMu, std::defer_lock};
-        if (!clusterReadMustRoute()) { transactionRead.lock(); }
+        const bool mustRoute = clusterReadMustRoute();
+        read.lockClusterVisibility(*this, mustRoute);
         throwIfBackgroundFailed();
-        if (clusterReadMustRoute()) {
+        if (mustRoute) {
             auto value = getValueClusterAware(key);
             if (!value) {
                 out = {};

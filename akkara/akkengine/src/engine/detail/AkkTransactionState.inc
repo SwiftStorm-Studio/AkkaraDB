@@ -20,12 +20,33 @@ struct TransactionRegistry {
 };
 std::shared_ptr<TransactionRegistry> transactions = std::make_shared<TransactionRegistry>();
 mutable std::shared_mutex transactionVisibilityMu;
+std::atomic<bool> transactionFailurePresent{false};
 mutable std::mutex transactionFailureMu;
 std::exception_ptr transactionFailure;
 // WAL replay can trigger flush callbacks before transaction recovery starts.
 std::atomic<bool> transactionJournalPending{true};
 uint64_t transactionJournalBytes = 0;
 std::vector<fs::path> transactionJournals;
+
+void recordTransactionFailure(std::exception_ptr failure, bool replaceExisting = false) {
+    if (!failure) { return; }
+    std::lock_guard lock{transactionFailureMu};
+    if (replaceExisting || !transactionFailure) {
+        transactionFailure = std::move(failure);
+        transactionFailurePresent.store(true, std::memory_order_release);
+    }
+}
+
+[[nodiscard]] bool hasTransactionFailure() const noexcept {
+    return transactionFailurePresent.load(std::memory_order_acquire);
+}
+
+void throwIfTransactionFailed() const {
+    // A recorded failure is sticky for the lifetime of this engine.
+    if (!hasTransactionFailure()) { return; }
+    std::lock_guard lock{transactionFailureMu};
+    std::rethrow_exception(transactionFailure);
+}
 
 void noteTransactionMutation(std::span<const uint8_t> key) {
     auto& state = *transactions;
@@ -148,10 +169,7 @@ uint64_t readTransactionWatermark(const char* name) const {
 }
 void checkpointTransactions() {
     if (transactionJournals.empty()) { return; }
-    {
-        std::lock_guard lock{transactionFailureMu};
-        if (transactionFailure) { std::rethrow_exception(transactionFailure); }
-    }
+    throwIfTransactionFailed();
     // A single commit sequence is shared by all keys. Flush the complete state
     // before releasing redo, since a partial shard flush may checkpoint that seq.
     if (sstManager) { memtable->forceFlush(); }

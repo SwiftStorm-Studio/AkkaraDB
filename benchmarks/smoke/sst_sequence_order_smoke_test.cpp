@@ -49,8 +49,12 @@ namespace {
         const std::vector<uint8_t> expected = persistent ? std::vector<uint8_t>{'n','e','w'} : std::vector<uint8_t>{'o','l','d'};
         const auto verify = [&] {
             require(engine->get(bytes("key")) == std::optional{expected}, "point lookup used inconsistent version precedence");
-            std::vector<uint8_t> out;
+            std::vector<uint8_t> out(32);
+            const auto* buffer = out.data();
             require(engine->getInto(bytes("key"), out) && out == expected, "getInto disagreed with point lookup");
+            require(out.data() == buffer, "getInto replaced an adequately sized buffer");
+            require(!engine->getInto(bytes("missing"), out) && out == expected && out.data() == buffer,
+                "getInto changed the caller's buffer on a miss");
             akkaradb::core::BufferArena arena;
             size_t count = 0;
             for (const auto& row : engine->scan(arena)) {

@@ -174,17 +174,78 @@ void makeRowIdToPkKey(RowId rowId, ArenaByteBuffer& out) const {
     encodeSortableIntegral(rowId, out);
 }
 
-[[nodiscard]] RowId allocateRowId() {
-    indexKeyBuffer_.clear();
-    indexKeyBuffer_.insert(indexKeyBuffer_.end(), nextRowIdKey_.begin(), nextRowIdKey_.end());
-
-    std::span<const uint8_t> valueSpan;
-    RowId next = 1;
-    if (engine_->getIntoArena(indexKeyBuffer_, *tempArena_, valueSpan)) { next = decodeRowId(valueSpan); }
-
-    encodeRowIdValue(next + 1, valueBuffer_);
-    putHinted(indexKeyBuffer_, valueBuffer_);
+[[nodiscard]] RowId reserveRowIds(RowId count, bool grouped) {
+    std::lock_guard lock{writers_->rowIdMutex};
+    auto next = writers_->nextUnreserved;
+    if (next == 0) {
+        std::span<const uint8_t> stored;
+        next = engine_->getIntoArena(nextRowIdKey_, *tempArena_, stored) ? decodeRowId(stored) : 1;
+    }
+    if (next == 0 || count > std::numeric_limits<RowId>::max() - next) {
+        throw std::overflow_error("PackedTable: RowId exhausted");
+    }
+    ArenaByteBuffer encoded{tempArena_.get()};
+    encodeRowIdValue(next + count, encoded);
+    if (grouped) {
+        const engine::detail::BulkPutEntry entry{nextRowIdKey_, encoded};
+        engine::detail::ProtocolBulkWriter::putAtomic(*engine_, std::span{&entry, 1});
+    } else { putHinted(nextRowIdKey_, encoded); }
+    writers_->nextUnreserved = next + count;
     return next;
+}
+
+[[nodiscard]] RowId allocateRowId() { return reserveRowIds(1, false); }
+
+[[nodiscard]] RowId allocateGroupedRowId() {
+    constexpr RowId rangeSize = 128;
+    struct Range {
+        std::weak_ptr<detail::PackedTableWriters> owner;
+        RowId next = 0;
+        RowId end = 0;
+    };
+    thread_local Range range;
+    if (range.next == range.end || range.owner.owner_before(writers_) || writers_.owner_before(range.owner)) {
+        const auto first = reserveRowIds(rangeSize, true);
+        range = {writers_, first, first + rangeSize};
+    }
+    return range.next++;
+}
+
+[[nodiscard]] bool canGroupRowInsert() const noexcept {
+    return atomicPutSupported_ && updateFieldHooks_.empty() && refFields_.empty() && foreignKeys_.empty() &&
+        restrictUpdates_.empty() && cascadeUpdates_.empty() && setNullUpdates_.empty();
+}
+
+void putNewRowAtomically(const Entity& entity, std::span<const uint8_t> pkKey) {
+    const auto& pk = entity.*PrimaryKeyPtr;
+    const auto rowId = allocateGroupedRowId();
+    ArenaByteBuffer forwardKey{tempArena_.get()}, reverseKey{tempArena_.get()}, encodedRowId{tempArena_.get()};
+    makePkToRowIdKey(pk, forwardKey);
+    makeRowIdToPkKey(rowId, reverseKey);
+    encodeRowIdValue(rowId, encodedRowId);
+    const std::array required{
+        engine::detail::BulkPutEntry{pkKey, valueBuffer_},
+        engine::detail::BulkPutEntry{forwardKey, encodedRowId},
+        engine::detail::BulkPutEntry{reverseKey, pkKey.subspan(pkPrefix_.size())}
+    };
+    if (indexes_.empty() && prefixIndexes_.empty()) {
+        engine::detail::ProtocolBulkWriter::putAtomic(*engine_, required);
+        return;
+    }
+
+    std::vector<engine::detail::BulkPutEntry> entries{required.begin(), required.end()};
+    entries.reserve(required.size() + indexes_.size() + prefixIndexes_.size());
+    const auto append = [&](const auto& indexes, auto makeKey) {
+        for (const auto& index : indexes) {
+            index.encodeField(entity, fieldBuffer_);
+            ArenaByteBuffer key{tempArena_.get()};
+            (this->*makeKey)(index.prefix, fieldBuffer_, pkKey, key);
+            entries.push_back({key, {}});
+        }
+    };
+    append(indexes_, &PackedTable::makeIndexKey);
+    append(prefixIndexes_, &PackedTable::makePrefixIndexKey);
+    engine::detail::ProtocolBulkWriter::putAtomic(*engine_, entries);
 }
 
 void writeRowIdMapping(const PK& pk, RowId rowId) {

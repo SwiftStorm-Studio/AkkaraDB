@@ -67,6 +67,13 @@ namespace akkaradb::engine {
         impl_->applyProtocolBulk(entries);
     }
 
+    bool AkkEngine::supportsAtomicPut() const noexcept { return impl_ && impl_->supportsAtomicPut(); }
+
+    void AkkEngine::applyAtomicPut(std::span<const detail::BulkPutEntry> entries) {
+        if (!impl_) { throw std::runtime_error("AkkEngine: engine is closed"); }
+        impl_->applyAtomicPut(entries);
+    }
+
     void AkkEngine::remove(std::span<const uint8_t> key) {
         if (!impl_) { throw std::runtime_error("AkkEngine: engine is closed"); }
         impl_->remove(key);
@@ -83,8 +90,14 @@ namespace akkaradb::engine {
     }
 
     std::vector<AkkEngine::BatchGetResult> AkkEngine::getBatch(std::span<const std::span<const uint8_t>> keys) const {
+        std::vector<BatchGetResult> out;
+        getBatchInto(keys, out);
+        return out;
+    }
+
+    void AkkEngine::getBatchInto(std::span<const std::span<const uint8_t>> keys, std::vector<BatchGetResult>& out) const {
         if (!impl_) { throw std::runtime_error("AkkEngine: engine is closed"); }
-        return impl_->getBatch(keys);
+        impl_->getBatchInto(keys, out);
     }
 
     bool AkkEngine::exists(std::span<const uint8_t> key) const {

@@ -832,9 +832,16 @@ unpublished updates. An old SST read cannot overwrite a concurrent memory write.
 |---|---|---|
 | `get` | `std::nullopt` | Owning `std::vector<uint8_t>` |
 | `getBatch` | `found == false` per result | Owning vectors; one snapshot for all keys |
+| `getBatchInto` | `found == false` and empty value per result | Caller-owned result vector with the same visibility as `getBatch` |
 | `exists` | `false` | No value materialization |
 | `getInto` | `false` | Writes into caller vector |
 | `getIntoArena` | `false` | Returns span into caller-owned `BufferArena` |
+
+`getBatchInto(keys, out)` resizes `out` to the number of keys and writes results
+in input order, including duplicates. The result vector and retained slots reuse
+their capacity for inline values when possible. Blob and forwarded reads may
+replace the slot's value buffer. Input keys must not refer to output storage.
+If the call throws, the output may be partially updated.
 
 ### 8.3 Range Reads
 
@@ -4410,9 +4417,12 @@ SST read promotion; Bloom density; and the L0 SST trigger.
 - reference and foreign-key bindings,
 - temporary arena-backed buffers.
 
-`PackedTable` is not documented as safe for concurrent shared compound use.
-Use separate handles or external synchronization when multiple threads compose
-table-level operations.
+Use separate `PackedTable` handles for concurrent calls because each handle
+has its own temporary buffers. Handles of the same table opened through one
+`AkkaraDB` share RowId allocation and the key stripes used by standalone atomic
+inserts. Concurrent `put` calls require consistent table configuration across
+the participating handles. Compound operations such as primary-key moves and
+foreign-key actions require external synchronization.
 
 ### 17.4 Entity Declaration
 
@@ -4441,9 +4451,17 @@ Packed-table functionality includes:
 - field update hooks,
 - immutable persisted fields.
 
-Secondary index maintenance, row-id metadata writes, foreign-key actions, and
-primary record updates are composed from ordinary engine mutations. They are not
-transactions.
+For standalone `COMMIT_ORDER` engines running in memory or with recoverable
+synchronized WAL and VersionLog disabled, a new row in a table without update
+hooks or reference/foreign-key actions publishes its primary entry, both RowId
+mappings and its index entries at one sequence. Insertions on different key
+stripes can apply concurrently. A worker reserves RowIds in blocks through the
+existing `nextrow` key, so unused reservations can leave gaps. WAL uses its
+existing staged-record and commit-marker format. The writer syncs staged
+records before the marker, and recovery replays complete committed groups.
+
+Other mutations and configurations use the ordinary engine paths. Those paths
+can expose separate primary, index and RowId writes at different sequences.
 
 When a row already has a RowId, `put` reuses it without advancing the
 allocator. It checks the reverse mapping and writes mappings only when they

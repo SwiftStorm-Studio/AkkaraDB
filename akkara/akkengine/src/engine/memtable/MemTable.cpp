@@ -11,6 +11,7 @@
 #include "akk/engine/memtable/MemTable.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,6 +39,39 @@
 
 namespace akkaradb::engine::memtable {
     namespace {
+        struct alignas(64) PointReadHazard {
+            std::atomic_flag claimed;
+            std::atomic<const void*> source{nullptr};
+        };
+
+        constinit std::array<PointReadHazard, 128> pointReadHazards;
+
+        struct ThreadPointReadHazard {
+            PointReadHazard* slot = nullptr;
+
+            ThreadPointReadHazard() noexcept {
+                for (auto& candidate : pointReadHazards) {
+                    if (!candidate.claimed.test_and_set(std::memory_order_acquire)) { slot = &candidate; break; }
+                }
+            }
+
+            ~ThreadPointReadHazard() { if (slot) { slot->claimed.clear(std::memory_order_release); } }
+        };
+
+        // Retired-state maintenance never holds this lock while using a backend.
+        class RetirementMutex {
+            public:
+                void lock() noexcept {
+                    while (locked_.test_and_set(std::memory_order_acquire)) { locked_.wait(true, std::memory_order_relaxed); }
+                }
+                void unlock() noexcept {
+                    locked_.clear(std::memory_order_release);
+                    locked_.notify_one();
+                }
+            private:
+                std::atomic_flag locked_;
+        };
+
         // Keep all unpublished versions and the visible baseline while merging
         // memory-only generations. A normal range iterator collapses too early.
         core::ArenaGenerator<RecordView> retainedFlushRecords(std::vector<std::shared_ptr<const IMemTable>> tables, uint64_t frontier, bool sequenceOrdered) {
@@ -325,19 +359,21 @@ namespace akkaradb::engine::memtable {
         std::shared_ptr<const IMemTable> active;
         std::vector<std::shared_ptr<const IMemTable>> immutables;
         bool sequenceOrderedVersions = false;
+        mutable std::shared_ptr<const ReadState> retiredNext;
 
-        [[nodiscard]] std::optional<RecordView> get(core::ByteView key, uint64_t snapshotSeq) const {
-            std::optional<RecordView> result;
-            const auto consider = [&](const std::shared_ptr<const IMemTable>& table) {
-                RecordView candidate;
-                if (table && table->get(key, snapshotSeq, &candidate) && (!result || candidate.seq() > result->seq())) { result = candidate; }
-            };
-            consider(active);
+        [[nodiscard]] bool get(core::ByteView key, uint64_t snapshotSeq, RecordView* out) const {
+            RecordView best;
+            bool found = active && active->get(key, snapshotSeq, &best);
             for (const auto& immutable : immutables) {
-                if (result && !sequenceOrderedVersions) { break; }
-                consider(immutable);
+                if (found && !sequenceOrderedVersions) { break; }
+                RecordView candidate;
+                if (immutable && immutable->get(key, snapshotSeq, &candidate) && (!found || candidate.seq() > best.seq())) {
+                    best = candidate;
+                    found = true;
+                }
             }
-            return result;
+            if (found) { *out = best; }
+            return found;
         }
     };
 
@@ -359,12 +395,16 @@ namespace akkaradb::engine::memtable {
 
                 std::deque<Immutable> immutables;
                 std::atomic<std::shared_ptr<const PublishedTables>> published;
+                std::atomic<const PublishedTables*> pointReadSource{nullptr};
+                mutable RetirementMutex retirementMutex;
+                mutable std::shared_ptr<const PublishedTables> retired;
                 std::atomic<size_t> approxBytes{0};
                 std::atomic<uint64_t> putsApplied{0};
                 std::atomic<uint64_t> removesApplied{0};
                 size_t activeBytes{0};
                 uint64_t activeMinSeq = UINT64_MAX;
                 uint64_t nextImmutableId{1};
+                PointReadCounters pointReads;
             };
 
             struct MemorySnapshotLease {
@@ -570,7 +610,10 @@ namespace akkaradb::engine::memtable {
 
                 {
                     std::unique_lock<std::shared_mutex> lock{shard.mutex};
-                    if (onlyIfAbsent && shard.published.load(std::memory_order_acquire)->get(toByteView(key), UINT64_MAX)) { return; }
+                    if (onlyIfAbsent) {
+                        RecordView current;
+                        if (shard.published.load(std::memory_order_acquire)->get(toByteView(key), UINT64_MAX, &current)) { return; }
+                    }
                     const core::Status st = shard.active->put(toByteView(key), toByteView(value), seq, flags, fp64, mini);
                     if (!st.ok()) { throwStatusError("MemTable::put", st); }
                     const size_t newActiveBytes = shard.active->sizeBytes();
@@ -602,39 +645,94 @@ namespace akkaradb::engine::memtable {
             [[nodiscard]] bool get(std::span<const uint8_t> key, uint64_t snapshotSeq, RecordView* out, uint64_t precomputedFp64, std::shared_ptr<const void>* lifetime = nullptr) const {
                 if (out == nullptr) { return false; }
 
-                const core::ByteView keyView = toByteView(key);
                 const uint32_t shardIndex = readShardForKey(key, shardCount_, precomputedFp64);
+                if (!lifetime) {
+                    const auto read = borrowPointRead(shardIndex);
+                    return read.get(key, snapshotSeq, out);
+                }
+                const core::ByteView keyView = toByteView(key);
                 const auto& shard = *shards_[shardIndex];
 
-                const auto published = shard.published.load(std::memory_order_acquire);
+                auto published = shard.published.load(std::memory_order_acquire);
                 if (!published) { return false; }
-                if (lifetime) { *lifetime = published; }
-
-                const auto record = published->get(keyView, snapshotSeq);
-                if (record) { *out = *record; }
-                return record.has_value();
+                const bool found = published->get(keyView, snapshotSeq, out);
+                if (lifetime) { *lifetime = std::move(published); }
+                return found;
             }
 
-            [[nodiscard]] static std::optional<PinnedRecord> readPinned(
-                const std::shared_ptr<const ReadState>& source, std::span<const uint8_t> key, uint64_t snapshotSeq) {
-                if (!source) { return std::nullopt; }
-                const auto record = source->get(toByteView(key), snapshotSeq);
-                return record ? std::optional<PinnedRecord>{{*record, source}} : std::nullopt;
-            }
-
-            [[nodiscard]] std::optional<PinnedRecord> getPinnedWithSnapshot(
-                std::span<const uint8_t> key, const std::function<uint64_t()>& snapshotSeqProvider) const {
-                const auto index = readShardForKey(key, shardCount_);
+            [[nodiscard]] PointReadGuard borrowPointRead(uint32_t index) const noexcept {
+                thread_local ThreadPointReadHazard threadHazard;
                 const auto& shard = *shards_[index];
-                const auto source = shard.published.load(std::memory_order_acquire);
+                PointReadGuard read;
+                auto* hazard = threadHazard.slot;
+                if (!hazard || hazard->source.load(std::memory_order_relaxed) != nullptr) {
+                    read.fallback_ = shard.published.load(std::memory_order_acquire);
+                    read.source_ = read.fallback_.get();
+                    return read;
+                }
+                read.owner_ = this;
+                read.shard_ = index;
+                read.hazard_ = hazard;
+                do {
+                    read.source_ = shard.pointReadSource.load(std::memory_order_seq_cst);
+                    hazard->source.store(read.source_, std::memory_order_seq_cst);
+                    // Do not dereference a source that may have been retired before
+                    // our hazard became visible.
+                } while (read.source_ != shard.pointReadSource.load(std::memory_order_seq_cst));
+                return read;
+            }
+
+            void releasePointRead(uint32_t index, PointReadHazard& hazard, const ReadState* source) const noexcept {
+                // If publication already replaced this source, the last reader
+                // can reclaim it even if the shard never publishes again.
+                hazard.source.store(nullptr, std::memory_order_seq_cst);
+                const auto& shard = *shards_[index];
+                if (source != shard.pointReadSource.load(std::memory_order_seq_cst)) { reclaimRetired(shard); }
+            }
+
+            template <typename Source>
+            [[nodiscard]] static std::optional<PinnedRecord> readPinned(
+                Source&& source, std::span<const uint8_t> key, uint64_t snapshotSeq) {
+                PinnedRecord record;
+                if (!source || !source->get(toByteView(key), snapshotSeq, &record.view)) { return std::nullopt; }
+                record.lifetime = std::forward<Source>(source);
+                return record;
+            }
+
+            [[nodiscard]] PointReadShard pointReadShard(std::span<const uint8_t> key) const noexcept {
+                const auto index = readShardForKey(key, shardCount_);
+                return {index, &shards_[index]->pointReads};
+            }
+
+            [[nodiscard]] uint32_t pointReadShardCount() const noexcept { return shardCount_; }
+
+            [[nodiscard]] std::optional<PinnedRecord> getPinnedOnShardWithSnapshot(
+                std::span<const uint8_t> key, uint32_t index, const std::function<uint64_t()>& snapshotSeqProvider) const {
+                const auto& shard = *shards_[index];
+                auto source = shard.published.load(std::memory_order_acquire);
                 const uint64_t seq = snapshotSeqProvider();
-                return readPinned(source, key, seq);
+                return readPinned(std::move(source), key, seq);
             }
 
             [[nodiscard]] ReadSnapshot readSnapshot(const std::function<uint64_t()>& snapshotSeqProvider) const {
                 ReadSnapshot result;
                 result.shards_.reserve(shards_.size());
                 for (const auto& shard : shards_) { result.shards_.push_back(shard->published.load(std::memory_order_acquire)); }
+                result.snapshotSeq_ = snapshotSeqProvider();
+                return result;
+            }
+
+            [[nodiscard]] ReadSnapshot readPointSnapshot(
+                std::span<const std::span<const uint8_t>> keys, std::span<PointReadShard> routes,
+                const std::function<uint64_t()>& snapshotSeqProvider) const {
+                ReadSnapshot result;
+                result.shards_.resize(shardCount_);
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    const auto route = pointReadShard(keys[i]);
+                    routes[i] = route;
+                    auto& source = result.shards_[route.index];
+                    if (!source) { source = shards_[route.index]->published.load(std::memory_order_acquire); }
+                }
                 result.snapshotSeq_ = snapshotSeqProvider();
                 return result;
             }
@@ -971,7 +1069,7 @@ namespace akkaradb::engine::memtable {
                 return total;
             }
 
-            [[nodiscard]] MemTableSnapshot snapshot() const noexcept {
+            [[nodiscard]] MemTableSnapshot snapshot(PointReadStats* pointReadStats = nullptr) const noexcept {
                 uint64_t puts = 0;
                 uint64_t removes = 0;
                 uint64_t immutables = 0;
@@ -979,6 +1077,7 @@ namespace akkaradb::engine::memtable {
                     puts += shard->putsApplied.load(std::memory_order_relaxed);
                     removes += shard->removesApplied.load(std::memory_order_relaxed);
                     immutables += shard->immutableCount.load(std::memory_order_relaxed);
+                    if (pointReadStats) { shard->pointReads.accumulate(*pointReadStats); }
                 }
                 return {
                     shardCount_,
@@ -1162,10 +1261,49 @@ namespace akkaradb::engine::memtable {
                 return published;
             }
 
+            static void reclaimRetired(const Shard& shard, std::shared_ptr<const ReadState> previous = {}) noexcept {
+                std::shared_ptr<const ReadState> released;
+                {
+                    const std::lock_guard lock{shard.retirementMutex};
+                    if (previous) {
+                        previous->retiredNext = std::move(shard.retired);
+                        shard.retired = std::move(previous);
+                    }
+                    auto* link = &shard.retired;
+                    while (*link) {
+                        const auto* source = link->get();
+                        if (std::ranges::any_of(pointReadHazards, [source](const auto& hazard) {
+                            return hazard.source.load(std::memory_order_seq_cst) == source;
+                        })) {
+                            link = &source->retiredNext;
+                        } else {
+                            auto state = std::move(*link);
+                            *link = std::move(state->retiredNext);
+                            state->retiredNext = std::move(released);
+                            released = std::move(state);
+                        }
+                    }
+                }
+                while (released) {
+                    auto next = std::move(released->retiredNext);
+                    released = std::move(next);
+                }
+            }
+
+            static void publishReadState(Shard& shard, std::shared_ptr<const ReadState> next) noexcept {
+                const auto* source = next.get();
+                // Keep the old owner alive through the raw publication and the
+                // scan of hazards. A reader either observes the replacement or
+                // has made its hazard visible before this scan.
+                auto previous = shard.published.exchange(std::move(next), std::memory_order_acq_rel);
+                shard.pointReadSource.store(source, std::memory_order_seq_cst);
+                if (previous) { reclaimRetired(shard, std::move(previous)); }
+            }
+
             void publishTablesLocked(Shard& shard) const {
                 auto published = prepareTablesLocked(shard, shard.active);
                 shard.immutableCount.store(static_cast<uint32_t>(published->immutables.size()), std::memory_order_release);
-                shard.published.store(std::move(published), std::memory_order_release);
+                publishReadState(shard, std::move(published));
             }
 
             void rotateActiveLocked(Shard& shard, std::shared_ptr<IMemTable> replacement) {
@@ -1189,7 +1327,7 @@ namespace akkaradb::engine::memtable {
                 shard.activeMinSeq = UINT64_MAX;
                 shard.approxBytes.fetch_add(replacementBytes, std::memory_order_relaxed);
                 shard.immutableCount.store(static_cast<uint32_t>(published->immutables.size()), std::memory_order_release);
-                shard.published.store(std::move(published), std::memory_order_release);
+                publishReadState(shard, std::move(published));
             }
 
             void triggerFlush(uint32_t shardIndex) {
@@ -1316,7 +1454,50 @@ namespace akkaradb::engine::memtable {
 
     std::optional<MemTable::PinnedRecord> MemTable::getPinnedWithSnapshot(
         std::span<const uint8_t> key, const std::function<uint64_t()>& snapshotSeqProvider) const {
-        return impl_->getPinnedWithSnapshot(key, snapshotSeqProvider);
+        return impl_->getPinnedOnShardWithSnapshot(key, impl_->pointReadShard(key).index, snapshotSeqProvider);
+    }
+
+    MemTable::PointReadShard MemTable::pointReadShard(std::span<const uint8_t> key) const noexcept {
+        return impl_->pointReadShard(key);
+    }
+
+    uint32_t MemTable::pointReadShardCount() const noexcept { return impl_->pointReadShardCount(); }
+
+    MemTable::ReadSnapshot MemTable::readPointSnapshot(
+        std::span<const std::span<const uint8_t>> keys, std::span<PointReadShard> routes,
+        const std::function<uint64_t()>& snapshotSeqProvider) const {
+        return impl_->readPointSnapshot(keys, routes, snapshotSeqProvider);
+    }
+
+    MemTable::PointReadGuard::~PointReadGuard() { reset(); }
+
+    MemTable::PointReadGuard::PointReadGuard(PointReadGuard&& other) noexcept
+        : owner_{std::exchange(other.owner_, nullptr)}, shard_{other.shard_},
+          source_{std::exchange(other.source_, nullptr)}, hazard_{std::exchange(other.hazard_, nullptr)},
+          fallback_{std::move(other.fallback_)} {}
+
+    MemTable::PointReadGuard& MemTable::PointReadGuard::operator=(PointReadGuard&& other) noexcept {
+        if (this == &other) { return *this; }
+        reset();
+        owner_ = std::exchange(other.owner_, nullptr);
+        shard_ = other.shard_;
+        source_ = std::exchange(other.source_, nullptr);
+        hazard_ = std::exchange(other.hazard_, nullptr);
+        fallback_ = std::move(other.fallback_);
+        return *this;
+    }
+
+    void MemTable::PointReadGuard::reset() noexcept {
+        if (hazard_) { owner_->releasePointRead(shard_, *static_cast<PointReadHazard*>(hazard_), source_); }
+        fallback_.reset();
+    }
+
+    bool MemTable::PointReadGuard::get(std::span<const uint8_t> key, uint64_t seq, RecordView* out) const {
+        return source_ && source_->get(toByteView(key), seq, out);
+    }
+
+    MemTable::PointReadGuard MemTable::borrowPointRead(uint32_t shard) const noexcept {
+        return impl_->borrowPointRead(shard);
     }
 
     MemTable::ReadSnapshot MemTable::readSnapshot(const std::function<uint64_t()>& snapshotSeqProvider) const {
@@ -1325,8 +1506,23 @@ namespace akkaradb::engine::memtable {
 
     std::optional<MemTable::PinnedRecord> MemTable::ReadSnapshot::getPinned(std::span<const uint8_t> key) const {
         if (shards_.empty()) { return std::nullopt; }
-        const auto index = readShardForKey(key, static_cast<uint32_t>(shards_.size()));
-        return Impl::readPinned(shards_[index], key, snapshotSeq_);
+        return getPinnedOnShard(key, readShardForKey(key, static_cast<uint32_t>(shards_.size())));
+    }
+
+    std::optional<MemTable::PinnedRecord> MemTable::ReadSnapshot::getPinnedOnShard(std::span<const uint8_t> key, uint32_t shard) const {
+        return Impl::readPinned(shards_[shard], key, snapshotSeq_);
+    }
+
+    std::optional<MemTable::RecordView> MemTable::ReadSnapshot::getBorrowed(std::span<const uint8_t> key) const {
+        if (shards_.empty()) { return std::nullopt; }
+        return getBorrowedOnShard(key, readShardForKey(key, static_cast<uint32_t>(shards_.size())));
+    }
+
+    std::optional<MemTable::RecordView> MemTable::ReadSnapshot::getBorrowedOnShard(std::span<const uint8_t> key, uint32_t shard) const {
+        const auto* source = shards_[shard].get();
+        RecordView view;
+        if (!source || !source->get(toByteView(key), snapshotSeq_, &view)) { return std::nullopt; }
+        return view;
     }
 
     bool MemTable::get(std::span<const uint8_t> key, uint64_t snapshotSeq, RecordView* out) const {
@@ -1399,4 +1595,6 @@ namespace akkaradb::engine::memtable {
     size_t MemTable::approxSize() const noexcept { return impl_->approxSize(); }
 
     MemTable::MemTableSnapshot MemTable::snapshot() const noexcept { return impl_->snapshot(); }
+
+    MemTable::MemTableSnapshot MemTable::snapshot(PointReadStats& readStats) const noexcept { return impl_->snapshot(&readStats); }
 } // namespace akkaradb::engine::memtable

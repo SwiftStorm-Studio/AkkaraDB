@@ -38,7 +38,7 @@ void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = fal
         notifyFlushResolution();
         return;
     }
-    auto advanced = false;
+    bool wakeWaiters = false;
     {
         std::lock_guard lock{commitMu};
         uint64_t current = committedSeq.load(std::memory_order_relaxed);
@@ -59,7 +59,8 @@ void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = fal
                 }
             }
             committedSeq.store(current, std::memory_order_release);
-            advanced = true;
+            wakeWaiters = atomicPutWaiters != 0 ||
+                opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE;
         }
         else {
             ensureCompletedSeqRing();
@@ -72,9 +73,7 @@ void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = fal
         }
 
     }
-    if (advanced && opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE) {
-        commitCv.notify_all();
-    }
+    if (wakeWaiters) { commitCv.notify_all(); }
     notifyFlushResolution();
 }
 
@@ -84,6 +83,20 @@ void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = fal
 
 [[noreturn]] static void throwSequenceFailure() {
     throw std::runtime_error("AkkEngine: write outcome is uncertain; close and reopen for recovery");
+}
+
+void waitForAtomicPutVisibility(uint64_t target) {
+    if (committedSeq.load(std::memory_order_acquire) >= target) { return; }
+    std::unique_lock lock{commitMu};
+    ++atomicPutWaiters;
+    commitCv.wait(lock, [this, target] {
+        return committedSeq.load(std::memory_order_acquire) >= target || sequenceFailed() || closed.load(std::memory_order_acquire);
+    });
+    --atomicPutWaiters;
+    if (sequenceFailed()) { throwSequenceFailure(); }
+    if (committedSeq.load(std::memory_order_relaxed) < target) {
+        throw std::runtime_error("AkkEngine: engine closed before atomic put publication");
+    }
 }
 
 void waitForKeySequenceReadVisibility() const {
@@ -180,10 +193,7 @@ void ensureCompletedSeqRing() { if (completedSeqRing.empty()) { completedSeqRing
 
 void throwIfBackgroundFailed() const {
     if (sequenceFailed()) { throwSequenceFailure(); }
-    {
-        std::lock_guard lock{transactionFailureMu};
-        if (transactionFailure) { std::rethrow_exception(transactionFailure); }
-    }
+    throwIfTransactionFailed();
     if (walWriter) { walWriter->throwIfFailed(); }
     if (sstManager) { sstManager->throwIfBackgroundFailed(); }
 }
@@ -319,6 +329,7 @@ void endOperation() noexcept {
         lifecycleCv.wait(lock, [this]() { return !closing; });
         return false;
     }
+    if (pointReadGate) { pointReadGate->stop(); }
     lifecycleState.fetch_or(LIFECYCLE_CLOSED, std::memory_order_acq_rel);
     closed.store(true, std::memory_order_release);
     closing = true;

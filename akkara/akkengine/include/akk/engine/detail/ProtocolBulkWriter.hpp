@@ -22,10 +22,14 @@ namespace akkaradb::engine {
             std::span<const uint8_t> value;
         };
 
-        // Internal adapter for existing non-transactional Cluster/API batch protocols.
+        // Internal adapter for non-transactional Cluster/API batches and PackedTable inserts.
         class AKDB_API ProtocolBulkWriter {
             public:
                 static void put(AkkEngine& engine, std::span<const BulkPutEntry> entries);
+                [[nodiscard]] static bool supportsAtomicPut(const AkkEngine& engine) noexcept;
+                // The caller coordinates overlapping keys. The first entry can
+                // use Blob storage. The group returns after its sequence is visible.
+                static void putAtomic(AkkEngine& engine, std::span<const BulkPutEntry> entries);
         };
     }
 }

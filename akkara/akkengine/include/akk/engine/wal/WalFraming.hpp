@@ -19,6 +19,9 @@
 #include "akkaradb/Export.hpp"
 
 namespace akkaradb::engine::wal {
+    // A staged record for a locally reserved sequence, which recovery must
+    // retire even when its commit marker never reached the WAL.
+    static constexpr uint16_t WAL_FLAG_ATOMIC_PUT = 0x0800;
     static constexpr uint16_t WAL_FLAG_ROLLBACK = 0x1000; // Mutation source is ROLLBACK_NODE; not a MemHdr16 flag.
     static constexpr uint16_t WAL_FLAG_REQUEST_APPLICATION = 0x2000;
     static constexpr size_t WAL_REQUEST_METADATA_SIZE = 56; // nonce, expiry, mutation fingerprint

@@ -1,4 +1,5 @@
 #include "TestErrorHandlers.hpp"
+#include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/memtable/ARTMemTable.hpp"
 #include "akk/engine/memtable/WormholeMemTable.hpp"
 #include "akk/engine/memtable/BPTreeMemTable.hpp"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -55,6 +57,49 @@ namespace {
     }
 
     #include "detail/sst_memtable_review_regressions.inc"
+
+    void testCloseWaitsForPointRead() {
+        using namespace akkaradb::engine;
+        auto gate = std::make_shared<MemoryReadGate>();
+        AkkEngineOptions options;
+        options.components.blobEnabled = false;
+        options.components.clusterEnabled = false;
+        options.components.sstEnabled = false;
+        options.components.walEnabled = false;
+        options.components.manifestEnabled = false;
+        options.components.versionLogEnabled = false;
+        options.runtime.forceFlushOnClose = false;
+        options.memtable.shardCount = 1;
+        options.memtable.backendFactory = [gate] { return std::make_unique<DelayedReadBackend>(gate); };
+        auto engine = AkkEngine::open(options);
+        engine->put(bytes("key"), bytes("value"));
+
+        std::exception_ptr readFailure, closeFailure;
+        std::atomic<bool> closeFinished{false};
+        std::jthread reader, closer;
+        struct ReleaseOnExit {
+            MemoryReadGate& gate;
+            ~ReleaseOnExit() { gate.release.store(true); }
+        } release{*gate};
+        reader = std::jthread([&] {
+            try { (void)engine->get(bytes("key")); }
+            catch (...) { readFailure = std::current_exception(); }
+        });
+        waitFor([&] { return gate->entered.load(); });
+        closer = std::jthread([&] {
+            try { engine->close(); }
+            catch (...) { closeFailure = std::current_exception(); }
+            closeFinished.store(true);
+        });
+        waitFor([&] { return engine->stats().memtable.shardCount == 0; });
+        require(!closeFinished.load() && !gate->destroyed.load(), "close did not wait for an admitted point read");
+        gate->release.store(true);
+        reader.join();
+        closer.join();
+        if (readFailure) { std::rethrow_exception(readFailure); }
+        if (closeFailure) { std::rethrow_exception(closeFailure); }
+        require(gate->destroyed.load() && !gate->timedOut.load(), "point-read shutdown did not drain cleanly");
+    }
 
     void testRetentionAndFlush(const fs::path& root, int backend, bool streaming) {
         std::atomic<uint64_t> frontier{1};
@@ -163,6 +208,7 @@ int main() {
         fs::remove_all(root);
         testOwnedRecordSstLookup(root / "owned-record");
         testReadSurvivesMemoryCompaction();
+        testCloseWaitsForPointRead();
         testFlushCallbackSelection();
         for (int backend = 0; backend < 4; ++backend) {
             for (const bool sequenceOrdered : {false, true}) {

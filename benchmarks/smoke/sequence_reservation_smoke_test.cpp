@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -176,6 +177,7 @@ namespace {
         bool afterPut{};
         uint64_t seq{};
         std::atomic<const void*> lastBackend{};
+        std::atomic<uint64_t> lastApplied{};
 
         void pause() {
             std::unique_lock lock{mutex};
@@ -205,6 +207,7 @@ namespace {
                 gate_.lastBackend.store(this, std::memory_order_relaxed);
                 if (seq == gate_.seq && !gate_.afterPut) { fault(); }
                 auto result = table_.put(key, value, seq, flags, fp, mini);
+                gate_.lastApplied.store(seq, std::memory_order_release);
                 if (seq == gate_.seq && gate_.afterPut) { fault(); }
                 return result;
             }
@@ -226,6 +229,61 @@ namespace {
                 if (gate_.fail) { throw std::runtime_error("injected MemTable failure"); }
             }
     };
+
+    void verifyAtomicPutPublication() {
+        using akkaradb::engine::detail::BulkPutEntry;
+        using akkaradb::engine::detail::ProtocolBulkWriter;
+        WriteGate gate;
+        gate.seq = 17;
+        gate.afterPut = true;
+        auto options = memoryOptions(true);
+        options.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+        auto engine = AkkEngine::open(options);
+        engine->put(first, value);
+        const auto* firstShard = gate.lastBackend.load();
+        std::array<uint8_t, 2> other{};
+        for (uint8_t i = 1; i < 16; ++i) {
+            const std::array<uint8_t, 2> key{'x', i};
+            engine->put(key, value);
+            if (gate.lastBackend.load() != firstShard) { other = key; }
+        }
+        require(other[0] != 0, "parallel test keys must be on different shards");
+        const std::array<uint8_t, 1> changed{'y'};
+        const std::array group{
+            BulkPutEntry{first, changed},
+            BulkPutEntry{failed, changed},
+            BulkPutEntry{unused, changed}
+        };
+        const std::array<std::span<const uint8_t>, 3> keys{first, failed, unused};
+        auto early = std::async(std::launch::async, [&] { ProtocolBulkWriter::putAtomic(*engine, group); });
+        std::future<void> late;
+        try {
+            gate.waitUntilEntered();
+            late = std::async(std::launch::async, [&] {
+                const BulkPutEntry entry{other, changed};
+                ProtocolBulkWriter::putAtomic(*engine, std::span{&entry, 1});
+            });
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            while (gate.lastApplied.load(std::memory_order_acquire) < 18 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            require(gate.lastApplied.load() == 18, "atomic groups on independent shards could not apply in parallel");
+            require(late.wait_for(0ms) == std::future_status::timeout, "later group returned before publication");
+            const auto before = engine->getBatch(keys);
+            require(before[0].found && before[0].value[0] == value[0] && !before[1].found && !before[2].found,
+                    "read observed a partially applied atomic group");
+        }
+        catch (...) {
+            gate.release();
+            throw;
+        }
+        gate.release();
+        early.get();
+        late.get();
+        for (const auto& result : engine->getBatch(keys)) {
+            require(result.found && result.value[0] == changed[0], "committed group is missing a record");
+        }
+    }
 
     void verifyOutOfOrder() {
         const TempDir dir;
@@ -400,6 +458,7 @@ int main() {
         verifyBatchAndVersionLog(false);
         verifyBatchAndVersionLog(true);
         verifyExternalizedSizeValidation();
+        verifyAtomicPutPublication();
         verifyOutOfOrder();
         verifyParallelBlobWrites();
         verifyFailStop(false);

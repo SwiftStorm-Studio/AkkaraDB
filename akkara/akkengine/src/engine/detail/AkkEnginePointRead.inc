@@ -9,29 +9,42 @@
 
 // akkengine/src/engine/detail/AkkEnginePointRead.inc
 // Included inside AkkEngine::Impl by AkkEngineImpl.hpp.
+enum class PointReadCounting { NONE, OUTCOME, TOTAL_AND_OUTCOME };
+
 struct StoredPointRead {
-    std::optional<memtable::MemTable::PinnedRecord> memory;
+    memtable::MemTable::PointReadGuard memoryGuard;
+    std::optional<RecordView> memory;
     std::optional<sst::SSTRecord> disk;
+    memtable::MemTable::PointReadCounters* counters = nullptr;
 
     [[nodiscard]] explicit operator bool() const noexcept { return memory.has_value() || disk.has_value(); }
     [[nodiscard]] RecordView view() const noexcept {
-        if (memory) { return memory->view; }
+        if (memory) { return *memory; }
         return {disk->key.data(), static_cast<uint16_t>(disk->key.size()), disk->value.data(),
             static_cast<uint16_t>(disk->value.size()), disk->seq, disk->flags, disk->keyFp64, disk->miniKey};
+    }
+
+    void countOutcome(bool found) const noexcept {
+        auto& counter = found ? (disk ? counters->sstHit : counters->memtableHit) : counters->miss;
+        counter.fetch_add(1, std::memory_order_relaxed);
     }
 };
 
 struct StoredReadSnapshot {
+    blob::BlobManager::ReadPin blobPin;
     memtable::MemTable::ReadSnapshot memory;
     sst::SSTManager::ReadSnapshot disk;
 };
 
-[[nodiscard]] StoredReadSnapshot captureStoredReadSnapshot() const {
+[[nodiscard]] StoredReadSnapshot captureStoredReadSnapshot(
+    std::span<const std::span<const uint8_t>> keys, std::span<memtable::MemTable::PointReadShard> routes) const {
     StoredReadSnapshot result;
-    result.memory = memtable->readSnapshot([&] {
+    if (blobManager) { result.blobPin = blobManager->pinReads(); }
+    const auto captureSequence = [&] {
         if (sstManager) { result.disk = sstManager->readSnapshot(); }
         return snapshotSeq();
-    });
+    };
+    result.memory = routes.empty() ? memtable->readSnapshot(captureSequence) : memtable->readPointSnapshot(keys, routes, captureSequence);
     return result;
 }
 
@@ -58,30 +71,39 @@ struct StoredRangeRead {
 [[nodiscard]] StoredPointRead readStoredPoint(
     std::span<const uint8_t> key,
     std::optional<uint64_t> requestedSnapshot = std::nullopt,
-    const StoredReadSnapshot* snapshot = nullptr
-) const {
+    const StoredReadSnapshot* snapshot = nullptr,
+    PointReadCounting counting = PointReadCounting::NONE,
+    const memtable::MemTable::PointReadShard* route = nullptr
+) {
     StoredPointRead result;
-    sst::SSTManager::ReadSnapshot disk;
+    const auto shard = route ? *route : memtable->pointReadShard(key);
+    if (counting != PointReadCounting::NONE) {
+        result.counters = opts.components.clusterEnabled ? &clusterPointReads : shard.counters;
+        if (counting == PointReadCounting::TOTAL_AND_OUTCOME) {
+            result.counters->total.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    sst::SSTManager::ReadSnapshot localDisk;
+    const auto& disk = snapshot ? snapshot->disk : localDisk;
     uint64_t seq;
     if (snapshot) {
-        disk = snapshot->disk;
         seq = snapshot->memory.snapshotSeq();
-        result.memory = snapshot->memory.getPinned(key);
+        result.memory = opts.components.clusterEnabled ? snapshot->memory.getBorrowed(key) : snapshot->memory.getBorrowedOnShard(key, shard.index);
     }
     else {
         // Capture both sources and the sequence before a lookup can
         // pause. Owning memory sources closes the flush/unpublish
         // gap; the SST snapshot retains pre-compaction versions.
-        result.memory = memtable->getPinnedWithSnapshot(key, [&] {
-            if (sstManager) { disk = sstManager->readSnapshot(); }
-            seq = requestedSnapshot.value_or(snapshotSeq());
-            return seq;
-        });
+        result.memoryGuard = memtable->borrowPointRead(shard.index);
+        if (sstManager) { localDisk = sstManager->readSnapshot(); }
+        seq = requestedSnapshot.value_or(snapshotSeq());
+        RecordView view;
+        if (result.memoryGuard.get(key, seq, &view)) { result.memory = view; }
     }
-    if (!result.memory || disk.maxSequence() > result.memory->view.seq()) {
+    if (!result.memory || disk.maxSequence() > result.memory->seq()) {
         result.disk = disk.get(key, seq);
     }
-    if (result.memory && result.disk && result.memory->view.seq() >= result.disk->seq) { result.disk.reset(); }
+    if (result.memory && result.disk && result.memory->seq() >= result.disk->seq) { result.disk.reset(); }
     if (result.disk) { result.memory.reset(); }
     return result;
 }
@@ -107,16 +129,15 @@ void promoteStoredPoint(const StoredPointRead& record) {
     if (!requestedSnapshot.has_value()) { waitForKeySequenceReadVisibility(); }
     auto transactionRead = distributedReadAdmission(key, {}, true);
     auto blobReadPin = blobManager ? blobManager->pinReads() : blob::BlobManager::ReadPin{};
-    if (countStats) { getsTotal.fetch_add(1, std::memory_order_relaxed); }
-    const auto record = readStoredPoint(key, requestedSnapshot, snapshot);
+    const auto record = readStoredPoint(key, requestedSnapshot, snapshot,
+        countStats ? PointReadCounting::TOTAL_AND_OUTCOME : PointReadCounting::OUTCOME);
     if (record && !record.view().isTombstone()) {
         promoteStoredPoint(record);
         const auto view = record.view();
         auto value = resolveValue(view.flags(), view.value());
-        if (value) { (record.disk ? getsSstHit : getsMemtableHit).fetch_add(1, std::memory_order_relaxed); }
-        else { getsMiss.fetch_add(1, std::memory_order_relaxed); }
+        record.countOutcome(value.has_value());
         return value;
     }
-    getsMiss.fetch_add(1, std::memory_order_relaxed);
+    record.countOutcome(false);
     return std::nullopt;
 }

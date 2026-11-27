@@ -95,6 +95,7 @@ namespace akkaradb::engine {
         // A scan can hold an operation open while the client is no longer reading.
         closeStep([&] { if (apiServer) { apiServer->close(); } });
         waitForOperations();
+        if (pointReadGate) { pointReadGate->drain(); }
         {
             std::lock_guard lock{commitMu};
             if (!closeFailure) { closeFailure = sequenceFenceWriteFailure; }
@@ -121,13 +122,8 @@ namespace akkaradb::engine {
         closeStep(
             [&] {
                 std::lock_guard lock{writeMu};
-                bool failed = false;
-                {
-                    std::lock_guard failureLock{transactionFailureMu};
-                    failed = static_cast<bool>(transactionFailure);
-                }
                 // Durable Raft install intent may still name this staging file.
-                resetReplicaSnapshotStagingLocked((failed || sequenceFailed()) && clusterConfig.usesDataConsensus());
+                resetReplicaSnapshotStagingLocked((hasTransactionFailure() || sequenceFailed()) && clusterConfig.usesDataConsensus());
             }
         );
         closeStep([&] { if (localRequestApplications) { localRequestApplications->close(); } });

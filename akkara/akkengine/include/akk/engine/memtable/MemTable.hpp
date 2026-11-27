@@ -12,6 +12,7 @@
 
 #include "akkaradb/Export.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,8 @@
 #include "akk/core/record/MemHdr16.hpp"
 #include "akk/core/record/RecordView.hpp"
 #include "akk/engine/memtable/IMemTable.hpp"
+
+namespace akkaradb::engine { class AkkEngine; }
 
 namespace akkaradb::engine::memtable {
     enum class MemTableFlushMode : uint8_t {
@@ -162,6 +165,10 @@ namespace akkaradb::engine::memtable {
 
                 private:
                     friend class Impl;
+                    friend class akkaradb::engine::AkkEngine;
+                    [[nodiscard]] std::optional<PinnedRecord> getPinnedOnShard(std::span<const uint8_t> key, uint32_t shard) const;
+                    [[nodiscard]] std::optional<RecordView> getBorrowed(std::span<const uint8_t> key) const;
+                    [[nodiscard]] std::optional<RecordView> getBorrowedOnShard(std::span<const uint8_t> key, uint32_t shard) const;
                     uint64_t snapshotSeq_ = 0;
                     std::vector<std::shared_ptr<const ReadState>> shards_;
             };
@@ -225,6 +232,62 @@ namespace akkaradb::engine::memtable {
             [[nodiscard]] MemTableSnapshot snapshot() const noexcept;
 
         private:
+            friend class akkaradb::engine::AkkEngine;
+
+            struct PointReadStats {
+                uint64_t total = 0;
+                uint64_t memtableHit = 0;
+                uint64_t sstHit = 0;
+                uint64_t miss = 0;
+            };
+
+            struct alignas(64) PointReadCounters {
+                std::atomic<uint64_t> total{0};
+                std::atomic<uint64_t> memtableHit{0};
+                std::atomic<uint64_t> sstHit{0};
+                std::atomic<uint64_t> miss{0};
+
+                void accumulate(PointReadStats& stats) const noexcept {
+                    stats.total += total.load(std::memory_order_relaxed);
+                    stats.memtableHit += memtableHit.load(std::memory_order_relaxed);
+                    stats.sstHit += sstHit.load(std::memory_order_relaxed);
+                    stats.miss += miss.load(std::memory_order_relaxed);
+                }
+            };
+
+            struct PointReadShard {
+                uint32_t index = 0;
+                PointReadCounters* counters = nullptr;
+            };
+
+            // Thread-bound lease for synchronous reads. Longer-lived views keep
+            // using PinnedRecord or ReadSnapshot.
+            class PointReadGuard {
+                public:
+                    PointReadGuard() = default;
+                    ~PointReadGuard();
+                    PointReadGuard(PointReadGuard&&) noexcept;
+                    PointReadGuard& operator=(PointReadGuard&&) noexcept;
+                    [[nodiscard]] bool get(std::span<const uint8_t> key, uint64_t seq, RecordView* out) const;
+
+                private:
+                    friend class Impl;
+                    void reset() noexcept;
+                    const Impl* owner_ = nullptr;
+                    uint32_t shard_ = 0;
+                    const ReadState* source_ = nullptr;
+                    void* hazard_ = nullptr;
+                    std::shared_ptr<const ReadState> fallback_;
+            };
+
+            [[nodiscard]] PointReadShard pointReadShard(std::span<const uint8_t> key) const noexcept;
+            [[nodiscard]] uint32_t pointReadShardCount() const noexcept;
+            [[nodiscard]] ReadSnapshot readPointSnapshot(
+                std::span<const std::span<const uint8_t>> keys, std::span<PointReadShard> routes,
+                const std::function<uint64_t()>& snapshotSeqProvider) const;
+            [[nodiscard]] PointReadGuard borrowPointRead(uint32_t shard) const noexcept;
+            [[nodiscard]] MemTableSnapshot snapshot(PointReadStats& readStats) const noexcept;
+
             MemTable(const Options& options, std::function<uint64_t()> retentionVisibilitySeq);
             std::shared_ptr<Impl> impl_;
     };

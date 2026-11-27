@@ -15,33 +15,33 @@ void requireOwnsWriteBatch(std::span<const BatchPutEntry> entries) const { for (
     std::span<const uint8_t> key,
     std::vector<uint8_t>& out,
     bool countStats,
-    std::optional<uint64_t> requestedSnapshot = std::nullopt,
-    const StoredReadSnapshot* snapshot = nullptr
+    const StoredReadSnapshot* snapshot = nullptr,
+    const memtable::MemTable::PointReadShard* route = nullptr
 ) {
     if (usesPartitionRaft()) {
         auto* child = localPartition(key);
-        return child && child->impl_->getIntoInternal(key, out, countStats, requestedSnapshot, snapshot);
+        return child && child->impl_->getIntoInternal(key, out, countStats);
     }
     throwIfBackgroundFailed();
-    if (!requestedSnapshot.has_value()) { waitForKeySequenceReadVisibility(); }
-    if (blobManager) {
-        auto value = getValueInternal(key, countStats, requestedSnapshot, snapshot);
-        if (!value) { return false; }
-        out = std::move(*value);
-        return true;
-    }
-
+    if (!snapshot) { waitForKeySequenceReadVisibility(); }
     auto transactionRead = distributedReadAdmission(key, {}, true);
-    if (countStats) { getsTotal.fetch_add(1, std::memory_order_relaxed); }
-    const auto record = readStoredPoint(key, requestedSnapshot, snapshot);
+    auto blobReadPin = !snapshot && blobManager ? blobManager->pinReads() : blob::BlobManager::ReadPin{};
+    const auto record = readStoredPoint(key, std::nullopt, snapshot,
+        countStats ? PointReadCounting::TOTAL_AND_OUTCOME : PointReadCounting::OUTCOME, route);
     if (record && !record.view().isTombstone()) {
         promoteStoredPoint(record);
-        const auto value = record.view().value();
-        out.assign_range(value);
-        (record.disk ? getsSstHit : getsMemtableHit).fetch_add(1, std::memory_order_relaxed);
+        const auto view = record.view();
+        if ((view.flags() & MemHdr16::FLAG_BLOB) != 0) {
+            auto value = resolveValue(view.flags(), view.value());
+            if (!value) { record.countOutcome(false); return false; }
+            out = std::move(*value);
+        } else {
+            out.assign_range(view.value());
+        }
+        record.countOutcome(true);
         return true;
     }
-    getsMiss.fetch_add(1, std::memory_order_relaxed);
+    record.countOutcome(false);
     return false;
 }
 
@@ -62,15 +62,15 @@ void requireOwnsWriteBatch(std::span<const BatchPutEntry> entries) const { for (
     }
 
     auto transactionRead = distributedReadAdmission(key, {}, true);
-    if (countStats) { getsTotal.fetch_add(1, std::memory_order_relaxed); }
-    const auto record = readStoredPoint(key);
+    const auto record = readStoredPoint(key, std::nullopt, nullptr,
+        countStats ? PointReadCounting::TOTAL_AND_OUTCOME : PointReadCounting::OUTCOME);
     if (record && !record.view().isTombstone()) {
         promoteStoredPoint(record);
         out = copySpanToArena(record.view().value(), arena);
-        (record.disk ? getsSstHit : getsMemtableHit).fetch_add(1, std::memory_order_relaxed);
+        record.countOutcome(true);
         return true;
     }
-    getsMiss.fetch_add(1, std::memory_order_relaxed);
+    record.countOutcome(false);
     return false;
 }
 

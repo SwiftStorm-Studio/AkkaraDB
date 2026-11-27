@@ -289,6 +289,7 @@ namespace akkaradb::engine::wal {
         std::unordered_map<uint64_t, std::unordered_map<std::string, size_t>> snapshotKeyPositions;
         std::unordered_map<uint64_t, uint64_t> committedSnapshotCounts;
         uint64_t appliedMaxSeq = 0;
+        uint64_t maxAtomicPutSeq = 0;
         const auto replayEntry = [&memtable](const WalRecoveredEntry& entry) {
             const uint8_t flags = static_cast<uint8_t>(entry.flags & 0xffu);
             if ((flags & core::MemHdr16::FLAG_TOMBSTONE) != 0) {
@@ -350,6 +351,7 @@ namespace akkaradb::engine::wal {
         WalRecoveryResult result = recover(options, [&](const WalRecoveredEntry& entry) {
             if ((entry.flags & WAL_FLAG_SNAPSHOT_COMMIT) != 0) { return; }
             if ((entry.flags & WAL_FLAG_SNAPSHOT_RECORD) != 0) {
+                if ((entry.flags & WAL_FLAG_ATOMIC_PUT) != 0) { maxAtomicPutSeq = std::max(maxAtomicPutSeq, entry.seq); }
                 if (!committedSnapshotCounts.contains(entry.seq)) { return; }
                 auto& positions = snapshotKeyPositions.at(entry.seq);
                 const std::string key{reinterpret_cast<const char*>(entry.key.data()), entry.key.size()};
@@ -358,7 +360,8 @@ namespace akkaradb::engine::wal {
             replayEntry(entry);
             appliedMaxSeq = std::max(appliedMaxSeq, entry.seq);
         });
-        if (appliedMaxSeq > 0) { memtable.advanceSeq(appliedMaxSeq); }
+        const auto allocationFrontier = std::max(appliedMaxSeq, maxAtomicPutSeq);
+        if (allocationFrontier > 0) { memtable.advanceSeq(allocationFrontier); }
         return result;
     }
 } // namespace akkaradb::engine::wal

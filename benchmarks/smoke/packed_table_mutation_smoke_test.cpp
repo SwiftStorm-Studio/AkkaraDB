@@ -11,11 +11,22 @@
 #include "akkaradb/AkkaraDB.hpp"
 
 #include <array>
+#include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 struct Parent {
     uint64_t id;
@@ -49,6 +60,113 @@ AKKARADB_ENTITY(MixedChild, id, parent, code)
 AKKARADB_ENTITY(SharedKeyChild, id, group)
 
 namespace {
+    void testParallelInserts() {
+        constexpr uint64_t workers = 8, perWorker = 256;
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        std::barrier start{static_cast<std::ptrdiff_t>(workers)};
+        std::vector<std::future<void>> tasks;
+        for (uint64_t n = 0; n < workers; ++n) {
+            tasks.push_back(std::async(std::launch::async, [&, n] {
+                auto table = db->table<&Parent::id>("parallel_insert");
+                start.arrive_and_wait();
+                table.put({0, n});
+                for (uint64_t i = 0; i < perWorker; ++i) {
+                    const uint64_t key = 1 + n * perWorker + i;
+                    table.put({key, key * 2});
+                }
+            }));
+        }
+        for (auto& task : tasks) { task.get(); }
+        auto table = db->table<&Parent::id>("parallel_insert");
+        std::unordered_set<akkaradb::RowId> rowIds;
+        for (uint64_t key = 0; key <= workers * perWorker; ++key) {
+            const auto row = table.get(key);
+            const auto rowId = table.rowIdOf(key);
+            AKK_TEST_CHECK(row && row->id == key && (key == 0 ? row->code < workers : row->code == key * 2));
+            AKK_TEST_CHECK(rowId && rowIds.insert(*rowId).second && table.primaryKeyOf(*rowId) == key);
+        }
+    }
+
+    namespace fs = std::filesystem;
+
+    void crashDuringInsert(const fs::path& dir, const char* point) {
+        auto db = akkaradb::AkkaraDB::open(dir);
+        auto table = db->table<&Parent::id>("crash_insert");
+        table.indexed<&Parent::code>();
+#ifdef _WIN32
+        AKK_TEST_CHECK(_putenv_s("AKKARADB_TEST_CRASH_POINT", point) == 0);
+#else
+        AKK_TEST_CHECK(setenv("AKKARADB_TEST_CRASH_POINT", point, 1) == 0);
+#endif
+        table.put({2, 22});
+        std::quick_exit(87);
+    }
+
+    void testAtomicInsertRecovery(const fs::path& executable) {
+        const auto root = fs::temp_directory_path() / ("akkaradb-packed-publication-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        for (const std::string point : {"packed.insert.before_wal_commit", "packed.insert.after_wal_commit", "packed.insert.after_apply_record"}) {
+            const auto dir = root / point;
+            akkaradb::RowId reserved = 0;
+            uint64_t lastSeedSequence = 0;
+            {
+                auto db = akkaradb::AkkaraDB::open(dir);
+                auto table = db->table<&Parent::id>("crash_insert");
+                table.indexed<&Parent::code>();
+                table.put({1, 11});
+                std::array<uint8_t, 8> counterKey{};
+                akkaradb::detail::writeLe64(akkaradb::detail::fnv1a64("crash_insert:sys:nextrow"), counterKey.data());
+                const auto upperBound = db->engine().get(counterKey);
+                AKK_TEST_CHECK(upperBound.has_value());
+                reserved = akkaradb::binpack::BinPack::decode<akkaradb::RowId>(*upperBound);
+                lastSeedSequence = db->engine().stats().currentSeq;
+            }
+            const std::string command = "\"" + executable.string() + "\" --crash-insert \"" + dir.string() + "\" " + point;
+#ifdef _WIN32
+            AKK_TEST_CHECK(std::system(("\"" + command + "\"").c_str()) == 86);
+#else
+            const int code = std::system(command.c_str());
+            AKK_TEST_CHECK(WIFEXITED(code) && WEXITSTATUS(code) == 86);
+#endif
+            auto db = akkaradb::AkkaraDB::open(dir);
+            AKK_TEST_CHECK(db->engine().stats().currentSeq == lastSeedSequence + 2);
+            auto table = db->table<&Parent::id>("crash_insert");
+            table.indexed<&Parent::code>();
+            const bool committed = point != "packed.insert.before_wal_commit";
+            AKK_TEST_CHECK(table.get(2).has_value() == committed);
+            AKK_TEST_CHECK(table.rowIdOf(2) == (committed ? std::optional{reserved} : std::nullopt));
+            AKK_TEST_CHECK(table.primaryKeyOf(reserved) == (committed ? std::optional<uint64_t>{2} : std::nullopt));
+            AKK_TEST_CHECK(table.findBy<&Parent::code>(22).has_value() == committed);
+            table.put({3, 33});
+            AKK_TEST_CHECK(table.rowIdOf(3) > reserved);
+        }
+        fs::remove_all(root);
+    }
+
+    void testAtomicInsertWithBlob() {
+        akkaradb::AkkaraDB::Options options;
+        options.dataDir = fs::temp_directory_path() / ("akkaradb-packed-publication-blob-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        options.overrides.blobThresholdBytes = 128;
+        const std::string payload(8'192, 'a');
+        akkaradb::RowId id;
+        {
+            auto db = akkaradb::AkkaraDB::open(options);
+            auto table = db->table<&Child::id>("group_blob");
+            table.put({10, 0, 0, payload});
+            id = table.rowIdOf(10).value();
+            AKK_TEST_CHECK(db->engine().stats().blobPutsTotal == 1);
+            db->engine().forceFlush();
+        }
+        {
+            auto db = akkaradb::AkkaraDB::open(options);
+            auto table = db->table<&Child::id>("group_blob");
+            const auto recovered = table.getByRowId(id);
+            AKK_TEST_CHECK(recovered && recovered->id == 10 && recovered->name == payload && table.rowIdOf(10) == id);
+        }
+        fs::remove_all(options.dataDir);
+    }
+
     template <typename F>
     void expectRejected(F&& fn) {
         bool rejected = false;
@@ -321,8 +439,12 @@ namespace {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
     akkaradb::test::installMsvcTestErrorHandlers();
+    if (argc == 4 && std::string_view{argv[1]} == "--crash-insert") { crashDuringInsert(argv[2], argv[3]); }
+    testParallelInserts();
+    testAtomicInsertRecovery(fs::absolute(argv[0]));
+    testAtomicInsertWithBlob();
     testPutUpdatesOnlyChangedIndexes();
     testPutKeepsAndRepairsRowIdMapping();
     testUpdateHookCanReenterTable();

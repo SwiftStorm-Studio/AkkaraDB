@@ -280,6 +280,7 @@ public:
     akkaradb::core::ArenaGenerator<RecordView> iterator(akkaradb::core::ByteView start,
         akkaradb::core::ByteView end, uint64_t seq) const override { return backend_.iterator(start, end, seq); }
     akkaradb::core::ArenaGenerator<RecordView> flushIterator() const override { return backend_.flushIterator(); }
+    void retainAllVersions() override { backend_.retainAllVersions(); }
     void useSequenceOrder() override { backend_.useSequenceOrder(); }
     void freeze() override { backend_.freeze(); }
     size_t sizeBytes() const override { return backend_.sizeBytes(); }

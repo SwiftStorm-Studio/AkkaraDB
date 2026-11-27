@@ -382,6 +382,7 @@ void AkkEngine::Transaction::end() {
     auto& engine = *state.engine;
     std::unique_lock admission{engine.mutationEpochMu};
     std::unique_lock visibility{engine.transactionVisibilityMu};
+    std::optional<AkkEngine::Impl::PointReadGate::CommitGuard> pointVisibility;
     std::optional<AkkEngine::Impl::SequenceReservation> reservation;
     bool decided = false;
     uint64_t base = 0, seq = 0;
@@ -389,6 +390,7 @@ void AkkEngine::Transaction::end() {
         state.check(); state.validate();
         if (state.writes.empty()) { state.finish(); return; }
         engine.applyWriteBackpressure();
+        pointVisibility.emplace(engine.pointReadGate.get());
         const auto count = state.writes.size();
         if (engine.memtable->lastSeq() > UINT64_MAX - count) { throw std::overflow_error("AkkEngine: transaction sequence exhausted"); }
         reservation.emplace(engine, count);
@@ -437,7 +439,7 @@ void AkkEngine::Transaction::end() {
     } catch (...) {
         const auto failure = std::current_exception();
         if (decided) {
-            { std::lock_guard lock{engine.transactionFailureMu}; engine.transactionFailure = failure; }
+            engine.recordTransactionFailure(failure, /*replaceExisting=*/true);
             state.finish(); throw TransactionOutcomeUnknown("AkkEngine: transaction commit outcome requires closing and reopening the engine");
         }
         engine.transactionJournalPending.store(!engine.transactionJournals.empty(), std::memory_order_release);

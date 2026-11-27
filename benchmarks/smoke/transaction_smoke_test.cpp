@@ -97,10 +97,27 @@ static void testAtomicReaders() {
     { auto tx = engine->begin(); tx.put(bytes("left"), bytes("0")); tx.put(bytes("right"), bytes("0")); tx.end(); }
     const std::string left = "left", right = "right";
     const std::array<std::span<const uint8_t>, 2> keys{bytes(left), bytes(right)};
-    std::atomic<bool> stop = false, torn = false; std::string firstTorn;
-    std::thread reader([&] { while (!stop.load()) { const auto values = engine->getBatch(keys); if (values[0].value != values[1].value && !torn.exchange(true)) { firstTorn = std::string(values[0].value.begin(), values[0].value.end()) + "/" + std::string(values[1].value.begin(), values[1].value.end()); } } });
+    std::atomic<bool> torn = false;
+    std::atomic<uint64_t> reads{0};
+    std::array<std::jthread, 4> readers;
+    for (auto& reader : readers) {
+        reader = std::jthread([&](std::stop_token stop) {
+            std::vector<AkkEngine::BatchGetResult> values;
+            while (!stop.stop_requested()) {
+                engine->getBatchInto(keys, values);
+                if (values.size() != keys.size() || !values[0].found || !values[1].found || values[0].value != values[1].value) {
+                    torn.store(true);
+                }
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (reads.load(std::memory_order_relaxed) == 0) { std::this_thread::yield(); }
     for (int i = 1; i <= 100; ++i) { auto tx = engine->begin(); const auto value = std::to_string(i); tx.put(bytes("left"), bytes(value)); tx.put(bytes("right"), bytes(value)); tx.end(); }
-    stop = true; reader.join(); if (torn.load()) { throw std::runtime_error("getBatch observed partial transaction: " + firstTorn); } engine->close();
+    for (auto& reader : readers) { reader.request_stop(); }
+    for (auto& reader : readers) { reader.join(); }
+    require(!torn.load(), "getBatchInto observed a partial transaction");
+    engine->close();
 }
 static void testCloseWaitsForCommit() {
     for (int repeat = 0; repeat < 8; ++repeat) {
@@ -144,6 +161,15 @@ static void testPersistentSemantics(const fs::path& dir) {
     engine->put(bytes("a"), bytes("old-a-value")); engine->put(bytes("b"), bytes("old-b-value"));
     auto snapshot = engine->begin({TransactionIsolation::SNAPSHOT_ISOLATION});
     engine->put(bytes("a"), bytes("later-a-value")); engine->forceFlush();
+    {
+        const std::string a = "a", b = "b";
+        const std::array keys{bytes(a), bytes(b)};
+        const auto rows = engine->getBatch(keys);
+        require(rows.size() == keys.size() && rows[0].found && rows[1].found &&
+                std::ranges::equal(rows[0].value, bytes("later-a-value")) &&
+                std::ranges::equal(rows[1].value, bytes("old-b-value")),
+                "batch did not retain externalized values across flush");
+    }
     auto worker = std::async(std::launch::async, [tx = std::move(snapshot)]() mutable {
         require(text(tx.get(bytes("a"))) == "old-a-value", "Blob snapshot did not survive thread handoff and flush"); tx.end();
     }); worker.get();

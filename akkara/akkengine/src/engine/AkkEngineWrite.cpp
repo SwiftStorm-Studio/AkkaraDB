@@ -15,6 +15,78 @@ namespace akkaradb::engine {
         engine.applyProtocolBulk(entries);
     }
 
+    bool detail::ProtocolBulkWriter::supportsAtomicPut(const AkkEngine& engine) noexcept { return engine.supportsAtomicPut(); }
+
+    void detail::ProtocolBulkWriter::putAtomic(AkkEngine& engine, std::span<const BulkPutEntry> entries) {
+        engine.applyAtomicPut(entries);
+    }
+
+    bool AkkEngine::Impl::supportsAtomicPut() const noexcept {
+        return !opts.components.clusterEnabled && !opts.components.versionLogEnabled &&
+            opts.runtime.writeVisibility == AkkEngineOptions::WriteVisibilityMode::COMMIT_ORDER &&
+            (opts.components.walEnabled
+                ? opts.runtime.recoverWal && opts.wal.syncPolicy != wal::WalSyncPolicy::NEVER
+                : !opts.components.sstEnabled && !opts.components.blobEnabled);
+    }
+
+    void AkkEngine::Impl::applyAtomicPut(std::span<const detail::BulkPutEntry> entries) {
+        OperationGuard operation{*this};
+        if (!supportsAtomicPut()) { throw std::logic_error("AkkEngine: atomic put group is unavailable for these storage options"); }
+        if (entries.empty()) { return; }
+        // A group has one sequence. Only its first value (the primary row) can
+        // consume that sequence as a Blob ID.
+        validatePutRecord(entries.front().key.size(), entries.front().value.size());
+        for (const auto& [key, value] : entries.subspan(1)) { validateStoredRecord(key.size(), value.size()); }
+        for (size_t i = 1; i < entries.size(); ++i) {
+            for (size_t j = 0; j < i; ++j) {
+                if (std::ranges::equal(entries[i].key, entries[j].key)) {
+                    throw std::invalid_argument("AkkEngine: duplicate key in atomic put group");
+                }
+            }
+        }
+        std::shared_lock epochLock{mutationEpochMu};
+        applyWriteBackpressure();
+        SequenceReservation reservation{*this, 1};
+        const auto seq = reservation.current();
+        if (seq == abortWriteTestSeq) { throw std::runtime_error("AkkEngine: injected write abort before storage"); }
+        uint8_t firstFlags = MemHdr16::FLAG_NORMAL;
+        auto firstValue = entries.front().value;
+        std::vector<uint8_t> externalized;
+        if (externalizesValue(firstValue.size())) {
+            externalized = externalizeReserved(reservation, firstValue, firstFlags);
+            firstValue = externalized;
+        }
+        if (walWriter) {
+            reservation.beginRangeEffects();
+            if (entries.size() == 1) {
+                walWriter->append(entries.front().key, firstValue, seq, firstFlags, 0, wal::WalAppendAck::SYNCED);
+            } else {
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    const auto value = i == 0 ? firstValue : entries[i].value;
+                    const auto flags = i == 0 ? firstFlags : MemHdr16::FLAG_NORMAL;
+                    walWriter->append(entries[i].key, value, seq,
+                        flags | wal::WAL_FLAG_SNAPSHOT_RECORD | wal::WAL_FLAG_ATOMIC_PUT, 0, wal::WalAppendAck::SYNCED);
+                }
+                crashAtTestPoint("packed.insert.before_wal_commit");
+                appendSnapshotWalCommit(seq, entries.size(), computeKeyFp64(entries.front().key));
+                crashAtTestPoint("packed.insert.after_wal_commit");
+            }
+        }
+        reservation.beginRangeEffects();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto value = i == 0 ? firstValue : entries[i].value;
+            const auto flags = i == 0 ? firstFlags : MemHdr16::FLAG_NORMAL;
+            memtable->put(entries[i].key, value, seq, flags);
+            noteTransactionMutation(entries[i].key);
+            if (walWriter && entries.size() > 1) { crashAtTestPoint("packed.insert.after_apply_record"); }
+        }
+        putsTotal.fetch_add(entries.size(), std::memory_order_relaxed);
+        if ((firstFlags & MemHdr16::FLAG_BLOB) != 0) { blobPutsTotal.fetch_add(1, std::memory_order_relaxed); }
+        reservation.commit(false);
+        epochLock.unlock();
+        waitForAtomicPutVisibility(seq);
+    }
+
     void AkkEngine::Impl::put(std::span<const uint8_t> key, std::span<const uint8_t> value) {
         OperationGuard operation{*this};
         if (clusterRuntime && opts.cluster.runtime.requests.enabled) {

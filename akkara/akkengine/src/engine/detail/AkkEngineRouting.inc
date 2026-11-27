@@ -86,14 +86,14 @@ void requireClusterDisabledOperation(std::string_view operation) const {
             opts.cluster.runtime.readMode != cluster::ClusterReadMode::OWNER_ONLY
         )) {
             if (countStats) {
-                getsTotal.fetch_add(1, std::memory_order_relaxed);
-                if (!forwarded->found) { getsMiss.fetch_add(1, std::memory_order_relaxed); }
+                clusterPointReads.total.fetch_add(1, std::memory_order_relaxed);
+                if (!forwarded->found) { clusterPointReads.miss.fetch_add(1, std::memory_order_relaxed); }
             }
             if (!forwarded->found) { return std::nullopt; }
             return std::move(forwarded->value);
         }
     }
-    if (countStats) { getsTotal.fetch_add(1, std::memory_order_relaxed); }
+    if (countStats) { clusterPointReads.total.fetch_add(1, std::memory_order_relaxed); }
     if (clusterReplicationMode == cluster::ReplicationMode::STRIPE) {
         if (opts.cluster.runtime.readMode == cluster::ClusterReadMode::OWNER_ONLY && !clusterRuntime->ownsWriteKey(key)) {
             throw std::runtime_error("AkkEngine: cluster owner read failed");
@@ -108,19 +108,19 @@ void requireClusterDisabledOperation(std::string_view operation) const {
             else if (response.status != cluster::ReadStatus::NOT_FOUND) { throw std::runtime_error("AkkEngine: cluster owner read failed"); }
         }
         if (!value) {
-            if (countStats) { getsMiss.fetch_add(1, std::memory_order_relaxed); }
+            if (countStats) { clusterPointReads.miss.fetch_add(1, std::memory_order_relaxed); }
             return std::nullopt;
         }
-        if (countStats) { getsMemtableHit.fetch_add(1, std::memory_order_relaxed); }
+        if (countStats) { clusterPointReads.memtableHit.fetch_add(1, std::memory_order_relaxed); }
         return value;
     }
     const auto response = clusterRuntime->readKey(key, 0);
     if (response.status == cluster::ReadStatus::NOT_FOUND) {
-        if (countStats) { getsMiss.fetch_add(1, std::memory_order_relaxed); }
+        if (countStats) { clusterPointReads.miss.fetch_add(1, std::memory_order_relaxed); }
         return std::nullopt;
     }
     if (response.status != cluster::ReadStatus::FOUND) { throw std::runtime_error("AkkEngine: cluster owner read failed"); }
-    if (countStats) { getsMemtableHit.fetch_add(1, std::memory_order_relaxed); }
+    if (countStats) { clusterPointReads.memtableHit.fetch_add(1, std::memory_order_relaxed); }
     return response.value;
 }
 

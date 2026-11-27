@@ -14,6 +14,14 @@ void put(const Entity& entity) {
     resetTempBuffers();
     Entity workingEntity = entity;
     const PK& pk = entity.*PrimaryKeyPtr;
+    // Hooks and foreign-key actions can re-enter another row or table.
+    const bool grouped = canGroupRowInsert();
+    std::unique_lock<std::mutex> rowLock;
+    if (grouped) {
+        makePkKey(pk, pkKeyBuffer_);
+        const auto stripe = computeKeyFp64(pkKeyBuffer_) & (detail::PackedTableWriters::stripeCount - 1);
+        rowLock = std::unique_lock{writers_->stripes[stripe]};
+    }
     const auto existingRowId = rowIdOf(pk);
     makePkKey(pk, pkKeyBuffer_);
     std::vector<uint8_t> pkKeyCopy{pkKeyBuffer_.begin(), pkKeyBuffer_.end()};
@@ -44,6 +52,12 @@ void put(const Entity& entity) {
     valueBuffer_.clear();
     valueBuffer_.reserve(binpack::BinPack::estimateSize(workingEntity));
     binpack::BinPack::encodeInto(workingEntity, valueBuffer_);
+
+    if (grouped && !existingRowId && !oldEntity) {
+        putNewRowAtomically(workingEntity, pkKeyCopy);
+        sealImmutableFields(workingEntity);
+        return;
+    }
 
     const auto indexChanges = oldEntity ? collectIndexChanges(*oldEntity, workingEntity, pkKeyCopy) : std::vector<IndexChange>{};
     for (const auto& change : indexChanges) {

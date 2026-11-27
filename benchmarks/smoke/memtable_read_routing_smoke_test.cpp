@@ -96,24 +96,29 @@ namespace {
         require(callbacks == count + 1, "sequence provider called an unexpected number of times");
         const auto absent = keyFor(count + 1);
         MemTable::RecordView record;
+        require(table->get(keys[0], count, &record), "expected a record before the miss");
         require(!table->get(absent, count, &record) && !table->getPinned(absent, count) && !snapshot.getPinned(absent), "absent key falsely found");
+        checkRecord(record, keys[0], values[0], 1);
         Bytes copied;
         require(!table->getInto(absent, count, copied) && !table->contains(absent, count), "absent key lost tri-state result");
         const Bytes updated{0xa5};
         table->put(keys[0], updated, count + 1);
         table->remove(keys[1], count + 2);
-        const auto latest = table->getPinned(keys[0], count + 2);
-        require(latest.has_value(), "update missed");
-        checkRecord(latest->view, keys[0], updated, count + 1);
-        const auto tombstone = table->getPinned(keys[1], count + 2);
-        require(tombstone && tombstone->view.isTombstone(), "tombstone missed");
-        require(table->getInto(keys[1], count + 2, copied) == false && table->contains(keys[1], count + 2) == false, "tombstone lost tri-state result");
-        const auto oldValue = snapshot.getPinned(keys[0]), oldRemoved = snapshot.getPinned(keys[1]);
-        require(oldValue && oldRemoved, "snapshot lost an updated or removed key");
-        checkRecord(oldValue->view, keys[0], values[0], 1);
-        checkRecord(oldRemoved->view, keys[1], values[1], 2);
-        table->forceFlush();
-        table->drainFlushes();
+        {
+            const auto tombstone = table->getPinned(keys[1], count + 2);
+            require(tombstone && tombstone->view.isTombstone(), "tombstone missed");
+            require(table->getInto(keys[1], count + 2, copied) == false && table->contains(keys[1], count + 2) == false, "tombstone lost tri-state result");
+            const auto oldValue = snapshot.getPinned(keys[0]), oldRemoved = snapshot.getPinned(keys[1]);
+            require(oldValue && oldRemoved, "snapshot lost an updated or removed key");
+            checkRecord(oldValue->view, keys[0], values[0], 1);
+            checkRecord(oldRemoved->view, keys[1], values[1], 2);
+        }
+        const auto latest = table->getPinnedWithSnapshot(keys[0], [&] {
+            table->forceFlush();
+            table->drainFlushes();
+            return count + 2;
+        });
+        require(latest && latest->lifetime, "point read lost its generation across flush");
         require(flushed.load() >= count, "flush sink did not receive all keys");
         require(!table->getPinned(keys[0], count + 2), "flushed generation still published");
         table.reset();
@@ -122,6 +127,8 @@ namespace {
             require(saved.has_value(), "snapshot lost a flushed generation after coordinator destruction");
             checkRecord(saved->view, keys[i], values[i], i + 1);
         }
+        snapshot = {};
+        checkRecord(latest->view, keys[0], updated, count + 1);
     }
 }
 

@@ -68,6 +68,102 @@ class OperationGuard {
         bool active_{false};
 };
 
+class PointReadGate {
+    private:
+        enum class Phase : uint8_t { OPEN, COMMITTING, CLOSED };
+        struct alignas(64) Stripe { std::atomic<uint32_t> readers{0}; };
+        static constexpr size_t stripeCount = 64;
+
+    public:
+        [[nodiscard]] std::atomic<uint32_t>& enter() {
+            static std::atomic<size_t> nextStripe{0};
+            thread_local const auto stripe = nextStripe.fetch_add(1, std::memory_order_relaxed) % stripeCount;
+            auto& readers = stripes_[stripe].readers;
+            for (;;) {
+                const auto phase = phase_.load(std::memory_order_seq_cst);
+                if (phase == Phase::CLOSED) { throw std::runtime_error("AkkEngine: engine is closed"); }
+                if (phase == Phase::COMMITTING) { phase_.wait(phase, std::memory_order_acquire); continue; }
+                readers.fetch_add(1, std::memory_order_seq_cst);
+                // The second check orders admission with a commit's transition
+                // and its scan of the outstanding reader counts.
+                if (phase_.load(std::memory_order_seq_cst) == Phase::OPEN) { return readers; }
+                leave(readers);
+            }
+        }
+
+        void leave(std::atomic<uint32_t>& readers) noexcept {
+            if (readers.fetch_sub(1, std::memory_order_seq_cst) == 1 && phase_.load(std::memory_order_seq_cst) != Phase::OPEN) {
+                readers.notify_all();
+            }
+        }
+
+        void stop() noexcept {
+            phase_.store(Phase::CLOSED, std::memory_order_seq_cst);
+            phase_.notify_all();
+        }
+
+        void drain() noexcept {
+            for (auto& stripe : stripes_) {
+                auto count = stripe.readers.load(std::memory_order_seq_cst);
+                while (count != 0) {
+                    stripe.readers.wait(count, std::memory_order_acquire);
+                    count = stripe.readers.load(std::memory_order_seq_cst);
+                }
+            }
+        }
+
+        class CommitGuard {
+            public:
+                // Local commits already hold exclusive transaction visibility.
+                explicit CommitGuard(PointReadGate* gate) noexcept : gate_{gate} {
+                    if (!gate_) { return; }
+                    auto open = Phase::OPEN;
+                    // An admitted transaction may finish while close is draining.
+                    gate_->phase_.compare_exchange_strong(open, Phase::COMMITTING, std::memory_order_seq_cst);
+                    gate_->drain();
+                }
+                ~CommitGuard() {
+                    if (!gate_) { return; }
+                    auto committing = Phase::COMMITTING;
+                    if (gate_->phase_.compare_exchange_strong(committing, Phase::OPEN, std::memory_order_seq_cst)) {
+                        gate_->phase_.notify_all();
+                    }
+                }
+                CommitGuard(const CommitGuard&) = delete;
+                CommitGuard& operator=(const CommitGuard&) = delete;
+            private:
+                PointReadGate* gate_;
+        };
+
+    private:
+        std::atomic<Phase> phase_{Phase::OPEN};
+        std::array<Stripe, stripeCount> stripes_;
+};
+
+class PointReadAdmission {
+    public:
+        explicit PointReadAdmission(Impl& owner) : gate_{owner.pointReadGate.get()} {
+            if (gate_) {
+                readers_ = &gate_->enter();
+            } else {
+                operation_.emplace(owner);
+            }
+        }
+
+        ~PointReadAdmission() { if (readers_) { gate_->leave(*readers_); } }
+
+        void lockClusterVisibility(Impl& owner, bool mustRoute) {
+            // The destination of a routed read acquires visibility after ReadIndex.
+            if (operation_ && !mustRoute) { visibility_ = std::shared_lock{owner.transactionVisibilityMu}; }
+        }
+
+    private:
+        PointReadGate* gate_;
+        std::atomic<uint32_t>* readers_ = nullptr;
+        std::optional<OperationGuard> operation_;
+        std::shared_lock<std::shared_mutex> visibility_;
+};
+
 explicit Impl(AkkEngineOptions optionsIn)
     : opts{std::move(optionsIn)},
       writeBackpressureEnabled{opts.runtime.backpressure.maxMemtableImmutableTables != 0 || opts.runtime.backpressure.maxSstL0Files != 0},
@@ -84,7 +180,10 @@ explicit Impl(AkkEngineOptions optionsIn)
           (opts.components.blobEnabled || opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE)
               ? std::make_unique<std::array<std::mutex, KEY_WRITE_STRIPES>>()
               : nullptr
-      } { if (opts.components.clusterEnabled) { cluster::detail::ensureNodeResourceBudget(opts.cluster.runtime); } }
+      },
+      pointReadGate{opts.components.clusterEnabled ? nullptr : std::make_unique<PointReadGate>()} {
+    if (opts.components.clusterEnabled) { cluster::detail::ensureNodeResourceBudget(opts.cluster.runtime); }
+}
 
 static constexpr size_t KEY_WRITE_STRIPES = 256;
 
@@ -149,6 +248,7 @@ uint64_t sstCheckpointSeq = 0;
 std::mutex partitionSnapshotMu;
 mutable std::shared_mutex mutationEpochMu;
 std::unique_ptr<std::array<std::mutex, KEY_WRITE_STRIPES>> keyWriteStripes;
+const std::unique_ptr<PointReadGate> pointReadGate;
 mutable std::shared_mutex storageMu;
 mutable std::mutex lifecycleMu;
 std::condition_variable lifecycleCv;
@@ -159,10 +259,7 @@ std::atomic<uint64_t> lifecycleState{0};
 bool closing{false};
 std::atomic<uint64_t> putsTotal{0};
 std::atomic<uint64_t> removesTotal{0};
-std::atomic<uint64_t> getsTotal{0};
-std::atomic<uint64_t> getsMemtableHit{0};
-std::atomic<uint64_t> getsSstHit{0};
-std::atomic<uint64_t> getsMiss{0};
+memtable::MemTable::PointReadCounters clusterPointReads;
 std::atomic<uint64_t> existsTotal{0};
 std::atomic<uint64_t> scansTotal{0};
 std::atomic<uint64_t> blobPutsTotal{0};
@@ -179,6 +276,7 @@ const uint64_t abortWriteTestSeq = testAbortWriteSequence();
 // Writers hold writeMu; peer handshakes sample the stored cut atomically.
 std::atomic<uint64_t> replicationStorageSeq{0};
 mutable std::mutex commitMu;
+size_t atomicPutWaiters = 0; // Protected by commitMu.
 std::exception_ptr sequenceFenceWriteFailure;
 mutable std::condition_variable commitCv;
 std::vector<uint64_t> completedSeqRing;

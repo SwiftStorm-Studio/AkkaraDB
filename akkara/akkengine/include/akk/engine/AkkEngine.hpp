@@ -432,6 +432,10 @@ namespace akkaradb::engine {
             [[nodiscard]] std::optional<std::vector<uint8_t>> get(std::span<const uint8_t> key) const;
             // Returns all results from one visibility snapshot captured when the call begins.
             [[nodiscard]] std::vector<BatchGetResult> getBatch(std::span<const std::span<const uint8_t>> keys) const;
+            // Uses getBatch's visibility rules and writes one result per input key in order.
+            // Reuses local inline value buffers when capacity permits. Misses clear the value.
+            // Keys must not alias out. An exception can leave out partially updated.
+            void getBatchInto(std::span<const std::span<const uint8_t>> keys, std::vector<BatchGetResult>& out) const;
             [[nodiscard]] bool exists(std::span<const uint8_t> key) const;
             [[nodiscard]] bool getInto(std::span<const uint8_t> key, std::vector<uint8_t>& out) const;
             [[nodiscard]] bool getIntoArena(std::span<const uint8_t> key, core::BufferArena& arena, std::span<const uint8_t>& out) const;
@@ -520,6 +524,8 @@ namespace akkaradb::engine {
             friend class detail::ProtocolBulkWriter;
             friend struct server::detail::ApiEngineAccess;
             void applyProtocolBulk(std::span<const detail::BulkPutEntry> entries);
+            [[nodiscard]] bool supportsAtomicPut() const noexcept;
+            void applyAtomicPut(std::span<const detail::BulkPutEntry> entries);
             AkkEngine();
 
             class Impl;

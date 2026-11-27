@@ -15,6 +15,7 @@
 #include "binpack/detail/MemberPtrTraits.hpp"
 #include "detail/Hash.hpp"
 #include "akk/engine/AkkEngine.hpp"
+#include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akk/core/buffer/BufferArena.hpp"
 #include "akk/core/record/KeyFingerprint.hpp"
 
@@ -29,6 +30,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -42,6 +44,15 @@
 #include <vector>
 
 namespace akkaradb {
+    namespace detail {
+        struct PackedTableWriters {
+            static constexpr size_t stripeCount = 256;
+            std::array<std::mutex, stripeCount> stripes;
+            std::mutex rowIdMutex;
+            RowId nextUnreserved = 0;
+        };
+    }
+
     #define AKKARADB_QUERYABLE_FIELD(Type, Field) ::akkaradb::query::Column<&Type::Field> Field{};
     #define AKKARADB_DETAIL_EMPTY()
     #define AKKARADB_DETAIL_DEFER(Id) Id AKKARADB_DETAIL_EMPTY()
@@ -324,6 +335,8 @@ namespace akkaradb {
     std::array<uint8_t, 8> pkToRowIdPrefix_{};
     std::array<uint8_t, 8> rowIdToPkPrefix_{};
     std::array<uint8_t, 8> nextRowIdKey_{};
+    std::shared_ptr<detail::PackedTableWriters> writers_;
+    bool atomicPutSupported_ = false;
     std::vector<IndexDef> indexes_;
     std::vector<PrefixIndexDef> prefixIndexes_;
     std::vector<RefFieldDef> refFields_;

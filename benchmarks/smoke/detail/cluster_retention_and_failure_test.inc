@@ -76,27 +76,37 @@ void testRaftDurabilityFailure() {
     runtime->runtime->close();
 }
 
-std::shared_ptr<std::atomic<unsigned>> nativeFailureAttempts;
+struct NativeFailureProbe {
+    std::atomic<unsigned> attempts{0};
+    std::atomic<bool> published{false};
+};
+std::shared_ptr<NativeFailureProbe> nativeFailureProbe;
 void testNativeApplyFailureRejectsReads(bool snapshotFailure) {
     using akkaradb::engine::AkkEngine;
     std::fprintf(stderr, "[native failure] snapshot=%u\n", snapshotFailure);
-    nativeFailureAttempts = std::make_shared<std::atomic<unsigned>>(0);
+    const auto probe = std::make_shared<NativeFailureProbe>();
+    nativeFailureProbe = probe;
     AKK_CLUSTER_CHECK(registerClusterRuntimeFactory([](std::filesystem::path dir, ClusterConfig config, uint64_t id,
         ClusterEngineCallbacks callbacks, ClusterRuntimeOptions options) -> std::unique_ptr<IClusterRuntime> {
         if (id == 3) {
-            callbacks.apply = [attempts = nativeFailureAttempts, apply = std::move(callbacks.apply)](
+            const auto state = nativeFailureProbe;
+            callbacks.fatalFailure = [state, publish = std::move(callbacks.fatalFailure)](const std::exception_ptr& failure) {
+                publish(failure);
+                state->published.store(true, std::memory_order_release);
+            };
+            callbacks.apply = [state, apply = std::move(callbacks.apply)](
                 uint64_t seq, ReplOpType op, auto key, auto value, uint8_t flags, uint64_t source, uint64_t timestamp) {
                 apply(seq, op, key, value, flags, source, timestamp);
-                if (textOf(key) == "poison") { ++*attempts; throw std::runtime_error("injected partial Native application"); }
+                if (textOf(key) == "poison") { ++state->attempts; throw std::runtime_error("injected partial Native application"); }
             };
-            callbacks.finishSnapshot = [attempts = nativeFailureAttempts](uint64_t, uint64_t) {
-                ++*attempts; throw std::runtime_error("injected Native snapshot installation");
+            callbacks.finishSnapshot = [state](uint64_t, uint64_t) {
+                ++state->attempts; throw std::runtime_error("injected Native snapshot installation");
             };
         }
         return ClusterRuntime::create(std::move(dir), std::move(config), id, std::move(callbacks), std::move(options));
     }));
     auto restore = std::shared_ptr<void>{reinterpret_cast<void*>(1), [](void*) {
-        nativeFailureAttempts.reset();
+        nativeFailureProbe.reset();
         (void)registerClusterRuntimeFactory([](std::filesystem::path dir, ClusterConfig config, uint64_t id,
             ClusterEngineCallbacks callbacks, ClusterRuntimeOptions options) -> std::unique_ptr<IClusterRuntime> {
             return ClusterRuntime::create(std::move(dir), std::move(config), id, std::move(callbacks), std::move(options));
@@ -132,18 +142,24 @@ void testNativeApplyFailureRejectsReads(bool snapshotFailure) {
         AKK_CLUSTER_CHECK(waitUntil([&] { return leader->stats().cluster.snapshotIndex > 0; }));
         engines[2] = AkkEngine::open(options[2]); leader->addClusterLearner(third);
     }
-    const bool failed = waitUntil([&] { return engines[2]->stats().cluster.lastFailure == akkaradb::engine::ClusterFailureCode::RAFT_APPLY; }, std::chrono::seconds{15});
+    const bool failed = waitUntil([&] {
+        return probe->published.load(std::memory_order_acquire) &&
+            engines[2]->stats().cluster.lastFailure == akkaradb::engine::ClusterFailureCode::RAFT_APPLY;
+    }, std::chrono::seconds{15});
     if (!failed) {
         const auto observed = engines[2]->stats().cluster;
         std::fprintf(stderr, "Native failure attempts=%u role=%u health=%u failure=%u applied=%llu commit=%llu snapshot=%llu\n",
-            nativeFailureAttempts->load(), observed.role, static_cast<unsigned>(observed.health), static_cast<unsigned>(observed.lastFailure),
+            probe->attempts.load(), observed.role, static_cast<unsigned>(observed.health), static_cast<unsigned>(observed.lastFailure),
             static_cast<unsigned long long>(observed.appliedIndex), static_cast<unsigned long long>(observed.commitIndex), static_cast<unsigned long long>(observed.snapshotIndex));
     }
     AKK_CLUSTER_CHECK(failed);
+    const std::string_view message = snapshotFailure ? "injected Native snapshot installation" : "injected partial Native application";
     bool readRejected = false, writeRejected = false;
-    try { (void)engineGet(*engines[2], key); } catch (const std::runtime_error&) { readRejected = true; }
-    try { engines[2]->put(bytesOf("after-failure"), bytesOf("no")); } catch (const std::runtime_error&) { writeRejected = true; }
-    AKK_CLUSTER_CHECK(readRejected && writeRejected && *nativeFailureAttempts == 1);
+    try { (void)engineGet(*engines[2], key); } catch (const std::runtime_error& error) { readRejected = error.what() == message; }
+    try { engines[2]->put(bytesOf("after-failure"), bytesOf("no")); } catch (const std::runtime_error& error) {
+        writeRejected = error.what() == message;
+    }
+    AKK_CLUSTER_CHECK(readRejected && writeRejected && probe->attempts == 1);
     leader->put(bytesOf("healthy"), bytesOf("progress"));
     engines[2]->close(); engines[2].reset();
     (void)registerClusterRuntimeFactory([](std::filesystem::path path, ClusterConfig cfg, uint64_t id,

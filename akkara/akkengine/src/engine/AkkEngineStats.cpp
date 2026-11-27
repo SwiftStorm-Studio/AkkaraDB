@@ -29,10 +29,8 @@ namespace akkaradb::engine {
 
     out.putsTotal = putsTotal.load(std::memory_order_relaxed);
     out.removesTotal = removesTotal.load(std::memory_order_relaxed);
-    out.getsTotal = getsTotal.load(std::memory_order_relaxed);
-    out.getsMemtableHit = getsMemtableHit.load(std::memory_order_relaxed);
-    out.getsSstHit = getsSstHit.load(std::memory_order_relaxed);
-    out.getsMiss = getsMiss.load(std::memory_order_relaxed);
+    memtable::MemTable::PointReadStats pointReads;
+    clusterPointReads.accumulate(pointReads);
     out.existsTotal = existsTotal.load(std::memory_order_relaxed);
     out.scansTotal = scansTotal.load(std::memory_order_relaxed);
     out.blobPutsTotal = blobPutsTotal.load(std::memory_order_relaxed);
@@ -64,7 +62,7 @@ namespace akkaradb::engine {
     if (apiServer) { out.api = apiServer->stats(); }
 
     if (memtable) {
-        const auto snap = memtable->snapshot();
+        const auto snap = memtable->snapshot(pointReads);
         out.memtable.shardCount = snap.shardCount;
         out.memtable.thresholdBytesPerShard = snap.thresholdBytesPerShard;
         out.memtable.approxBytes = snap.approxBytes;
@@ -77,6 +75,10 @@ namespace akkaradb::engine {
         out.memtable.memorySnapshotCompactionLastFailureAtUs = snap.memorySnapshotCompactionLastFailureAtUs;
         out.memtable.memorySnapshotCompactionPending = snap.memorySnapshotCompactionPending;
     }
+    out.getsTotal = pointReads.total;
+    out.getsMemtableHit = pointReads.memtableHit;
+    out.getsSstHit = pointReads.sstHit;
+    out.getsMiss = pointReads.miss;
 
     out.wal.enabled = opts.components.walEnabled;
     if (walWriter) {

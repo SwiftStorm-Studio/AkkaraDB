@@ -292,8 +292,7 @@ namespace akkaradb::engine {
                 impl.applyReplicaRecord(seq, op, key, value, recordFlags, sourceNodeId, timestampNs);
             };
         callbacks.fatalFailure = [&impl](const std::exception_ptr& failure) {
-            std::lock_guard lock{impl.transactionFailureMu};
-            if (!impl.transactionFailure) { impl.transactionFailure = failure; }
+            impl.recordTransactionFailure(failure);
         };
         callbacks.read = [&impl](std::span<const uint8_t> key, uint64_t snapshotSeq) { return impl.readLocalForCluster(key, snapshotSeq); };
         callbacks.readLocalStorage = [&impl](std::span<const uint8_t> key, uint64_t snapshotSeq) {

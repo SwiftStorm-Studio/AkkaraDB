@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -205,11 +206,18 @@ namespace akkaradb {
                 using Table = PackedTable<PrimaryKeyPtr>;
                 Table out;
                 out.engine_ = &engine();
+                out.atomicPutSupported_ = engine::detail::ProtocolBulkWriter::supportsAtomicPut(*out.engine_);
                 out.tableName_ = std::move(name);
                 out.pkPrefix_ = Table::makeTablePrefix(out.tableName_);
                 out.pkToRowIdPrefix_ = Table::makeMetaPrefix(out.tableName_, "pk2row");
                 out.rowIdToPkPrefix_ = Table::makeMetaPrefix(out.tableName_, "row2pk");
                 out.nextRowIdKey_ = Table::makeMetaPrefix(out.tableName_, "nextrow");
+                {
+                    std::lock_guard lock{tableWritersMutex_};
+                    auto& writers = tableWriters_[out.tableName_];
+                    if (!writers) { writers = std::make_shared<detail::PackedTableWriters>(); }
+                    out.writers_ = writers;
+                }
                 return out;
             }
 
@@ -223,6 +231,8 @@ namespace akkaradb {
             #pragma warning(disable: 4251)
             #endif
             std::unique_ptr<engine::AkkEngine> engine_;
+            std::mutex tableWritersMutex_;
+            std::unordered_map<std::string, std::shared_ptr<detail::PackedTableWriters>> tableWriters_;
             #ifdef _MSC_VER
             #pragma warning(pop)
             #endif

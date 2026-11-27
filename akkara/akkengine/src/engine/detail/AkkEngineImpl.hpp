@@ -52,10 +52,12 @@ namespace akkaradb::engine {
             void put(std::span<const uint8_t> key, std::span<const uint8_t> value);
             void putHinted(std::span<const uint8_t> key, std::span<const uint8_t> value, uint64_t fp64, uint64_t miniKey);
             void applyProtocolBulk(std::span<const detail::BulkPutEntry> entries);
+            [[nodiscard]] bool supportsAtomicPut() const noexcept;
+            void applyAtomicPut(std::span<const detail::BulkPutEntry> entries);
             void remove(std::span<const uint8_t> key);
             void removeHinted(std::span<const uint8_t> key, uint64_t fp64, uint64_t miniKey);
             std::optional<std::vector<uint8_t>> get(std::span<const uint8_t> key);
-            std::vector<BatchGetResult> getBatch(std::span<const std::span<const uint8_t>> keys);
+            void getBatchInto(std::span<const std::span<const uint8_t>> keys, std::vector<BatchGetResult>& out);
             bool exists(std::span<const uint8_t> key);
             bool getInto(std::span<const uint8_t> key, std::vector<uint8_t>& out);
             bool getIntoArena(std::span<const uint8_t> key, BufferArena& arena, std::span<const uint8_t>& out);
