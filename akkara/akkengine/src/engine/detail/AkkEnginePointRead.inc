@@ -36,6 +36,13 @@ struct StoredReadSnapshot {
     sst::SSTManager::ReadSnapshot disk;
 };
 
+void getBatchIntoWithStats(
+    std::span<const std::span<const uint8_t>> keys,
+    std::vector<BatchGetResult>& out,
+    const StoredReadSnapshot& snapshot,
+    size_t shardCount
+);
+
 [[nodiscard]] StoredReadSnapshot captureStoredReadSnapshot(
     std::span<const std::span<const uint8_t>> keys, std::span<memtable::MemTable::PointReadShard> routes) const {
     StoredReadSnapshot result;
@@ -54,7 +61,8 @@ struct StoredRangeRead {
 };
 
 [[nodiscard]] StoredRangeRead captureStoredRangeRead(
-    const memtable::MemTable::KeyRange& range, bool pinWriters = false) const {
+    const memtable::MemTable::KeyRange& range, bool pinWriters = false, bool keysOnly = false
+) const {
     sst::SSTManager::ReadSnapshot disk;
     const auto captureSequence = [&] {
         if (sstManager) { disk = sstManager->readSnapshot(); }
@@ -64,7 +72,8 @@ struct StoredRangeRead {
     // backend iterator can pause while flush/compaction replaces files.
     auto memory = pinWriters ? memtable->pinnedIterator(range, captureSequence)
                              : memtable->iteratorWithSnapshot(range, captureSequence);
-    auto iterator = disk.scanIter(range.start, range.end, memory.snapshotSeq(), true);
+    auto iterator = keysOnly ? disk.scanKeys(range.start, range.end, memory.snapshotSeq())
+                             : disk.scanIter(range.start, range.end, memory.snapshotSeq(), true);
     return {std::move(memory), std::move(iterator)};
 }
 
@@ -83,25 +92,31 @@ struct StoredRangeRead {
             result.counters->total.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    sst::SSTManager::ReadSnapshot localDisk;
-    const auto& disk = snapshot ? snapshot->disk : localDisk;
-    uint64_t seq;
+    const auto readDiskIfNewer = [&](const auto& disk, uint64_t seq) {
+        if (!result.memory || disk.maxSequence() > result.memory->seq()) { result.disk = disk.get(key, seq); }
+    };
     if (snapshot) {
-        seq = snapshot->memory.snapshotSeq();
+        const auto seq = snapshot->memory.snapshotSeq();
         result.memory = opts.components.clusterEnabled ? snapshot->memory.getBorrowed(key) : snapshot->memory.getBorrowedOnShard(key, shard.index);
+        readDiskIfNewer(snapshot->disk, seq);
     }
     else {
         // Capture both sources and the sequence before a lookup can
-        // pause. Owning memory sources closes the flush/unpublish
-        // gap; the SST snapshot retains pre-compaction versions.
+        // pause. Pinning memory sources closes the flush/unpublish
+        // gap; pinning the SST catalog retains pre-compaction versions.
         result.memoryGuard = memtable->borrowPointRead(shard.index);
-        if (sstManager) { localDisk = sstManager->readSnapshot(); }
-        seq = requestedSnapshot.value_or(snapshotSeq());
-        RecordView view;
-        if (result.memoryGuard.get(key, seq, &view)) { result.memory = view; }
-    }
-    if (!result.memory || disk.maxSequence() > result.memory->seq()) {
-        result.disk = disk.get(key, seq);
+        const auto readMemory = [&](uint64_t seq) {
+            RecordView view;
+            if (result.memoryGuard.get(key, seq, &view)) { result.memory = view; }
+        };
+        if (sstManager && sstManager->hasEverPublishedFiles()) {
+            const auto disk = sstManager->borrowPointRead();
+            const auto seq = requestedSnapshot.value_or(snapshotSeq());
+            readMemory(seq);
+            readDiskIfNewer(disk, seq);
+        } else {
+            readMemory(requestedSnapshot.value_or(snapshotSeq()));
+        }
     }
     if (result.memory && result.disk && result.memory->seq() >= result.disk->seq) { result.disk.reset(); }
     if (result.disk) { result.memory.reset(); }

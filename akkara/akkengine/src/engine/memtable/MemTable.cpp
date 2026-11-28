@@ -245,10 +245,12 @@ namespace akkaradb::engine::memtable {
                         cursors_.pop_back();
                         continue;
                     }
-                    heap_.push(cursors_.size() - 1);
                 }
 
-                sameKeyIndices_.reserve(cursors_.size());
+                if (cursors_.size() > 1) {
+                    for (size_t index = 0; index < cursors_.size(); ++index) { heap_.push(index); }
+                    sameKeyIndices_.reserve(cursors_.size());
+                }
             }
 
             [[nodiscard]] bool hasNext() const noexcept { return const_cast<Impl*>(this)->fillPending(); }
@@ -316,6 +318,13 @@ namespace akkaradb::engine::memtable {
 
             [[nodiscard]] bool fillPending() {
                 if (pending_.has_value()) { return true; }
+                if (cursors_.size() == 1) {
+                    auto& cursor = cursors_.front();
+                    if (cursor.it == cursor.generator.end()) { return false; }
+                    pending_ = cursor.current;
+                    (void)advance(cursor, true);
+                    return true;
+                }
                 if (heap_.empty()) { return false; }
 
                 sameKeyIndices_.clear();
@@ -477,6 +486,7 @@ namespace akkaradb::engine::memtable {
                     }
 
                     void throwIfFailed() {
+                        if (!failed_.load(std::memory_order_acquire)) { return; }
                         std::lock_guard<std::mutex> lock{mutex_};
                         rethrowFailureLocked();
                     }
@@ -484,7 +494,10 @@ namespace akkaradb::engine::memtable {
                 private:
                     void recordFailure(std::exception_ptr failure) noexcept {
                         std::lock_guard<std::mutex> lock{mutex_};
-                        if (!failure_) { failure_ = std::move(failure); }
+                        if (!failure_) {
+                            failure_ = std::move(failure);
+                            failed_.store(true, std::memory_order_release);
+                        }
                     }
 
                     void rethrowFailureLocked() const { if (failure_) { std::rethrow_exception(failure_); } }
@@ -540,6 +553,7 @@ namespace akkaradb::engine::memtable {
                     bool running_;
                     size_t inFlight_{0};
                     std::exception_ptr failure_;
+                    std::atomic<bool> failed_{false};
                     std::vector<std::thread> workers_;
             };
 

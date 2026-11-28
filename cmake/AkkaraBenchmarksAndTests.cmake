@@ -129,6 +129,7 @@ set(AKKARADB_COMMON_TEST_TARGETS
         akkaradb_akkengine_bptree_put_benchmark|benchmarks/throughput/akkengine_bptree_put_benchmark.cpp
         akkaradb_akkengine_latency_benchmark|benchmarks/throughput/akkengine_latency_benchmark.cpp
         akkaradb_akkengine_read_scaling_benchmark|benchmarks/throughput/akkengine_read_scaling_benchmark.cpp
+        akkaradb_akkengine_range_read_benchmark|benchmarks/throughput/akkengine_range_read_benchmark.cpp
         akkaradb_latency_measurement_smoke_test|benchmarks/smoke/latency_measurement_smoke_test.cpp
         akkaradb_wal_throughput_benchmark|benchmarks/throughput/wal_throughput_benchmark.cpp
         akkaradb_sstable_throughput_benchmark|benchmarks/throughput/sstable_throughput_benchmark.cpp
@@ -553,6 +554,11 @@ if (AKKARADB_BUILD_TESTS)
     add_test(NAME akkaradb_sst_close_flush_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --sst-close-flush)
     add_test(NAME akkaradb_sst_promotion_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --sst-promotion)
     add_test(NAME akkaradb_sst_memtable_frontier_test COMMAND $<TARGET_FILE:akkaradb_engine_recovery_smoke_test> --sst-memtable-frontier)
+    # The aggregate test and these subcommands reuse fixed recovery fixture paths.
+    set_tests_properties(
+        akkaradb_engine_recovery_smoke_test akkaradb_vlog_wal_recovery_test akkaradb_blob_sequence_recovery_test
+        akkaradb_sst_close_flush_test akkaradb_sst_promotion_test akkaradb_sst_memtable_frontier_test
+        PROPERTIES RESOURCE_LOCK akkaradb_engine_recovery_fixtures)
     set_tests_properties(akkaradb_sst_close_flush_test akkaradb_sst_promotion_test akkaradb_sst_memtable_frontier_test
         PROPERTIES TIMEOUT 30 LABELS "sst;concurrency;regression")
     set_tests_properties(akkaradb_sst_memtable_safety_smoke_test PROPERTIES TIMEOUT 30 LABELS "sst;memtable;regression")

@@ -262,10 +262,13 @@ namespace akkaradb::engine::wal {
 
             class ShardWriter {
                 public:
-                    ShardWriter(fs::path walDir, WalOptions options, uint16_t shardId, uint64_t firstSegmentId)
+                    ShardWriter(
+                        fs::path walDir, WalOptions options, uint16_t shardId, uint64_t firstSegmentId, std::atomic<bool>& anyAsyncShardFailed
+                    )
                         : walDir_{std::move(walDir)},
                           options_{std::move(options)},
                           shardId_{shardId},
+                          anyAsyncShardFailed_{anyAsyncShardFailed},
                           injectedWriteFailureAfterEntries_{resolveInjectedWriteFailureAfterEntries()},
                           segmentBytes_{resolveTestSegmentBytes()},
                           running_{options_.execution == WalExecutionMode::ASYNC} {
@@ -357,32 +360,9 @@ namespace akkaradb::engine::wal {
                         syncsExecuted_.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    void pruneUntil(uint64_t checkpointSeq) {
-                        forceSync();
-                        std::vector<fs::path> removable;
-
-                        {
-                            std::lock_guard fileLock{fileMutex_};
-                            for (const auto& entry : fs::directory_iterator(walDir_)) {
-                                if (!entry.is_regular_file() || entry.path().extension() != ".akwal" || entry.path() == path_) { continue; }
-
-                                std::ifstream file(entry.path(), std::ios::binary);
-                                if (!file) { continue; }
-                                uint8_t hdrBuf[WalSegmentHeader::SIZE]{};
-                                if (!readExact(file, hdrBuf, WalSegmentHeader::SIZE)) { continue; }
-                                const WalSegmentHeader hdr = WalSegmentHeader::deserialize(hdrBuf);
-                                if (!hdr.verifyMagic() || !hdr.verifyVersion() || !hdr.verifyChecksum() || hdr.shardId != shardId_) {
-                                    continue;
-                                }
-
-                                const SegmentScanResult scan = scanSegmentSequences(entry.path());
-                                if (scan.validHeader && scan.lastSeq != 0 && scan.lastSeq <= checkpointSeq) {
-                                    removable.push_back(entry.path());
-                                }
-                            }
-                        }
-
-                        for (const auto& path : removable) { detail::retireCheckpoint(path); fs::remove(path); }
+                    [[nodiscard]] fs::path activeSegmentPath() {
+                        std::lock_guard lock{fileMutex_};
+                        return path_;
                     }
 
                     void close() {
@@ -422,7 +402,7 @@ namespace akkaradb::engine::wal {
                             0,
                             0,
                             0,
-                            !hasAsyncError()
+                            true
                         };
                         if (options_.execution == WalExecutionMode::ASYNC) {
                             std::lock_guard lock{queueMutex_};
@@ -634,6 +614,8 @@ namespace akkaradb::engine::wal {
                                 inFlight_ = false;
                                 inFlightBytes_ = 0;
                                 asyncFailures_.fetch_add(1, std::memory_order_relaxed);
+                                asyncFailed_.store(true, std::memory_order_release);
+                                anyAsyncShardFailed_.store(true, std::memory_order_release);
                             }
                             for (const PendingEntry& entry : failed) {
                                 if (entry.ack) {
@@ -655,18 +637,15 @@ namespace akkaradb::engine::wal {
                     }
 
                     void checkAsyncError() const {
+                        if (!asyncFailed_.load(std::memory_order_acquire)) { return; }
                         std::lock_guard lock{queueMutex_};
                         if (asyncError_) { std::rethrow_exception(asyncError_); }
-                    }
-
-                    [[nodiscard]] bool hasAsyncError() const noexcept {
-                        std::lock_guard lock{queueMutex_};
-                        return asyncError_ != nullptr;
                     }
 
                     fs::path walDir_;
                     WalOptions options_;
                     uint16_t shardId_ = 0;
+                    std::atomic<bool>& anyAsyncShardFailed_;
                     uint64_t segmentId_ = 0;
                     fs::path path_;
                     FILE* file_ = nullptr;
@@ -687,6 +666,7 @@ namespace akkaradb::engine::wal {
                     bool inFlight_ = false;
                     uint64_t inFlightBytes_ = 0;
                     std::exception_ptr asyncError_;
+                    std::atomic<bool> asyncFailed_{false};
                     std::thread thread_;
 
                     std::atomic<uint64_t> entriesWritten_{0};
@@ -712,7 +692,7 @@ namespace akkaradb::engine::wal {
                 const uint64_t firstSegmentId = detail::prepareGeneration(walDir_, options_.shardCount);
                 shards_.reserve(options_.shardCount);
                 for (uint16_t i = 0; i < options_.shardCount; ++i) {
-                    shards_.push_back(std::make_unique<ShardWriter>(walDir_, options_, i, firstSegmentId));
+                    shards_.push_back(std::make_unique<ShardWriter>(walDir_, options_, i, firstSegmentId, anyAsyncShardFailed_));
                 }
             }
 
@@ -737,27 +717,37 @@ namespace akkaradb::engine::wal {
             void forceSync() { for (const auto& shard : shards_) { shard->forceSync(); } }
 
             void pruneUntil(uint64_t checkpointSeq) {
-                for (const auto& shard : shards_) { shard->pruneUntil(checkpointSeq); }
-                // Shrinking the layout leaves closed shards with no current writer.
+                const std::lock_guard pruneLock{pruneMutex_};
+                std::vector<fs::path> files;
                 for (const auto& entry : fs::directory_iterator(walDir_)) {
-                    if (!entry.is_regular_file() || entry.path().extension() != ".akwal") { continue; }
-                    std::array<uint8_t, WalSegmentHeader::SIZE> bytes{};
-                    std::ifstream input{entry.path(), std::ios::binary};
-                    if (!readExact(input, bytes.data(), bytes.size())) { continue; }
-                    const auto header = WalSegmentHeader::deserialize(bytes.data());
-                    if (!header.verifyMagic() || !header.verifyVersion() || !header.verifyChecksum() || header.shardId < options_.shardCount) { continue; }
-                    const auto scan = scanSegmentSequences(entry.path());
+                    if (entry.is_regular_file() && entry.path().extension() == ".akwal") { files.push_back(entry.path()); }
+                }
+
+                // Inventory first. Each shard opens strictly increasing segment IDs.
+                // Of the paths in this inventory, only the sampled active paths can
+                // still be written after the shard releases its file mutex.
+                std::vector<fs::path> active;
+                active.reserve(shards_.size());
+                for (const auto& shard : shards_) {
+                    shard->forceSync();
+                    active.push_back(shard->activeSegmentPath());
+                }
+                for (const auto& file : files) {
+                    if (std::ranges::find(active, file) != active.end()) { continue; }
+                    const auto scan = scanSegmentSequences(file);
                     if (scan.validHeader && scan.lastSeq != 0 && scan.lastSeq <= checkpointSeq) {
-                        input.close();
-                        detail::retireCheckpoint(entry.path());
-                        fs::remove(entry.path());
+                        detail::retireCheckpoint(file);
+                        fs::remove(file);
                     }
                 }
             }
 
             void requestClose() noexcept { for (const auto& shard : shards_) { shard->requestClose(); } }
 
-            void throwIfFailed() const { for (const auto& shard : shards_) { shard->throwIfFailed(); } }
+            void throwIfFailed() const {
+                if (!anyAsyncShardFailed_.load(std::memory_order_acquire)) { return; }
+                for (const auto& shard : shards_) { shard->throwIfFailed(); }
+            }
 
             [[nodiscard]] WalWriterSnapshot snapshot() const noexcept {
                 WalWriterSnapshot out;
@@ -786,6 +776,8 @@ namespace akkaradb::engine::wal {
 
             fs::path walDir_;
             WalOptions options_;
+            std::mutex pruneMutex_;
+            std::atomic<bool> anyAsyncShardFailed_{false};
             std::vector<std::unique_ptr<ShardWriter>> shards_;
             bool closed_ = false;
     };

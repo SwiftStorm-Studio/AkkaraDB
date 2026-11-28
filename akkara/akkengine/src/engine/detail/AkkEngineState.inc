@@ -140,6 +140,110 @@ class PointReadGate {
         std::array<Stripe, stripeCount> stripes_;
 };
 
+static constexpr size_t mutationStripeCount = 64;
+
+[[nodiscard]] static size_t mutationStripeIndex() noexcept {
+    static std::atomic<size_t> nextStripe{0};
+    thread_local const auto stripe = nextStripe.fetch_add(1, std::memory_order_relaxed) % mutationStripeCount;
+    return stripe;
+}
+
+class MutationEpochMutex {
+    private:
+        struct alignas(64) Stripe { std::shared_mutex mutex; };
+        using Stripes = std::array<Stripe, mutationStripeCount>;
+
+    public:
+        explicit MutationEpochMutex(bool striped) : stripes_{striped ? std::make_unique<Stripes>() : nullptr} {}
+
+        void lock_shared() { sharedMutex().lock_shared(); }
+        void unlock_shared() noexcept { sharedMutex().unlock_shared(); }
+
+        void lock() {
+            if (!stripes_) { single_.lock(); return; }
+            size_t acquired = 0;
+            try {
+                // Every exclusive user acquires the stripes in index order.
+                for (auto& stripe : *stripes_) {
+                    stripe.mutex.lock();
+                    ++acquired;
+                }
+            }
+            catch (...) {
+                unlockPrefix(acquired);
+                throw;
+            }
+        }
+
+        [[nodiscard]] bool try_lock() {
+            if (!stripes_) { return single_.try_lock(); }
+            size_t acquired = 0;
+            for (auto& stripe : *stripes_) {
+                if (!stripe.mutex.try_lock()) {
+                    unlockPrefix(acquired);
+                    return false;
+                }
+                ++acquired;
+            }
+            return true;
+        }
+
+        void unlock() noexcept {
+            if (stripes_) { unlockPrefix(stripes_->size()); }
+            else { single_.unlock(); }
+        }
+
+    private:
+        [[nodiscard]] std::shared_mutex& sharedMutex() noexcept {
+            return stripes_ ? (*stripes_)[mutationStripeIndex()].mutex : single_;
+        }
+
+        void unlockPrefix(size_t acquired) noexcept {
+            while (acquired != 0) { (*stripes_)[--acquired].mutex.unlock(); }
+        }
+
+        std::shared_mutex single_;
+        const std::unique_ptr<Stripes> stripes_;
+};
+
+class PointWriteGate {
+    private:
+        static constexpr uint32_t CLOSED = 1u << 31u;
+        // Admit and close on the same atomic so a closed stripe cannot acquire
+        // a new outstanding writer while shutdown is draining it.
+        struct alignas(64) Stripe { std::atomic<uint32_t> state{0}; };
+        std::array<Stripe, mutationStripeCount> stripes_;
+
+    public:
+        [[nodiscard]] std::atomic<uint32_t>& enter() {
+            auto& state = stripes_[mutationStripeIndex()].state;
+            auto active = state.load(std::memory_order_relaxed);
+            do {
+                if ((active & CLOSED) != 0) { throw std::runtime_error("AkkEngine: engine is closed"); }
+                if (active == CLOSED - 1u) { throw std::runtime_error("AkkEngine: too many in-flight operations"); }
+            } while (!state.compare_exchange_weak(active, active + 1u, std::memory_order_acq_rel, std::memory_order_relaxed));
+            return state;
+        }
+
+        static void leave(std::atomic<uint32_t>& state) noexcept {
+            if (state.fetch_sub(1u, std::memory_order_acq_rel) == CLOSED + 1u) { state.notify_all(); }
+        }
+
+        void stop() noexcept {
+            for (auto& stripe : stripes_) { stripe.state.fetch_or(CLOSED, std::memory_order_acq_rel); }
+        }
+
+        void drain() noexcept {
+            for (auto& stripe : stripes_) {
+                auto state = stripe.state.load(std::memory_order_acquire);
+                while (state != CLOSED) {
+                    stripe.state.wait(state, std::memory_order_acquire);
+                    state = stripe.state.load(std::memory_order_acquire);
+                }
+            }
+        }
+};
+
 class PointReadAdmission {
     public:
         explicit PointReadAdmission(Impl& owner) : gate_{owner.pointReadGate.get()} {
@@ -164,6 +268,29 @@ class PointReadAdmission {
         std::shared_lock<std::shared_mutex> visibility_;
 };
 
+class PointWriteAdmission {
+    public:
+        explicit PointWriteAdmission(Impl& owner) {
+            if (auto* gate = owner.pointWriteGate.get()) {
+                writer_ = &gate->enter();
+                if (owner.sequenceFailed()) {
+                    PointWriteGate::leave(*writer_);
+                    owner.throwSequenceFailure();
+                }
+            } else {
+                operation_.emplace(owner);
+            }
+        }
+
+        ~PointWriteAdmission() { if (writer_) { PointWriteGate::leave(*writer_); } }
+        PointWriteAdmission(const PointWriteAdmission&) = delete;
+        PointWriteAdmission& operator=(const PointWriteAdmission&) = delete;
+
+    private:
+        std::atomic<uint32_t>* writer_ = nullptr;
+        std::optional<OperationGuard> operation_;
+};
+
 explicit Impl(AkkEngineOptions optionsIn)
     : opts{std::move(optionsIn)},
       writeBackpressureEnabled{opts.runtime.backpressure.maxMemtableImmutableTables != 0 || opts.runtime.backpressure.maxSstL0Files != 0},
@@ -181,7 +308,8 @@ explicit Impl(AkkEngineOptions optionsIn)
               ? std::make_unique<std::array<std::mutex, KEY_WRITE_STRIPES>>()
               : nullptr
       },
-      pointReadGate{opts.components.clusterEnabled ? nullptr : std::make_unique<PointReadGate>()} {
+      pointReadGate{opts.components.clusterEnabled ? nullptr : std::make_unique<PointReadGate>()},
+      pointWriteGate{opts.components.clusterEnabled ? nullptr : std::make_unique<PointWriteGate>()} {
     if (opts.components.clusterEnabled) { cluster::detail::ensureNodeResourceBudget(opts.cluster.runtime); }
 }
 
@@ -246,7 +374,7 @@ mutable std::mutex writeMu;
 std::mutex sstCheckpointMu;
 uint64_t sstCheckpointSeq = 0;
 std::mutex partitionSnapshotMu;
-mutable std::shared_mutex mutationEpochMu;
+mutable MutationEpochMutex mutationEpochMu{!opts.components.clusterEnabled};
 std::unique_ptr<std::array<std::mutex, KEY_WRITE_STRIPES>> keyWriteStripes;
 const std::unique_ptr<PointReadGate> pointReadGate;
 mutable std::shared_mutex storageMu;
@@ -276,9 +404,14 @@ const uint64_t abortWriteTestSeq = testAbortWriteSequence();
 // Writers hold writeMu; peer handshakes sample the stored cut atomically.
 std::atomic<uint64_t> replicationStorageSeq{0};
 mutable std::mutex commitMu;
-size_t atomicPutWaiters = 0; // Protected by commitMu.
+mutable std::atomic<size_t> sequenceWaiters{0};
 std::exception_ptr sequenceFenceWriteFailure;
 mutable std::condition_variable commitCv;
+// Standalone sequences have unique owners. The ring is allocated on the first
+// out-of-order completion and the pointer remains stable for the engine lifetime.
+std::unique_ptr<std::atomic<uint64_t>[]> standaloneCompletionRingStorage;
+std::atomic<std::atomic<uint64_t>*> standaloneCompletionRing{nullptr};
+std::atomic<bool> standaloneCompletionOverflow{false};
 std::vector<uint64_t> completedSeqRing;
 std::unordered_set<uint64_t> completedSeqOverflow;
 std::atomic<uint64_t> flushResolutionEvent{0};
@@ -306,3 +439,6 @@ struct AppliedWrite {
     cluster::ReplOpType op = cluster::ReplOpType::PUT;
     uint64_t sourceNodeId = 0;
 };
+
+const std::unique_ptr<PointWriteGate> pointWriteGate;
+std::atomic<bool> pointWritesDrained{false};

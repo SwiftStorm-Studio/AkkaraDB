@@ -46,45 +46,48 @@
         uint8_t flags = 0;
     };
 
+    class StoredScanCursor {
+        public:
+            StoredScanCursor(memtable::MemTable::RangeIterator memory, sst::SSTManager::Iterator disk)
+                : memory_{std::move(memory)}, disk_{std::move(disk)} {}
+
+            // The returned spans remain valid until the next call or destruction.
+            [[nodiscard]] std::optional<StoredScanRecordView> next() {
+                for (;;) {
+                    if (advanceMemory_) { memoryRow_ = memory_.next(); }
+                    if (advanceDisk_) { diskRow_ = disk_.next(); }
+                    if (!memoryRow_ && !diskRow_) { return std::nullopt; }
+
+                    const int order = !diskRow_ ? -1 : !memoryRow_ ? 1 : compareKey(memoryRow_->key(), diskRow_->key);
+                    advanceMemory_ = order <= 0;
+                    advanceDisk_ = order >= 0;
+                    // Resolve overlapping generations before interpreting tombstones.
+                    if (order < 0 || (order == 0 && memoryRow_->seq() >= diskRow_->seq)) {
+                        if (!memoryRow_->isTombstone()) {
+                            return StoredScanRecordView{memoryRow_->key(), memoryRow_->value(), memoryRow_->flags()};
+                        }
+                    }
+                    else if (!diskRow_->isTombstone()) {
+                        return StoredScanRecordView{diskRow_->key, diskRow_->value, diskRow_->flags};
+                    }
+                }
+            }
+
+        private:
+            memtable::MemTable::RangeIterator memory_;
+            sst::SSTManager::Iterator disk_;
+            std::optional<RecordView> memoryRow_;
+            std::optional<sst::SSTRecord> diskRow_;
+            bool advanceMemory_ = true;
+            bool advanceDisk_ = true;
+    };
+
     [[nodiscard]] inline ArenaGenerator<StoredScanRecordView> storedScanGenerator(
         memtable::MemTable::RangeIterator memtableIter,
-        sst::SSTManager::Iterator sstIter,
-        std::shared_ptr<void> operationLifetime = {}
+        sst::SSTManager::Iterator sstIter
     ) {
-        // Retains a public operation guard for the lifetime of a returned scan.
-        (void)operationLifetime;
-        auto memtableCur = memtableIter.hasNext() ? memtableIter.next() : std::optional<RecordView>{};
-        auto sstCur = sstIter.hasNext() ? sstIter.next() : std::optional<sst::SSTRecord>{};
-
-        while (memtableCur || sstCur) {
-            const bool hasMt = memtableCur.has_value();
-            const bool hasSst = sstCur.has_value();
-            int cmp = 0;
-            if (hasMt && hasSst) { cmp = compareKey(memtableCur->key(), sstCur->key); }
-            else { cmp = hasMt ? -1 : 1; }
-
-            if (cmp == 0) {
-                // Frozen MemTables can overlap newer SSTs after asynchronous
-                // flush publication. Resolve versions before hiding tombstones.
-                if (memtableCur->seq() >= sstCur->seq) {
-                    if (!memtableCur->isTombstone()) { co_yield StoredScanRecordView{memtableCur->key(), memtableCur->value(), memtableCur->flags()}; }
-                }
-                else if (!sstCur->isTombstone()) { co_yield StoredScanRecordView{sstCur->key, sstCur->value, sstCur->flags}; }
-                memtableCur = memtableIter.hasNext() ? memtableIter.next() : std::optional<RecordView>{};
-                sstCur = sstIter.hasNext() ? sstIter.next() : std::optional<sst::SSTRecord>{};
-            }
-            else if (cmp < 0) {
-                const auto record = *memtableCur;
-                if (!record.isTombstone()) { co_yield StoredScanRecordView{record.key(), record.value(), record.flags()}; }
-                memtableCur = memtableIter.hasNext() ? memtableIter.next() : std::optional<RecordView>{};
-            }
-            else {
-                const auto record = std::move(*sstCur);
-                const bool tombstone = record.isTombstone();
-                if (!tombstone) { co_yield StoredScanRecordView{record.key, record.value, record.flags}; }
-                sstCur = sstIter.hasNext() ? sstIter.next() : std::optional<sst::SSTRecord>{};
-            }
-        }
+        StoredScanCursor rows{std::move(memtableIter), std::move(sstIter)};
+        while (const auto row = rows.next()) { co_yield *row; }
     }
 
     [[nodiscard]] inline ArenaGenerator<AkkEngine::ScanRecordView> scanGenerator(
@@ -98,9 +101,13 @@
         // The parameter protects even an unstarted generator. Moving it into
         // a local releases the lease at completion or exception, before the
         // caller destroys an already exhausted generator.
+        auto operation = std::move(operationLifetime);
         auto readPin = std::move(blobReadPin);
         (void)readPin;
-        for (const auto& [key, value, flags] : storedScanGenerator(std::move(memtableIter), std::move(sstIter), std::move(operationLifetime))) {
-            if (auto v = resolveScanValue(flags, value, blobManager, arena)) { co_yield AkkEngine::ScanRecordView{.key = key, .value = *v}; }
+        StoredScanCursor rows{std::move(memtableIter), std::move(sstIter)};
+        while (const auto row = rows.next()) {
+            if (auto v = resolveScanValue(row->flags, row->value, blobManager, arena)) {
+                co_yield AkkEngine::ScanRecordView{.key = row->key, .value = *v};
+            }
         }
     }

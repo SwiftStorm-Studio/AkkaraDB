@@ -173,16 +173,14 @@ namespace akkaradb::core {
 
             template <typename Factory>
             [[nodiscard]] static ArenaGenerator withArena(BufferArena& arena, Factory&& factory) {
-                struct ScopedArena {
-                    explicit ScopedArena(BufferArena* arenaPtr) noexcept
-                        : prev_{promise_type::tlsArena_} { promise_type::tlsArena_ = arenaPtr; }
+                return withAllocationArena(&arena, std::forward<Factory>(factory));
+            }
 
-                    ~ScopedArena() { promise_type::tlsArena_ = prev_; }
-                    BufferArena* prev_;
-                };
-
-                ScopedArena scoped{&arena};
-                return std::forward<Factory>(factory)();
+            // Use for generators that own only their coroutine frame, even
+            // when the caller is constructing another generator in an arena.
+            template <typename Factory>
+            [[nodiscard]] static ArenaGenerator withHeap(Factory&& factory) {
+                return withAllocationArena(nullptr, std::forward<Factory>(factory));
             }
 
             template <typename Factory>
@@ -223,6 +221,15 @@ namespace akkaradb::core {
             }
 
         private:
+            template <typename Factory>
+            [[nodiscard]] static ArenaGenerator withAllocationArena(BufferArena* arena, Factory&& factory) {
+                struct ScopedArena {
+                    BufferArena* previous;
+                    ~ScopedArena() { promise_type::tlsArena_ = previous; }
+                } scope{std::exchange(promise_type::tlsArena_, arena)};
+                return std::forward<Factory>(factory)();
+            }
+
             [[nodiscard]] static ArenaGenerator yieldAllImpl(ArenaGenerator first, ArenaGenerator second) {
                 for (auto&& value : first) { co_yield value; }
                 for (auto&& value : second) { co_yield value; }

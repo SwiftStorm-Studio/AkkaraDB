@@ -18,6 +18,7 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -230,6 +231,83 @@ namespace {
             }
     };
 
+    void verifyCloseWaitsForPointWrite() {
+        const TempDir dir;
+        auto recovery = durableOptions(dir.path, false);
+        recovery.components.sstEnabled = true;
+        recovery.runtime.forceFlushOnClose = true;
+        recovery.memtable.flushInputMode = memtable::MemTableFlushInputMode::STREAMING;
+        WriteGate gate;
+        gate.seq = 1;
+        gate.afterPut = true;
+        auto options = recovery;
+        options.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+        auto engine = AkkEngine::open(options);
+        auto writer = std::async(std::launch::async, [&] { engine->put(first, value); });
+        std::future<void> closer;
+        try {
+            gate.waitUntilEntered();
+            closer = std::async(std::launch::async, [&] { engine->close(); });
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            bool closing = false;
+            while (!closing && std::chrono::steady_clock::now() < deadline) {
+                try { (void)engine->get(later); }
+                catch (const std::runtime_error& failure) {
+                    if (std::string_view{failure.what()}.find("engine is closed") == std::string_view::npos) { throw; }
+                    closing = true;
+                }
+                std::this_thread::yield();
+            }
+            require(closing, "close did not stop accepting operations");
+            require(closer.wait_for(0ms) == std::future_status::timeout, "close did not wait for the admitted writer");
+            expectFailure([&] { engine->put(later, value); }, "engine is closed");
+            expectFailure([&] { engine->remove(first); }, "engine is closed");
+        }
+        catch (...) {
+            gate.release();
+            throw;
+        }
+        gate.release();
+        writer.get();
+        closer.get();
+        engine = AkkEngine::open(recovery);
+        require(engine->get(first).has_value() && !engine->get(later) && engine->stats().sst.fileCount != 0,
+                "admitted write must reach SST during close and survive reopening");
+    }
+
+    void verifyTransactionWaitsForPointWrite() {
+        WriteGate gate;
+        gate.seq = 2;
+        auto options = memoryOptions(true);
+        options.memtable.backendFactory = [&] { return std::make_unique<GatedMemTable>(gate); };
+        auto engine = AkkEngine::open(options);
+        // Give this thread a stripe before admitting the separate point writer.
+        engine->put(later, value);
+        auto transaction = engine->begin();
+        auto writer = std::async(std::launch::async, [&] { engine->put(first, value); });
+        std::future<void> committer;
+        std::promise<void> commitStarting;
+        auto started = commitStarting.get_future();
+        try {
+            gate.waitUntilEntered();
+            committer = std::async(std::launch::async, [tx = std::move(transaction), &commitStarting]() mutable {
+                commitStarting.set_value();
+                tx.end();
+            });
+            require(started.wait_for(3s) == std::future_status::ready, "transaction worker did not start");
+            require(committer.wait_for(100ms) == std::future_status::timeout,
+                    "exclusive mutation admission did not wait for the writer stripe");
+        }
+        catch (...) {
+            gate.release();
+            throw;
+        }
+        gate.release();
+        writer.get();
+        committer.get();
+        require(engine->get(first).has_value(), "point write was lost across transaction admission");
+    }
+
     void verifyAtomicPutPublication() {
         using akkaradb::engine::detail::BulkPutEntry;
         using akkaradb::engine::detail::ProtocolBulkWriter;
@@ -285,13 +363,13 @@ namespace {
         }
     }
 
-    void verifyOutOfOrder() {
+    void verifyOutOfOrder(bool historyEnabled) {
         const TempDir dir;
         WriteGate gate;
         gate.seq = 17;
         auto options = memoryOptions(true);
         options.paths.dataDir = dir.path;
-        options.components.versionLogEnabled = true;
+        options.components.versionLogEnabled = historyEnabled;
         options.vlog.syncMode = vlog::VLogSyncMode::ASYNC;
         options.vlog.readVisibility = vlog::VLogReadVisibilityMode::APPLIED;
         options.runtime.sequence.commitWindowSize = 64;
@@ -312,10 +390,12 @@ namespace {
             expectFailure([&] { engine->put(failed, value); }, "injected");
             for (int i = 0; i < 130; ++i) { engine->put(other, value); }
             require(engine->stats().currentSeq == 16, "out-of-order commits and aborts must wait for the gap");
-            require(engine->getAt(other, 148).has_value(), "APPLIED history must include resolved writes across the gap");
-            uint64_t latest = 0;
-            for (const auto& entry : engine->history(other)) { latest = entry.seq; }
-            require(latest == 148, "APPLIED history must preserve the out-of-order successes");
+            if (historyEnabled) {
+                require(engine->getAt(other, 148).has_value(), "APPLIED history must include resolved writes across the gap");
+                uint64_t latest = 0;
+                for (const auto& entry : engine->history(other)) { latest = entry.seq; }
+                require(latest == 148, "APPLIED history must preserve the out-of-order successes");
+            }
         }
         catch (...) {
             gate.release();
@@ -325,6 +405,34 @@ namespace {
         early.get();
         require(engine->stats().currentSeq == 148 && !engine->get(failed) && engine->get(other),
                 "resolving the gap must drain the ring and overflow");
+    }
+
+    void verifyConcurrentCompletions() {
+        auto options = memoryOptions(true);
+        options.memtable.shardCount = 64;
+        options.runtime.sequence.commitWindowSize = 64;
+        auto engine = openWithAbort(options, "513");
+        constexpr size_t workers = 8, writesPerWorker = 4096;
+        std::barrier start{static_cast<std::ptrdiff_t>(workers)};
+        std::atomic<size_t> aborted{0};
+        std::vector<std::future<void>> writers;
+        for (size_t worker = 0; worker < workers; ++worker) {
+            writers.push_back(std::async(std::launch::async, [&, worker] {
+                start.arrive_and_wait();
+                for (size_t write = 0; write < writesPerWorker; ++write) {
+                    std::array<uint8_t, 3> key{static_cast<uint8_t>(worker), static_cast<uint8_t>(write >> 8u), static_cast<uint8_t>(write)};
+                    try { engine->put(key, value); }
+                    catch (const std::runtime_error& failure) {
+                        if (std::string_view{failure.what()}.find("injected write abort") == std::string_view::npos) { throw; }
+                        ++aborted;
+                    }
+                }
+            }));
+        }
+        for (auto& writer : writers) { writer.get(); }
+        require(aborted == 1 && engine->stats().currentSeq == workers * writesPerWorker,
+                "parallel commits and abort must publish through repeated ring wraparound");
+        require(engine->count() == workers * writesPerWorker - 1, "parallel publication lost a committed record");
     }
 
     void verifyParallelBlobWrites() {
@@ -458,8 +566,12 @@ int main() {
         verifyBatchAndVersionLog(false);
         verifyBatchAndVersionLog(true);
         verifyExternalizedSizeValidation();
+        verifyCloseWaitsForPointWrite();
+        verifyTransactionWaitsForPointWrite();
         verifyAtomicPutPublication();
-        verifyOutOfOrder();
+        verifyOutOfOrder(false);
+        verifyOutOfOrder(true);
+        verifyConcurrentCompletions();
         verifyParallelBlobWrites();
         verifyFailStop(false);
         verifyFailStop(true);

@@ -246,6 +246,7 @@ namespace akkaradb::engine::sst {
             using Levels = std::vector<std::vector<Meta>>;
             Levels levels;
             uint64_t maxSeq = 0;
+            mutable std::shared_ptr<const ReadState> retiredNext;
             // Balanced interval tree over overlapping L0 ranges. Each midpoint
             // stores the index of the greatest lastKey in its subtree.
             std::vector<size_t> l0Order;
@@ -271,13 +272,13 @@ namespace akkaradb::engine::sst {
                 (void)buildRangeIndex(0, l0Order.size());
             }
 
-            [[nodiscard]] std::vector<std::shared_ptr<SSTReader>> rangeReaders(
+            [[nodiscard]] std::vector<const SSTReader*> rangeReaders(
                 std::span<const uint8_t> start, std::span<const uint8_t> end, uint64_t seq) const {
-                std::vector<std::shared_ptr<SSTReader>> readers;
+                std::vector<const SSTReader*> readers;
                 if (!end.empty() && !start.empty() && compareBytes(start, end) >= 0) { return readers; }
                 const auto consider = [&](const Meta& meta) {
                     if (meta.reader && meta.minSeq <= seq && (start.empty() || compareBytes(meta.lastKey, start) >= 0) &&
-                        (end.empty() || compareBytes(meta.firstKey, end) < 0)) { readers.push_back(meta.reader); }
+                        (end.empty() || compareBytes(meta.firstKey, end) < 0)) { readers.push_back(meta.reader.get()); }
                 };
                 const auto visit = [&](auto&& self, size_t begin, size_t finish) -> void {
                     if (begin == finish) { return; }
@@ -317,7 +318,33 @@ namespace akkaradb::engine::sst {
                 }
                 return best;
             }
+
+            [[nodiscard]] std::optional<SSTRecord> get(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
+                const auto record = getPinned(key, snapshotSeq);
+                return record ? std::optional{record->toOwned()} : std::nullopt;
+            }
     };
+
+    namespace {
+        struct alignas(64) PointReadHazard {
+            std::atomic_flag claimed{};
+            std::atomic<const void*> state{nullptr};
+        };
+
+        constinit std::array<PointReadHazard, 128> pointReadHazards;
+
+        struct ThreadPointReadHazard {
+            PointReadHazard* slot = nullptr;
+
+            ThreadPointReadHazard() noexcept {
+                for (auto& candidate : pointReadHazards) {
+                    if (!candidate.claimed.test_and_set(std::memory_order_acquire)) { slot = &candidate; break; }
+                }
+            }
+
+            ~ThreadPointReadHazard() { if (slot) { slot->claimed.clear(std::memory_order_release); } }
+        };
+    }
 
     class SSTManager::Iterator::Impl {
         public:
@@ -326,16 +353,16 @@ namespace akkaradb::engine::sst {
                 std::span<const uint8_t> startKey,
                 std::span<const uint8_t> endKey,
                 uint64_t snapshotSeq,
-                bool includeTombstones
+                bool includeTombstones,
+                bool copyValues = true
             )
-                : state_{std::move(state)}, snapshotSeq_{snapshotSeq}, includeTombstones_{includeTombstones}, startKey_{std::from_range, startKey}, endKey_{std::from_range, endKey} {
+                : state_{std::move(state)}, snapshotSeq_{snapshotSeq}, includeTombstones_{includeTombstones}, copyValues_{copyValues},
+                  startKey_{std::from_range, startKey}, endKey_{std::from_range, endKey} {
                 auto readers = state_->rangeReaders(startKey_, endKey_, snapshotSeq_);
                 sources_.reserve(readers.size());
-                for (auto& reader : readers) {
-                    if (!reader) { continue; }
+                for (const auto* reader : readers) {
                     Source source;
-                    source.reader = std::move(reader);
-                    source.rows = source.reader->scan(startKey_, endKey_, snapshotSeq);
+                    source.rows = reader->scanViews(startKey_, endKey_, snapshotSeq);
                     source.it = source.rows.begin();
                     const auto sourceIdx = sources_.size();
                     sources_.push_back(std::move(source));
@@ -359,26 +386,25 @@ namespace akkaradb::engine::sst {
                 return result ? std::optional{result->toOwned()} : std::nullopt;
             }
             [[nodiscard]] std::unique_ptr<Impl> fork(std::span<const uint8_t> start, std::span<const uint8_t> end) const {
-                return std::make_unique<Impl>(state_, start, end, snapshotSeq_, includeTombstones_);
+                return std::make_unique<Impl>(state_, start, end, snapshotSeq_, includeTombstones_, copyValues_);
             }
 
         private:
             struct Source {
-                std::shared_ptr<SSTReader> reader;
-                core::ArenaGenerator<SSTRecord> rows;
-                core::ArenaGenerator<SSTRecord>::iterator it;
+                core::ArenaGenerator<core::RecordView> rows;
+                core::ArenaGenerator<core::RecordView>::iterator it;
             };
 
             struct HeapEntry {
-                SSTRecord rec;
+                core::RecordView rec;
                 size_t sourceIdx = 0;
             };
 
             struct HeapGreater {
                 bool operator()(const HeapEntry& a, const HeapEntry& b) const noexcept {
-                    const auto c = compareBytes(a.rec.key, b.rec.key);
+                    const auto c = compareBytes(a.rec.key(), b.rec.key());
                     if (c != 0) { return c > 0; }
-                    return a.rec.seq < b.rec.seq;
+                    return a.rec.seq() < b.rec.seq();
                 }
             };
 
@@ -386,21 +412,37 @@ namespace akkaradb::engine::sst {
                 auto& source = sources_[sourceIdx];
                 if (source.it == std::default_sentinel) { return; }
                 heap_.push(HeapEntry{.rec = *source.it, .sourceIdx = sourceIdx});
-                ++source.it;
+            }
+
+            void advanceSource(size_t sourceIdx) {
+                ++sources_[sourceIdx].it;
+                pushCurrent(sourceIdx);
+            }
+
+            void copyRecord(SSTRecord& record, const core::RecordView& view) const {
+                record.key.assign_range(view.key());
+                if (copyValues_) { record.value.assign_range(view.value()); }
+                record.seq = view.seq();
+                record.flags = view.flags();
+                record.keyFp64 = view.keyFp64();
+                record.miniKey = view.miniKey();
             }
 
             void advance() {
                 pending_.reset();
                 while (!heap_.empty()) {
-                    auto [best, sourceIdx] = heap_.top();
+                    const auto [first, sourceIdx] = heap_.top();
                     heap_.pop();
-                    pushCurrent(sourceIdx);
+                    // Copy before advancing the source, which may release its block.
+                    SSTRecord best;
+                    copyRecord(best, first);
+                    advanceSource(sourceIdx);
 
-                    while (!heap_.empty() && compareBytes(heap_.top().rec.key, best.key) == 0) {
-                        auto [next, nextSourceIdx] = heap_.top();
+                    while (!heap_.empty() && compareBytes(heap_.top().rec.key(), best.key) == 0) {
+                        const auto [next, nextSourceIdx] = heap_.top();
                         heap_.pop();
-                        pushCurrent(nextSourceIdx);
-                        if (next.seq > best.seq) { best = std::move(next); }
+                        if (next.seq() > best.seq) { copyRecord(best, next); }
+                        advanceSource(nextSourceIdx);
                     }
 
                     if (includeTombstones_ || !best.isTombstone()) {
@@ -413,6 +455,7 @@ namespace akkaradb::engine::sst {
             std::shared_ptr<const ReadState> state_;
             uint64_t snapshotSeq_;
             bool includeTombstones_;
+            bool copyValues_;
             std::vector<uint8_t> startKey_;
             std::vector<uint8_t> endKey_;
             std::vector<Source> sources_;
@@ -421,9 +464,7 @@ namespace akkaradb::engine::sst {
     };
 
     std::optional<SSTRecord> SSTManager::ReadSnapshot::get(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
-        if (!state_) { return std::nullopt; }
-        const auto record = state_->getPinned(key, snapshotSeq);
-        return record ? std::optional{record->toOwned()} : std::nullopt;
+        return state_ ? state_->get(key, snapshotSeq) : std::nullopt;
     }
 
     std::optional<bool> SSTManager::ReadSnapshot::contains(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
@@ -452,6 +493,13 @@ namespace akkaradb::engine::sst {
     ) const {
         if (!state_) { return Iterator{}; }
         return Iterator{std::make_unique<Iterator::Impl>(state_, startKey, endKey, snapshotSeq, includeTombstones)};
+    }
+
+    SSTManager::Iterator SSTManager::ReadSnapshot::scanKeys(
+        std::span<const uint8_t> startKey, std::span<const uint8_t> endKey, uint64_t snapshotSeq
+    ) const {
+        if (!state_) { return Iterator{}; }
+        return Iterator{std::make_unique<Iterator::Impl>(state_, startKey, endKey, snapshotSeq, true, false)};
     }
 
     class SSTManager::Impl {
@@ -681,6 +729,40 @@ namespace akkaradb::engine::sst {
 
             [[nodiscard]] ReadSnapshot readSnapshot() const { return ReadSnapshot{snapshot_.load(std::memory_order_acquire)}; }
 
+            [[nodiscard]] bool hasEverPublishedFiles() const noexcept { return hasEverPublishedFiles_.load(std::memory_order_acquire); }
+
+            [[nodiscard]] PointReadGuard borrowPointRead() const noexcept {
+                thread_local ThreadPointReadHazard threadHazard;
+                PointReadGuard guard;
+                auto* slot = threadHazard.slot;
+                if (!slot || slot->state.load(std::memory_order_relaxed)) {
+                    guard.fallback_ = snapshot_.load(std::memory_order_acquire);
+                    guard.state_ = guard.fallback_.get();
+                    return guard;
+                }
+
+                guard.owner_ = this;
+                guard.hazard_ = &slot->state;
+                guard.state_ = pointReadState_.load(std::memory_order_seq_cst);
+                bool retried = false;
+                for (;;) {
+                    guard.hazard_->store(guard.state_, std::memory_order_seq_cst);
+                    // Revalidate before touching a state that could already have been reclaimed.
+                    const auto* current = pointReadState_.load(std::memory_order_seq_cst);
+                    if (current == guard.state_) { break; }
+                    guard.state_ = current;
+                    retried = true;
+                }
+                // A publisher may have retained a catalog for an abandoned hazard.
+                if (retried) { reclaimReadStates(); }
+                return guard;
+            }
+
+            void releasePointRead(std::atomic<const void*>& hazard, const ReadState* state) const noexcept {
+                hazard.store(nullptr, std::memory_order_seq_cst);
+                if (state != pointReadState_.load(std::memory_order_seq_cst)) { reclaimReadStates(); }
+            }
+
             [[nodiscard]] std::optional<bool> contains(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
                 return readSnapshot().contains(key, snapshotSeq);
             }
@@ -729,6 +811,7 @@ namespace akkaradb::engine::sst {
             }
 
             void throwIfBackgroundFailed() const {
+                if (!compactionFailed_.load(std::memory_order_acquire)) { return; }
                 std::lock_guard lock{errorMu_};
                 if (backgroundError_) { std::rethrow_exception(backgroundError_); }
             }
@@ -856,7 +939,47 @@ namespace akkaradb::engine::sst {
                 const auto sequences = snap->levels | std::views::join | std::views::transform(&Meta::maxSeq);
                 snap->maxSeq = std::ranges::fold_left(sequences, uint64_t{0}, std::ranges::max);
                 snap->indexRanges();
-                snapshot_.store(std::move(snap), std::memory_order_release);
+                // The first nonempty catalog must become visible to point
+                // readers before its flush can unpublish the immutable MemTable.
+                if (!hasEverPublishedFiles_.load(std::memory_order_relaxed) &&
+                    std::ranges::any_of(snap->levels, [](const auto& files) { return !files.empty(); })) {
+                    hasEverPublishedFiles_.store(true, std::memory_order_release);
+                }
+                const auto* state = snap.get();
+                // Keep the old catalog alive until borrowed readers see the
+                // replacement or have published a hazard for the old catalog.
+                auto previous = snapshot_.exchange(std::move(snap), std::memory_order_acq_rel);
+                pointReadState_.store(state, std::memory_order_seq_cst);
+                if (previous) { reclaimReadStates(std::move(previous)); }
+            }
+
+            void reclaimReadStates(std::shared_ptr<const ReadState> previous = {}) const noexcept {
+                std::shared_ptr<const ReadState> released;
+                {
+                    const std::lock_guard lock{retirementMu_};
+                    if (previous) {
+                        previous->retiredNext = std::move(retiredReadStates_);
+                        retiredReadStates_ = std::move(previous);
+                    }
+                    auto* link = &retiredReadStates_;
+                    while (*link) {
+                        const auto* state = link->get();
+                        if (std::ranges::any_of(pointReadHazards, [state](const auto& hazard) {
+                                return hazard.state.load(std::memory_order_seq_cst) == state;
+                            })) {
+                            link = &state->retiredNext;
+                        } else {
+                            auto unpinned = std::move(*link);
+                            *link = std::move(unpinned->retiredNext);
+                            unpinned->retiredNext = std::move(released);
+                            released = std::move(unpinned);
+                        }
+                    }
+                }
+                while (released) {
+                    auto next = std::move(released->retiredNext);
+                    released = std::move(next);
+                }
             }
 
             void sortAllLevelsLocked() {
@@ -1144,8 +1267,8 @@ namespace akkaradb::engine::sst {
                 {
                     std::lock_guard lock{errorMu_};
                     if (!backgroundError_) { backgroundError_ = failure; }
+                    compactionFailed_.store(true, std::memory_order_release);
                 }
-                compactionFailed_.store(true, std::memory_order_release);
                 {
                     std::lock_guard lock{busyMu_};
                     std::erase_if(busyWork_, [&](const BusyWork& item) { return item.src == work.src && item.dst == work.dst; });
@@ -1181,6 +1304,10 @@ namespace akkaradb::engine::sst {
             mutable std::shared_mutex levelsMu_;
             Levels levels_;
             std::atomic<std::shared_ptr<const ReadState>> snapshot_;
+            std::atomic<const ReadState*> pointReadState_{nullptr};
+            std::atomic<bool> hasEverPublishedFiles_{false};
+            mutable std::mutex retirementMu_;
+            mutable std::shared_ptr<const ReadState> retiredReadStates_;
             std::atomic<uint64_t> nextFileId_{1};
 
             std::vector<std::thread> compactThreads_;
@@ -1203,6 +1330,20 @@ namespace akkaradb::engine::sst {
             mutable std::mutex errorMu_;
             std::exception_ptr backgroundError_;
     };
+
+    SSTManager::PointReadGuard::PointReadGuard(PointReadGuard&& other) noexcept
+        : owner_{other.owner_}, state_{std::exchange(other.state_, nullptr)}, hazard_{std::exchange(other.hazard_, nullptr)},
+          fallback_{std::move(other.fallback_)} {}
+
+    SSTManager::PointReadGuard::~PointReadGuard() {
+        if (hazard_) { owner_->releasePointRead(*hazard_, state_); }
+    }
+
+    std::optional<SSTRecord> SSTManager::PointReadGuard::get(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
+        return state_ ? state_->get(key, snapshotSeq) : std::nullopt;
+    }
+
+    uint64_t SSTManager::PointReadGuard::maxSequence() const noexcept { return state_ ? state_->maxSeq : 0; }
 
     SSTManager::Iterator::Iterator() = default;
     SSTManager::Iterator::Iterator(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
@@ -1248,6 +1389,10 @@ namespace akkaradb::engine::sst {
     void SSTManager::throwIfBackgroundFailed() const { impl_->throwIfBackgroundFailed(); }
 
     SSTManager::ReadSnapshot SSTManager::readSnapshot() const { return impl_->readSnapshot(); }
+
+    SSTManager::PointReadGuard SSTManager::borrowPointRead() const noexcept { return impl_->borrowPointRead(); }
+
+    bool SSTManager::hasEverPublishedFiles() const noexcept { return impl_->hasEverPublishedFiles(); }
 
     std::optional<SSTRecord> SSTManager::get(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
         return impl_->get(key, snapshotSeq);

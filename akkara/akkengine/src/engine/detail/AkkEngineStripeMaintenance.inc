@@ -270,8 +270,7 @@ void startStripeGarbageCollector() {
             while (!stop.stop_requested()) {
                 try { collectStripeGarbage(); }
                 catch (const cluster::StripeMetadataUnavailable&) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
-                    continue;
+                    // Reclamation may require proof from the very peer that rebuild is replacing.
                 }
                 catch (...) {
                     failStripe(std::current_exception());
@@ -281,8 +280,7 @@ void startStripeGarbageCollector() {
                 if (now >= nextRebuild) {
                     try { rebuildStripeShardsBatch(); }
                     catch (const cluster::StripeMetadataUnavailable&) {
-                        nextRebuild = now + std::chrono::milliseconds{opts.cluster.runtime.stripeRebuildIntervalMs};
-                        continue;
+                        // Retry rebuild on its next scheduled cycle.
                     }
                     catch (...) {
                         failStripe(std::current_exception());

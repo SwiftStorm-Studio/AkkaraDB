@@ -230,7 +230,8 @@ void testGlobalQuerySnapshotReplacement() {
             const auto seq = callbacks.getCurrentSeq();
             // A retransmitted prefix preserves the same sequence/content.
             // Installation must still invalidate the earlier capture stamp.
-            const auto value = bytesOf("old");
+            const std::string oldValue = "old";
+            const auto value = bytesOf(oldValue);
             callbacks.beginSnapshot(seq, 1);
             callbacks.beginSnapshotEntry(bytesOf("key"), value.size(), akkaradb::engine::blob::crc32c(value));
             callbacks.appendSnapshotEntryChunk(0, value); callbacks.finishSnapshotEntry();

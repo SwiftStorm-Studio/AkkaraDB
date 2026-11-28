@@ -3310,7 +3310,11 @@ namespace {
             return peer != stats.cluster.peers.end() && !peer->connected;
         }));
         n1->put(bytesOf(key), bytesOf("committed-degraded"));
-        AKK_CLUSTER_CHECK(n1->stats().cluster.health == akkaradb::engine::ClusterHealthState::REBUILDING);
+        // The asynchronous rebuild runs on the metadata leader, which can differ from the key owner.
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            return n1->stats().cluster.health == akkaradb::engine::ClusterHealthState::REBUILDING ||
+                n2->stats().cluster.health == akkaradb::engine::ClusterHealthState::REBUILDING;
+        }));
 
         n3 = akkaradb::engine::AkkEngine::open(makeOptions(3, StripeReadCoordinatorMode::LOCAL_COORDINATOR));
         AKK_CLUSTER_CHECK(waitUntil([&] {
@@ -3545,9 +3549,9 @@ namespace {
             }
             catch (const std::runtime_error&) { return false; }
         }));
-        // Placement authority retains its complete metadata journal so a new
-        // holder can recover history, rather than only a compacted KV head.
-        AKK_CLUSTER_CHECK(metadataLeaderStats().stripeMetadataSnapshotIndex == 0);
+        // Exercise recovery after the authority has captured metadata history in a snapshot.
+        AKK_CLUSTER_CHECK(waitUntil([&] { return metadataLeaderStats().stripeMetadataSnapshotIndex != 0; },
+            std::chrono::milliseconds{10000}));
         const auto expectedHistory = akk_test::collectHistory(writer->history(bytesOf(key)));
         AKK_CLUSTER_CHECK(expectedHistory.size() >= 7 && textOf(expectedHistory.front().value) == "before-leader-loss");
 
@@ -4544,6 +4548,10 @@ namespace {
         appendRaftTestInteger(fingerprintInput, options.requests.maxRetainedResultBytes);
         if (options.raftGroupKind == RaftGroupKind::DATA || options.raftGroupKind == RaftGroupKind::PARTITION_DATA) {
             const std::string_view contract = "DATA-RECORD1WAL-BOUNDARY1";
+            fingerprintInput.insert(fingerprintInput.end(), contract.begin(), contract.end());
+        }
+        if (options.raftGroupKind == RaftGroupKind::PLACEMENT) {
+            const std::string_view contract = "PLACEMENT-STATE3";
             fingerprintInput.insert(fingerprintInput.end(), contract.begin(), contract.end());
         }
         const std::array parts{std::span<const uint8_t>{fingerprintInput}};
@@ -9254,6 +9262,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view{argv[1]} == "--stripe-online") { testStripeOnlinePlacement(); testStripeOnlinePlacement(true); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--local-acceptance-loss") { testMirrorLocalAcceptanceLoss(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--raid10-hot-spare") { testRaid10HotSpareReplacementAndNoFailback(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--raid10-online") { testRaid10OnlineSpareReplacement(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--availability-options") {
             testClusterAvailabilityOptions();
@@ -9376,6 +9385,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view{argv[1]} == "--global-rollback") {
             testGlobalStreamDistributedRollback();
+            return 0;
+        }
+        if (argc == 2 && std::string_view{argv[1]} == "--stripe-metadata-snapshot") {
+            testStripeMetadataRaftLeaderFailover();
             return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--stripe-degraded-rebuild") {

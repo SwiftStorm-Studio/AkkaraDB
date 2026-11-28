@@ -118,6 +118,11 @@ namespace akkaradb::engine::sst {
 
         private:
             friend class SSTManager;
+            // The caller owns the bounds and reader. Each view borrows the
+            // current block until the generator advances or is destroyed.
+            [[nodiscard]] core::ArenaGenerator<core::RecordView> scanViews(
+                std::span<const uint8_t> startKey, std::span<const uint8_t> endKey, uint64_t snapshotSeq
+            ) const;
             // Defer physical deletion until every retained reader is released.
             void retire() noexcept;
             [[nodiscard]] static bool isPinned(const std::filesystem::path& path);

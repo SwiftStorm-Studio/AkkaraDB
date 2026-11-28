@@ -265,7 +265,7 @@ namespace akkaradb::engine {
         callbacks.finishSnapshotEntry = [&impl] { impl.finishReplicaSnapshotEntry(); };
         callbacks.prepareSnapshot = [&impl](uint64_t seq, uint64_t count) {
             std::lock_guard lock{impl.writeMu};
-            impl.prepareReplicaSnapshotLocked(seq, count);
+            impl.prepareRaftReplicaSnapshotLocked(seq, count);
         };
         callbacks.finishSnapshot = [&impl](uint64_t seq, uint64_t entryCount) { impl.finishReplicaSnapshot(seq, entryCount); };
         callbacks.recoverSnapshot = [&impl](uint64_t seq) { impl.recoverReplicaSnapshot(seq); };

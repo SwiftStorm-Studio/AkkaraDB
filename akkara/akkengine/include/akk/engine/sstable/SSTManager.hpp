@@ -38,6 +38,8 @@
 #include "akk/engine/sstable/SSTReader.hpp"
 #include "akk/engine/sstable/SSTWriter.hpp"
 
+namespace akkaradb::engine { class AkkEngine; }
+
 namespace akkaradb::engine::sst {
     enum class SSTCompactionMode : uint8_t {
         AUTO = 0, BACKGROUND = 1, DISABLED = 2,
@@ -106,6 +108,10 @@ namespace akkaradb::engine::sst {
 
                 private:
                     friend class Impl;
+                    friend class ::akkaradb::engine::AkkEngine;
+                    [[nodiscard]] Iterator scanKeys(
+                        std::span<const uint8_t> startKey, std::span<const uint8_t> endKey, uint64_t snapshotSeq
+                    ) const;
                     explicit ReadSnapshot(std::shared_ptr<const ReadState> state) : state_{std::move(state)} {}
                     std::shared_ptr<const ReadState> state_;
             };
@@ -188,6 +194,30 @@ namespace akkaradb::engine::sst {
             [[nodiscard]] SSTReader::CacheStats blockCacheStats() const;
 
         private:
+            friend class akkaradb::engine::AkkEngine;
+
+            class PointReadGuard {
+                public:
+                    PointReadGuard() = default;
+                    ~PointReadGuard();
+                    PointReadGuard(PointReadGuard&& other) noexcept;
+                    PointReadGuard(const PointReadGuard&) = delete;
+                    PointReadGuard& operator=(const PointReadGuard&) = delete;
+
+                    [[nodiscard]] std::optional<SSTRecord> get(std::span<const uint8_t> key, uint64_t snapshotSeq) const;
+                    [[nodiscard]] uint64_t maxSequence() const noexcept;
+
+                private:
+                    friend class Impl;
+                    const Impl* owner_ = nullptr;
+                    const ReadState* state_ = nullptr;
+                    std::atomic<const void*>* hazard_ = nullptr;
+                    std::shared_ptr<const ReadState> fallback_;
+            };
+
+            // Scoped to an admitted Engine point read that keeps this manager alive.
+            [[nodiscard]] PointReadGuard borrowPointRead() const noexcept;
+            [[nodiscard]] bool hasEverPublishedFiles() const noexcept;
             SSTManager(std::filesystem::path sstDir, Options options, manifest::Manifest* manifest,
                 std::function<uint64_t()> compactionVisibilitySeq);
             std::unique_ptr<Impl> impl_;

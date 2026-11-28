@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -51,7 +52,19 @@ namespace {
         auto table = memtable::MemTable::create(options);
         const std::vector<uint8_t> key{'k', 'e', 'y'};
         const std::vector<uint8_t> value{'v', 'a', 'l', 'u', 'e'};
+        table->throwIfFlushFailed();
         table->put(bytes(key), bytes(value), 1);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        for (;;) {
+            try { table->throwIfFlushFailed(); }
+            catch (const std::runtime_error& error) {
+                require(std::string_view{error.what()} == "injected immutable flush failure", "flush must report the original exception");
+                break;
+            }
+            require(std::chrono::steady_clock::now() < deadline, "flush failure must be visible without draining workers");
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
 
         bool forceFlushFailed = false;
         try { table->forceFlush(); }
@@ -226,6 +239,26 @@ namespace {
                     const auto capacity = batch.capacity();
                     engine->getBatchInto({}, batch);
                     require(batch.empty() && batch.capacity() == capacity, "empty batch must clear the result vector");
+
+                    std::array<std::span<const uint8_t>, 256> wideKeys;
+                    for (size_t index = 0; index < wideKeys.size(); ++index) {
+                        wideKeys[index] = keys[index % keys.size()];
+                    }
+                    engine->getBatchInto(wideKeys, batch);
+                    require(batch.size() == wideKeys.size(), "wide batch returned the wrong size");
+                    for (size_t index = 0; index < batch.size(); ++index) {
+                        const bool found = index % keys.size() != 1;
+                        require(batch[index].found == found &&
+                                (found ? std::ranges::equal(batch[index].value, wideKeys[index]) : batch[index].value.empty()),
+                                "wide batch changed result order or miss handling");
+                    }
+
+                    std::vector<uint8_t> value(32, 0xff);
+                    const auto* const buffer = value.data();
+                    require(engine->getInto(present, value) && std::ranges::equal(value, present) && value.data() == buffer,
+                            "RAM getInto must reuse the value buffer");
+                    require(!engine->getInto(absent, value) && std::ranges::equal(value, present),
+                            "RAM getInto must leave the output intact on a miss");
                 } catch (...) { failed.store(true, std::memory_order_relaxed); }
             });
         }
@@ -233,9 +266,9 @@ namespace {
         require(!failed.load(std::memory_order_relaxed), "parallel point reads failed");
 
         const auto stats = engine->stats();
-        require(stats.getsTotal == workerCount * repeats * 5, "sharded reads must count each requested key");
-        require(stats.getsMemtableHit == workerCount * repeats * 4 && stats.getsSstHit == 0, "sharded reads lost hit counts");
-        require(stats.getsMiss == workerCount * repeats, "sharded reads lost miss counts");
+        require(stats.getsTotal == workerCount * (repeats * 5 + 256 + 2), "sharded reads must count each requested key");
+        require(stats.getsMemtableHit == workerCount * (repeats * 4 + 192 + 1) && stats.getsSstHit == 0, "sharded reads lost hit counts");
+        require(stats.getsMiss == workerCount * (repeats + 64 + 1), "sharded reads lost miss counts");
     }
 
     void testCloseWaitsForActiveScan() {

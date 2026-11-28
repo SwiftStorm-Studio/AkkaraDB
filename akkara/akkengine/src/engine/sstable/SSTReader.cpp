@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
@@ -257,6 +258,14 @@ namespace akkaradb::engine::sst {
                 std::vector<uint8_t> data;
                 std::vector<uint32_t> offsets;
                 size_t bytes = 0;
+
+                [[nodiscard]] const core::SSTHdr32& recordHeader(uint32_t offset) const noexcept {
+                    return *reinterpret_cast<const core::SSTHdr32*>(data.data() + offset);
+                }
+
+                [[nodiscard]] const uint8_t* recordKey(uint32_t offset) const noexcept {
+                    return data.data() + offset + sizeof(core::SSTHdr32);
+                }
             };
 
             struct Key {
@@ -272,60 +281,100 @@ namespace akkaradb::engine::sst {
             };
             struct Entry { Key key; std::shared_ptr<Block> block; };
 
-            explicit Impl(uint64_t capacity) : capacity_{capacity} {}
+            class alignas(64) Shard {
+                public:
+                    explicit Shard(uint64_t capacity) : capacity_{capacity} {}
 
-            std::shared_ptr<Block> get(Key key) {
-                std::lock_guard lock{mutex_};
-                const auto found = map_.find(key);
-                if (found == map_.end()) { ++misses_; return {}; }
-                ++hits_;
-                lru_.splice(lru_.begin(), lru_, found->second);
-                return found->second->block;
+                    std::shared_ptr<Block> get(Key key) {
+                        std::lock_guard lock{mutex_};
+                        const auto found = map_.find(key);
+                        if (found == map_.end()) { ++misses_; return {}; }
+                        ++hits_;
+                        lru_.splice(lru_.begin(), lru_, found->second);
+                        return found->second->block;
+                    }
+
+                    std::shared_ptr<Block> put(Key key, std::shared_ptr<Block> block) {
+                        std::lock_guard lock{mutex_};
+                        // Decoding runs outside the lock. A concurrent miss may
+                        // already have installed the same block in this shard.
+                        const auto found = map_.find(key);
+                        if (found != map_.end()) {
+                            lru_.splice(lru_.begin(), lru_, found->second);
+                            return found->second->block;
+                        }
+                        if (block->bytes > capacity_ || capacity_ == 0) { return block; }
+                        lru_.push_front({key, block});
+                        try { map_.emplace(key, lru_.begin()); }
+                        catch (...) { lru_.pop_front(); throw; }
+                        // Subtract first to avoid overflow near UINT64_MAX.
+                        while (bytes_ > capacity_ - block->bytes) {
+                            bytes_ -= lru_.back().block->bytes;
+                            map_.erase(lru_.back().key);
+                            lru_.pop_back();
+                        }
+                        bytes_ += block->bytes;
+                        return block;
+                    }
+
+                    void eraseReader(uint64_t reader) {
+                        std::lock_guard lock{mutex_};
+                        for (auto it = lru_.begin(); it != lru_.end();) {
+                            if (it->key.reader != reader) { ++it; continue; }
+                            bytes_ -= it->block->bytes;
+                            map_.erase(it->key);
+                            it = lru_.erase(it);
+                        }
+                    }
+
+                    void collectStats(CacheStats& result) const {
+                        std::lock_guard lock{mutex_};
+                        result.capacityBytes += capacity_;
+                        result.residentBytes += bytes_;
+                        result.entries += map_.size();
+                        result.hits += hits_;
+                        result.misses += misses_;
+                    }
+
+                private:
+                    mutable std::mutex mutex_;
+                    std::list<Entry> lru_;
+                    std::unordered_map<Key, std::list<Entry>::iterator, Hash> map_;
+                    uint64_t capacity_, bytes_ = 0, hits_ = 0, misses_ = 0;
+            };
+
+            explicit Impl(uint64_t capacity) {
+                // Give a cache shard room for several decoded blocks. Tiny caches
+                // retain a single budget and LRU.
+                const auto count = std::bit_floor(std::clamp<uint64_t>(capacity / (256 * 1024), 1, 16));
+                shards_.reserve(count);
+                const auto budget = capacity / count;
+                const auto remainder = capacity % count;
+                for (size_t i = 0; i < count; ++i) {
+                    shards_.push_back(std::make_unique<Shard>(budget + (i < remainder)));
+                }
             }
 
+            std::shared_ptr<Block> get(Key key) { return shardFor(key).get(key); }
+
             std::shared_ptr<Block> put(Key key, std::shared_ptr<Block> block) {
-                std::lock_guard lock{mutex_};
-                // Decoding runs outside the lock. Another reader thread may
-                // already have installed this same block while we were loading.
-                const auto found = map_.find(key);
-                if (found != map_.end()) {
-                    lru_.splice(lru_.begin(), lru_, found->second);
-                    return found->second->block;
-                }
-                if (block->bytes > capacity_ || capacity_ == 0) { return block; }
-                lru_.push_front({key, block});
-                try { map_.emplace(key, lru_.begin()); }
-                catch (...) { lru_.pop_front(); throw; }
-                // Avoid overflow even with a capacity near UINT64_MAX.
-                while (bytes_ > capacity_ - block->bytes) {
-                    bytes_ -= lru_.back().block->bytes;
-                    map_.erase(lru_.back().key);
-                    lru_.pop_back();
-                }
-                bytes_ += block->bytes;
-                return block;
+                return shardFor(key).put(key, std::move(block));
             }
 
             void eraseReader(uint64_t reader) {
-                std::lock_guard lock{mutex_};
-                for (auto it = lru_.begin(); it != lru_.end();) {
-                    if (it->key.reader != reader) { ++it; continue; }
-                    bytes_ -= it->block->bytes;
-                    map_.erase(it->key);
-                    it = lru_.erase(it);
-                }
+                for (const auto& shard : shards_) { shard->eraseReader(reader); }
             }
 
             CacheStats stats() const {
-                std::lock_guard lock{mutex_};
-                return {capacity_, bytes_, map_.size(), hits_, misses_};
+                CacheStats result;
+                for (const auto& shard : shards_) { shard->collectStats(result); }
+                return result;
             }
 
         private:
-            mutable std::mutex mutex_;
-            std::list<Entry> lru_;
-            std::unordered_map<Key, std::list<Entry>::iterator, Hash> map_;
-            uint64_t capacity_, bytes_ = 0, hits_ = 0, misses_ = 0;
+            Shard& shardFor(Key key) noexcept { return *shards_[Hash{}(key) & (shards_.size() - 1)]; }
+
+            std::vector<std::unique_ptr<Shard>> shards_;
     };
 
     SSTReader::BlockCache::BlockCache(uint64_t capacityBytes) : impl_{std::make_unique<Impl>(capacityBytes)} {}
@@ -339,13 +388,6 @@ namespace akkaradb::engine::sst {
             struct RecordLocation {
                 std::shared_ptr<Block> block;
                 uint32_t offset;
-
-                [[nodiscard]] const core::SSTHdr32& header() const noexcept {
-                    return *reinterpret_cast<const core::SSTHdr32*>(block->data.data() + offset);
-                }
-                [[nodiscard]] const uint8_t* keyData() const noexcept {
-                    return block->data.data() + offset + sizeof(core::SSTHdr32);
-                }
             };
 
             Impl(std::filesystem::path path, Options options) : path_{std::move(path)},
@@ -437,36 +479,37 @@ namespace akkaradb::engine::sst {
             }
 
             [[nodiscard]] std::optional<PinnedRecord> getPinned(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
-                const auto location = findRecord(key, snapshotSeq);
+                auto location = findRecord(key, snapshotSeq);
                 if (!location) { return std::nullopt; }
-                const auto& hdr = location->header();
-                const auto* keyPtr = location->keyData();
+                const auto& hdr = location->block->recordHeader(location->offset);
+                const auto* keyPtr = location->block->recordKey(location->offset);
                 const auto* valPtr = keyPtr + hdr.kLen;
                 return PinnedRecord{
                     .view = {keyPtr, hdr.kLen, valPtr, hdr.vLen, hdr.seq, hdr.flags, hdr.keyFp64, hdr.miniKey},
-                    .lifetime = location->block
+                    .lifetime = std::move(location->block)
                 };
             }
 
             [[nodiscard]] std::optional<bool> contains(std::span<const uint8_t> key, uint64_t snapshotSeq) const {
                 const auto location = findRecord(key, snapshotSeq);
                 if (!location) { return std::nullopt; }
-                return (location->header().flags & core::SSTHdr32::FLAG_TOMBSTONE) == 0;
+                return (location->block->recordHeader(location->offset).flags & core::SSTHdr32::FLAG_TOMBSTONE) == 0;
             }
 
             [[nodiscard]] std::optional<bool> getInto(std::span<const uint8_t> key, std::vector<uint8_t>& out, uint64_t snapshotSeq) const {
                 const auto location = findRecord(key, snapshotSeq);
                 if (!location) { return std::nullopt; }
-                const auto& hdr = location->header();
+                const auto& hdr = location->block->recordHeader(location->offset);
                 if ((hdr.flags & core::SSTHdr32::FLAG_TOMBSTONE) != 0) { return false; }
-                const auto* valPtr = location->keyData() + hdr.kLen;
+                const auto* valPtr = location->block->recordKey(location->offset) + hdr.kLen;
                 out.assign_range(std::span{valPtr, hdr.vLen});
                 return true;
             }
 
-            [[nodiscard]] core::ArenaGenerator<SSTRecord> scan(
-                std::vector<uint8_t> startKey,
-                std::vector<uint8_t> endKey,
+            template<typename Row, typename Bounds>
+            [[nodiscard]] core::ArenaGenerator<Row> scan(
+                Bounds startKey,
+                Bounds endKey,
                 uint64_t snapshotSeq
             ) const {
                 auto begin = index_.begin();
@@ -486,8 +529,7 @@ namespace akkaradb::engine::sst {
                     auto firstRecord = block->offsets.begin();
                     if (!startKey.empty()) {
                         firstRecord = std::ranges::lower_bound(block->offsets, startKey, keyLess, [&block](auto offset) {
-                            const RecordLocation location{block, offset};
-                            return std::span{location.keyData(), location.header().kLen};
+                            return std::span{block->recordKey(offset), block->recordHeader(offset).kLen};
                         });
                     }
                     for (const auto off : std::ranges::subrange{firstRecord, block->offsets.end()}) {
@@ -504,14 +546,19 @@ namespace akkaradb::engine::sst {
                         if (!startKey.empty() && compareBytes(key, startKey) < 0) { continue; }
                         if (!endKey.empty() && compareBytes(key, endKey) >= 0) { co_return; }
                         if (hdr->seq > snapshotSeq) { continue; }
-                        co_yield SSTRecord{
-                            .key = std::ranges::to<std::vector>(key),
-                            .value = std::ranges::to<std::vector>(std::span{valPtr, hdr->vLen}),
-                            .seq = hdr->seq,
-                            .flags = hdr->flags,
-                            .keyFp64 = hdr->keyFp64,
-                            .miniKey = hdr->miniKey
-                        };
+                        if constexpr (std::is_same_v<Row, SSTRecord>) {
+                            co_yield SSTRecord{
+                                .key = std::ranges::to<std::vector>(key),
+                                .value = std::ranges::to<std::vector>(std::span{valPtr, hdr->vLen}),
+                                .seq = hdr->seq,
+                                .flags = hdr->flags,
+                                .keyFp64 = hdr->keyFp64,
+                                .miniKey = hdr->miniKey
+                            };
+                        }
+                        else {
+                            co_yield core::RecordView{keyPtr, hdr->kLen, valPtr, hdr->vLen, hdr->seq, hdr->flags, hdr->keyFp64, hdr->miniKey};
+                        }
                     }
                 }
             }
@@ -693,16 +740,15 @@ namespace akkaradb::engine::sst {
                     if (compareBytes(first, key) > 0) { break; }
                     const auto block = loadBlock(i);
                     const auto firstRecord = std::ranges::lower_bound(block->offsets, key, keyLess, [&block](auto offset) {
-                        const RecordLocation candidate{.block = block, .offset = offset};
-                        return std::span{candidate.keyData(), candidate.header().kLen};
+                        return std::span{block->recordKey(offset), block->recordHeader(offset).kLen};
                     });
                     for (const auto offset : std::ranges::subrange{firstRecord, block->offsets.end()}) {
-                        const RecordLocation candidate{.block = block, .offset = offset};
-                        const auto& hdr = candidate.header();
-                        if (compareRecordKey(hdr, candidate.keyData(), key) != 0) { break; }
-                        if (keyEquals(hdr, candidate.keyData(), key, fp, mini) && hdr.seq <= snapshotSeq &&
-                            (!best || hdr.seq > best->header().seq)) {
-                            best = candidate;
+                        const auto& hdr = block->recordHeader(offset);
+                        const auto* keyPtr = block->recordKey(offset);
+                        if (compareRecordKey(hdr, keyPtr, key) != 0) { break; }
+                        if (keyEquals(hdr, keyPtr, key, fp, mini) && hdr.seq <= snapshotSeq &&
+                            (!best || hdr.seq > best->block->recordHeader(best->offset).seq)) {
+                            best.emplace(block, offset);
                         }
                     }
                 }
@@ -780,11 +826,17 @@ namespace akkaradb::engine::sst {
         std::span<const uint8_t> endKey,
         uint64_t snapshotSeq
     ) const {
-        return impl_->scan(
+        return impl_->scan<SSTRecord>(
             std::ranges::to<std::vector>(startKey),
             std::ranges::to<std::vector>(endKey),
             snapshotSeq
         );
+    }
+
+    core::ArenaGenerator<core::RecordView> SSTReader::scanViews(
+        std::span<const uint8_t> startKey, std::span<const uint8_t> endKey, uint64_t snapshotSeq
+    ) const {
+        return impl_->scan<core::RecordView>(startKey, endKey, snapshotSeq);
     }
 
     bool SSTReader::keyInRange(std::span<const uint8_t> key) const noexcept { return impl_->keyInRange(key); }

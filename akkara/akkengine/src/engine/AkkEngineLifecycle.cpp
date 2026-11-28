@@ -94,6 +94,12 @@ namespace akkaradb::engine {
         };
         // A scan can hold an operation open while the client is no longer reading.
         closeStep([&] { if (apiServer) { apiServer->close(); } });
+        if (pointWriteGate) {
+            pointWriteGate->drain();
+            // Flush may still need a sequence owned by an admitted point writer.
+            pointWritesDrained.store(true, std::memory_order_release);
+            notifyFlushResolution();
+        }
         waitForOperations();
         if (pointReadGate) { pointReadGate->drain(); }
         {

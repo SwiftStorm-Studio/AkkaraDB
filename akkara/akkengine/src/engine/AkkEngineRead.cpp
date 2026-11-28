@@ -13,10 +13,12 @@
 namespace akkaradb::engine {
     std::optional<std::vector<uint8_t>> AkkEngine::Impl::get(std::span<const uint8_t> key) {
         PointReadAdmission read{*this};
-        throwIfBackgroundFailed();
+        // Standalone lookups without a recovery barrier check in getValueInternal.
+        if (opts.components.clusterEnabled || versionLog) { throwIfBackgroundFailed(); }
         waitForVersionLogRecovery();
         read.lockClusterVisibility(*this, clusterReadMustRoute());
-        throwIfBackgroundFailed();
+        // Local lookup rechecks after recovery in getValueInternal.
+        if (opts.components.clusterEnabled) { throwIfBackgroundFailed(); }
         return getValueClusterAware(key);
     }
 
@@ -103,10 +105,59 @@ namespace akkaradb::engine {
         const auto snapshot = captureStoredReadSnapshot(keys, routes);
 
         out.resize(keys.size());
+        // Aggregate only once repeated shard access pays for the per-shard workspace.
+        if (!opts.components.clusterEnabled && keys.size() >= std::max(size_t{64}, size_t{4} * shardCount)) {
+            getBatchIntoWithStats(keys, out, snapshot, shardCount);
+            return;
+        }
         for (const auto& [index, key] : std::views::enumerate(keys)) {
             auto& result = out[index];
             const auto* route = routes.empty() ? nullptr : &routes[index];
-            result.found = getIntoInternal(key, result.value, true, &snapshot, route);
+            result.found = getIntoInternal(key, result.value, &snapshot, route);
+            if (!result.found) { result.value.clear(); }
+        }
+    }
+
+    void AkkEngine::Impl::getBatchIntoWithStats(
+        std::span<const std::span<const uint8_t>> keys,
+        std::vector<BatchGetResult>& out,
+        const StoredReadSnapshot& snapshot,
+        size_t shardCount
+    ) {
+        struct BatchCounters {
+            struct Slot {
+                memtable::MemTable::PointReadCounters* counters = nullptr;
+                memtable::MemTable::PointReadStats counts;
+            };
+
+            std::span<Slot> slots;
+
+            // Publish completed lookups and any counted attempt even if materialization throws.
+            ~BatchCounters() {
+                for (const auto& [counters, counts] : slots) {
+                    if (counts.total == 0) { continue; }
+                    counters->total.fetch_add(counts.total, std::memory_order_relaxed);
+                    if (counts.memtableHit) { counters->memtableHit.fetch_add(counts.memtableHit, std::memory_order_relaxed); }
+                    if (counts.sstHit) { counters->sstHit.fetch_add(counts.sstHit, std::memory_order_relaxed); }
+                    if (counts.miss) { counters->miss.fetch_add(counts.miss, std::memory_order_relaxed); }
+                }
+            }
+        };
+        std::array<BatchCounters::Slot, 64> inlineCounters;
+        std::vector<BatchCounters::Slot> largeCounters;
+        BatchCounters stats;
+        if (shardCount <= inlineCounters.size()) {
+            stats.slots = std::span{inlineCounters}.first(shardCount);
+        } else {
+            largeCounters.resize(shardCount);
+            stats.slots = largeCounters;
+        }
+        for (const auto& [index, key] : std::views::enumerate(keys)) {
+            auto& result = out[index];
+            const auto route = memtable->pointReadShard(key);
+            auto& slot = stats.slots[route.index];
+            slot.counters = route.counters;
+            result.found = getIntoInternal<true>(key, result.value, &snapshot, &route, &slot.counts);
             if (!result.found) { result.value.clear(); }
         }
     }
@@ -134,21 +185,37 @@ namespace akkaradb::engine {
 
     bool AkkEngine::Impl::getInto(std::span<const uint8_t> key, std::vector<uint8_t>& out) {
         PointReadAdmission read{*this};
-        throwIfBackgroundFailed();
+        if (!opts.components.clusterEnabled && !opts.components.sstEnabled && !opts.components.blobEnabled &&
+            !opts.components.walEnabled && !opts.components.versionLogEnabled) {
+            throwIfBackgroundFailed();
+            waitForKeySequenceReadVisibility();
+            const auto shard = memtable->pointReadShard(key);
+            shard.counters->total.fetch_add(1, std::memory_order_relaxed);
+            const auto guard = memtable->borrowPointRead(shard.index);
+            RecordView view;
+            if (guard.get(key, snapshotSeq(), &view) && (view.flags() & (MemHdr16::FLAG_TOMBSTONE | MemHdr16::FLAG_BLOB)) == 0) {
+                out.assign_range(view.value());
+                shard.counters->memtableHit.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            shard.counters->miss.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (opts.components.clusterEnabled || versionLog) { throwIfBackgroundFailed(); }
         waitForVersionLogRecovery();
         const bool mustRoute = clusterReadMustRoute();
         read.lockClusterVisibility(*this, mustRoute);
-        throwIfBackgroundFailed();
-        return mustRoute ? getIntoClusterAware(key, out) : getIntoInternal(key, out, true);
+        if (opts.components.clusterEnabled) { throwIfBackgroundFailed(); }
+        return mustRoute ? getIntoClusterAware(key, out) : getIntoInternal(key, out);
     }
 
     bool AkkEngine::Impl::getIntoArena(std::span<const uint8_t> key, BufferArena& arena, std::span<const uint8_t>& out) {
         PointReadAdmission read{*this};
-        throwIfBackgroundFailed();
+        if (opts.components.clusterEnabled || versionLog) { throwIfBackgroundFailed(); }
         waitForVersionLogRecovery();
         const bool mustRoute = clusterReadMustRoute();
         read.lockClusterVisibility(*this, mustRoute);
-        throwIfBackgroundFailed();
+        if (opts.components.clusterEnabled) { throwIfBackgroundFailed(); }
         if (mustRoute) {
             auto value = getValueClusterAware(key);
             if (!value) {
@@ -214,13 +281,15 @@ namespace akkaradb::engine {
         range.start.assign_range(startKey);
         range.end.assign_range(endKey);
         auto sources = captureStoredRangeRead(
-            range, opts.runtime.scanConsistency == AkkEngineOptions::ScanConsistencyMode::PINNED_SNAPSHOT);
+            range, opts.runtime.scanConsistency == AkkEngineOptions::ScanConsistencyMode::PINNED_SNAPSHOT, true);
 
         size_t n = 0;
-        for (const auto& record : storedScanGenerator(std::move(sources.memory), std::move(sources.disk))) {
-            (void)record;
-            ++n;
+        if (!sources.disk.hasNext()) {
+            while (const auto row = sources.memory.next()) { n += !row->isTombstone(); }
+            return n;
         }
+        StoredScanCursor rows{std::move(sources.memory), std::move(sources.disk)};
+        while (rows.next()) { ++n; }
 
         return n;
     }

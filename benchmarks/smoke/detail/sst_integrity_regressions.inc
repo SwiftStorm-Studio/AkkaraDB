@@ -4,16 +4,20 @@ struct SstIntegrityGate {
     std::mutex mutex;
     std::condition_variable cv;
     Boundary boundary = Boundary::NONE;
-    bool entered = false, released = false;
+    size_t entered = 0, expected = 1;
+    bool released = false;
 
-    void arm(Boundary value) { std::lock_guard lock{mutex}; boundary = value; entered = false; released = false; }
+    void arm(Boundary value, size_t count = 1) {
+        std::lock_guard lock{mutex};
+        boundary = value; entered = 0; expected = count; released = false;
+    }
     void pause(Boundary value) {
         std::unique_lock lock{mutex};
         if (boundary != value) { return; }
-        boundary = Boundary::NONE; entered = true; cv.notify_all();
+        if (++entered == expected) { boundary = Boundary::NONE; cv.notify_all(); }
         if (!cv.wait_for(lock, std::chrono::seconds{10}, [&] { return released; })) { throw std::runtime_error("SST test gate timed out"); }
     }
-    bool wait() { std::unique_lock lock{mutex}; return cv.wait_for(lock, std::chrono::seconds{5}, [&] { return entered; }); }
+    bool wait() { std::unique_lock lock{mutex}; return cv.wait_for(lock, std::chrono::seconds{5}, [&] { return entered == expected; }); }
     void release() { std::lock_guard lock{mutex}; released = true; cv.notify_all(); }
 };
 
@@ -246,8 +250,39 @@ void runSstBlobGcRegression() {
     }
 }
 
+void runSstFirstPublicationRegression() {
+    const auto dir = fs::current_path() / ".bench-tmp" / "sst-first-publication";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    auto gate = std::make_shared<SstIntegrityGate>();
+    auto options = persistentOptions(dir);
+    options.memtable.backendFactory = [gate] { return std::make_unique<SstIntegrityBackend>(gate); };
+    auto database = akkaradb::engine::AkkEngine::open(options);
+    const auto key = bytes("first-sst-record");
+    const std::vector<uint8_t> value{'v'};
+    gate->arm(SstIntegrityGate::Boundary::MISS);
+    std::exception_ptr readFailure;
+    std::jthread reader{[&] {
+        try { require(!database->get(key), "a read from the empty catalog saw a later flush"); }
+        catch (...) { readFailure = std::current_exception(); }
+    }};
+    try {
+        require(gate->wait(), "reader did not capture the empty catalog");
+        database->put(key, value);
+        database->forceFlush();
+        require(database->stats().sst.fileCount == 1, "first flush did not publish its SST");
+        require(database->get(key) == std::optional{value}, "read missed the first published SST");
+    } catch (...) { gate->release(); throw; }
+    gate->release();
+    reader.join();
+    if (readFailure) { std::rethrow_exception(readFailure); }
+    database->close();
+    database.reset();
+    fs::remove_all(dir, ec);
+}
+
 void runSstPointCompactionRegression() {
-    for (int api = 0; api < 5; ++api) {
+    for (int api = 0; api < 6; ++api) {
         const auto dir = fs::current_path() / ".bench-tmp" / ("sst-point-compaction-" + std::to_string(api));
         std::error_code ec; fs::remove_all(dir, ec);
         auto gate = std::make_shared<SstIntegrityGate>();
@@ -259,34 +294,46 @@ void runSstPointCompactionRegression() {
         const auto key = bytes("a"), secondKey = bytes("z");
         const std::vector<uint8_t> oldValue{'o'}, newValue{'n'};
         database->put(key, oldValue); database->put(secondKey, oldValue); database->forceFlush();
-        gate->arm(SstIntegrityGate::Boundary::MISS);
-        std::exception_ptr readFailure;
-        std::thread reader{[&] {
-            try {
-                std::vector<uint8_t> out;
-                if (api == 0) { require(database->get(key) == std::optional{oldValue}, "get lost its SST version during compaction"); }
-                else if (api == 1) { require(database->getInto(key, out) && out == oldValue, "getInto lost its SST version during compaction"); }
-                else if (api == 2) {
-                    akkaradb::core::BufferArena arena; std::span<const uint8_t> value;
-                    require(database->getIntoArena(key, arena, value) && std::ranges::equal(value, oldValue), "arena read lost its SST version during compaction");
-                }
-                else if (api == 3) { require(database->exists(key), "exists returned false during compaction of a live key"); }
-                else {
-                    const std::array keys{key, secondKey};
-                    const auto batch = database->getBatch(keys);
-                    require(batch.size() == 2 && batch[0].found && batch[1].found && batch[0].value == oldValue && batch[1].value == oldValue,
-                        "batch did not retain one SST generation across compaction");
-                }
-            } catch (...) { readFailure = std::current_exception(); }
-        }};
-        const bool entered = gate->wait();
+        fs::path originalSst;
+        for (const auto& file : fs::recursive_directory_iterator(dir)) {
+            if (file.path().extension() == ".aksst") { originalSst = file.path(); }
+        }
+        require(!originalSst.empty(), "point compaction fixture has no SST");
+        const size_t readerCount = api == 5 ? 129 : 1; // Exercise the owning fallback when every hazard slot is occupied.
+        gate->arm(SstIntegrityGate::Boundary::MISS, readerCount);
+        std::vector<std::exception_ptr> readFailures(readerCount);
+        std::vector<std::jthread> readers;
+        readers.reserve(readerCount);
         try {
-            require(entered, "reader did not reach the compaction boundary");
+            for (size_t i = 0; i < readerCount; ++i) {
+                readers.emplace_back([&, i] {
+                    try {
+                        std::vector<uint8_t> out;
+                        if (api == 0 || api == 5) { require(database->get(key) == std::optional{oldValue}, "get lost its SST version during compaction"); }
+                        else if (api == 1) { require(database->getInto(key, out) && out == oldValue, "getInto lost its SST version during compaction"); }
+                        else if (api == 2) {
+                            akkaradb::core::BufferArena arena; std::span<const uint8_t> value;
+                            require(database->getIntoArena(key, arena, value) && std::ranges::equal(value, oldValue), "arena read lost its SST version during compaction");
+                        }
+                        else if (api == 3) { require(database->exists(key), "exists returned false during compaction of a live key"); }
+                        else {
+                            const std::array keys{key, secondKey};
+                            const auto batch = database->getBatch(keys);
+                            require(batch.size() == 2 && batch[0].found && batch[1].found && batch[0].value == oldValue && batch[1].value == oldValue,
+                                "batch did not retain one SST generation across compaction");
+                        }
+                    } catch (...) { readFailures[i] = std::current_exception(); }
+                });
+            }
+            require(gate->wait(), "readers did not reach the compaction boundary");
             database->put(key, newValue); database->put(secondKey, newValue); database->forceFlush();
             require(waitUntil([&] { return database->stats().sst.compactionsCompleted != 0; }), "compaction did not complete while the read was paused");
-        } catch (...) { gate->release(); reader.join(); throw; }
-        gate->release(); reader.join();
-        if (readFailure) { std::rethrow_exception(readFailure); }
+            require(fs::exists(originalSst), "compaction deleted the SST pinned by a paused read");
+        } catch (...) { gate->release(); throw; }
+        gate->release();
+        for (auto& reader : readers) { reader.join(); }
+        for (const auto& failure : readFailures) { if (failure) { std::rethrow_exception(failure); } }
+        require(waitUntil([&] { return !fs::exists(originalSst); }), "compaction input remained pinned after the read returned");
         require(database->get(key) == std::optional{newValue}, "current get did not select the compacted head");
         database->close(); database.reset();
         database = akkaradb::engine::AkkEngine::open(options);
@@ -475,12 +522,76 @@ void runSstRangeCompactionRegression() {
     }
 }
 
+void runMixedRangeCloseRegression() {
+    using Engine = akkaradb::engine::AkkEngine;
+    using Consistency = akkaradb::engine::AkkEngineOptions::ScanConsistencyMode;
+    for (const auto mode : {Consistency::WEAK_ORDERED, Consistency::PINNED_SNAPSHOT}) {
+        const auto dir = fs::current_path() / ".bench-tmp" / ("mixed-range-close-" + std::to_string(static_cast<int>(mode)));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        auto options = persistentOptions(dir);
+        options.runtime.scanConsistency = mode;
+        options.sst.blockCacheBytes = 0;
+        auto database = Engine::open(options);
+        const std::array<uint8_t, 1> deleted{0x7f}, updated{0x80}, disk{0xfe}, end{0xff};
+        const auto older = bytes("older"), newer = bytes("newer");
+        for (const auto& key : {deleted, updated, disk, end}) { database->put(key, older); }
+        database->forceFlush();
+        database->remove(deleted);
+        database->put(updated, newer);
+        require(database->count(deleted, end) == 2 && database->count(updated, updated) == 0,
+            "range count changed bounds or included a tombstone");
+
+        for (const bool start : {false, true}) {
+            akkaradb::core::BufferArena arena;
+            std::optional scan{database->scan(arena, deleted, end)};
+            auto row = start ? scan->begin() : decltype(scan->begin()){};
+            std::atomic<bool> closed{false};
+            std::exception_ptr closeFailure;
+            std::thread closer{[&] {
+                try { database->close(); } catch (...) { closeFailure = std::current_exception(); }
+                closed = true;
+            }};
+            try {
+                require(waitUntil([&] {
+                    try { (void)database->get(deleted); }
+                    catch (const std::runtime_error&) { return true; }
+                    return false;
+                }), "close did not stop admitting new operations");
+                require(!closed, "close did not wait for the captured scan");
+                if (start) {
+                    require(row != scan->end() && std::ranges::equal(row->key, updated) && std::ranges::equal(row->value, newer),
+                        "mixed scan chose an obsolete value or an unsigned key out of order");
+                    ++row;
+                    require(row != scan->end() && std::ranges::equal(row->key, disk) && std::ranges::equal(row->value, older),
+                        "mixed scan lost the borrowed SST row during close");
+                    ++row;
+                    require(row == scan->end(), "mixed scan emitted the exclusive bound");
+                    require(waitUntil([&] { return closed.load(); }), "exhausted scan still held close open");
+                }
+            } catch (...) { scan.reset(); closer.join(); throw; }
+            scan.reset();
+            closer.join();
+            if (closeFailure) { std::rethrow_exception(closeFailure); }
+            if (!start) {
+                database = Engine::open(options);
+                database->remove(deleted);
+                database->put(updated, newer);
+            }
+        }
+        database.reset();
+        fs::remove_all(dir, ec);
+    }
+}
+
 void runSstIntegrityRegressions() {
     runSstMemtableFrontierRegression();
     runSstCloseFlushRegression();
     runSstCommitFrontierCompactionRegression();
     runSstRangeCompactionRegression();
+    runMixedRangeCloseRegression();
     runSstScanBlobGcRegression();
+    runSstFirstPublicationRegression();
     runSstPointCompactionRegression();
     runSstPromotionRegression();
     runSstBlobGcRegression();

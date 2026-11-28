@@ -29,7 +29,107 @@ void notifyFlushResolution() noexcept {
     }
 }
 
+[[nodiscard]] std::atomic<uint64_t>* ensureStandaloneCompletionRing() {
+    auto* ring = standaloneCompletionRing.load(std::memory_order_seq_cst);
+    if (!ring) {
+        std::lock_guard lock{commitMu};
+        ring = standaloneCompletionRing.load(std::memory_order_relaxed);
+        if (!ring) {
+            standaloneCompletionRingStorage = std::make_unique<std::atomic<uint64_t>[]>(commitWindowSize);
+            ring = standaloneCompletionRingStorage.get();
+            standaloneCompletionRing.store(ring, std::memory_order_seq_cst);
+        }
+    }
+    return ring;
+}
+
+void recordStandaloneCompletion(std::atomic<uint64_t>* ring, uint64_t seq) {
+    auto frontier = committedSeq.load(std::memory_order_seq_cst);
+    if (seq <= frontier) { return; }
+    if (seq - frontier > commitWindowSize) {
+        std::lock_guard lock{commitMu};
+        frontier = committedSeq.load(std::memory_order_seq_cst);
+        if (seq <= frontier) { return; }
+        if (seq - frontier > commitWindowSize) {
+            completedSeqOverflow.insert(seq);
+            standaloneCompletionOverflow.store(true, std::memory_order_seq_cst);
+            return;
+        }
+    }
+    // The previous occupant is already below the frontier. The frontier
+    // cannot pass this unresolved sequence before its owner installs the tag.
+    ring[seq & (commitWindowSize - 1u)].store(seq, std::memory_order_seq_cst);
+}
+
+[[nodiscard]] bool moveStandaloneOverflowCompletion(std::atomic<uint64_t>* ring, uint64_t seq) {
+    if (!standaloneCompletionOverflow.load(std::memory_order_seq_cst)) { return false; }
+    std::lock_guard lock{commitMu};
+    const auto entry = completedSeqOverflow.find(seq);
+    if (entry == completedSeqOverflow.end()) { return false; }
+    ring[seq & (commitWindowSize - 1u)].store(seq, std::memory_order_seq_cst);
+    completedSeqOverflow.erase(entry);
+    if (completedSeqOverflow.empty()) { standaloneCompletionOverflow.store(false, std::memory_order_seq_cst); }
+    return true;
+}
+
+void notifyStandaloneSequenceWaiters() {
+    // The frontier CAS precedes this check in the SC order. A waiter either
+    // sees the new frontier after registering or is included in the notify.
+    if (sequenceWaiters.load(std::memory_order_seq_cst) != 0) {
+        { std::lock_guard lock{commitMu}; }
+        commitCv.notify_all();
+    }
+}
+
+void markStandaloneWriteResolved(uint64_t first, uint64_t last) {
+    auto frontier = committedSeq.load(std::memory_order_seq_cst);
+    if (last <= frontier) { return; }
+    bool advanced = first <= frontier + 1u &&
+        committedSeq.compare_exchange_strong(frontier, last, std::memory_order_seq_cst);
+    auto* ring = standaloneCompletionRing.load(std::memory_order_seq_cst);
+    if (advanced) {
+        frontier = last;
+    } else {
+        if (!ring) { ring = ensureStandaloneCompletionRing(); }
+        // Mark the end first so the head cannot be observed before the
+        // remaining entries have been recorded.
+        for (auto seq = last;; --seq) {
+            recordStandaloneCompletion(ring, seq);
+            if (seq == first) { break; }
+        }
+        frontier = committedSeq.load(std::memory_order_seq_cst);
+        if (frontier < first && first - frontier > 1u) {
+            notifyFlushResolution();
+            return;
+        }
+    }
+
+    if (ring) {
+        const auto mask = commitWindowSize - 1u;
+        while (frontier != UINT64_MAX) {
+            auto through = frontier;
+            while (through != UINT64_MAX && ring[(through + 1u) & mask].load(std::memory_order_seq_cst) == through + 1u) { ++through; }
+            if (through == frontier) {
+                if (moveStandaloneOverflowCompletion(ring, frontier + 1u)) { continue; }
+                break;
+            }
+            if (committedSeq.compare_exchange_strong(frontier, through, std::memory_order_seq_cst)) {
+                advanced = true;
+                frontier = through;
+            }
+            // Recheck after publishing. A registrar that still saw the old
+            // frontier could have installed the next tag during the CAS.
+        }
+    }
+    if (advanced) { notifyStandaloneSequenceWaiters(); }
+    notifyFlushResolution();
+}
+
 void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = false) {
+    if (!opts.components.clusterEnabled) {
+        markStandaloneWriteResolved(first, last);
+        return;
+    }
     // APPLIED reads can see out of order writes, but WAL retirement still
     // requires the contiguous publication frontier maintained here.
     if (knownContiguous && opts.runtime.parallelWriteOrder != AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE &&
@@ -59,7 +159,7 @@ void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = fal
                 }
             }
             committedSeq.store(current, std::memory_order_release);
-            wakeWaiters = atomicPutWaiters != 0 ||
+            wakeWaiters = sequenceWaiters.load(std::memory_order_relaxed) != 0 ||
                 opts.runtime.parallelWriteOrder == AkkEngineOptions::ParallelWriteOrderMode::KEY_SEQUENCE;
         }
         else {
@@ -85,15 +185,22 @@ void markWriteResolved(uint64_t first, uint64_t last, bool knownContiguous = fal
     throw std::runtime_error("AkkEngine: write outcome is uncertain; close and reopen for recovery");
 }
 
+void waitForSequenceVisibility(uint64_t target) const {
+    std::unique_lock lock{commitMu};
+    struct Waiter {
+        std::atomic<size_t>& count;
+        explicit Waiter(std::atomic<size_t>& counter) noexcept : count{counter} { count.fetch_add(1, std::memory_order_seq_cst); }
+        ~Waiter() { count.fetch_sub(1, std::memory_order_seq_cst); }
+    } waiter{sequenceWaiters};
+    commitCv.wait(lock, [this, target] {
+        return committedSeq.load(std::memory_order_seq_cst) >= target || sequenceFailed() || closed.load(std::memory_order_acquire);
+    });
+    if (sequenceFailed()) { throwSequenceFailure(); }
+}
+
 void waitForAtomicPutVisibility(uint64_t target) {
     if (committedSeq.load(std::memory_order_acquire) >= target) { return; }
-    std::unique_lock lock{commitMu};
-    ++atomicPutWaiters;
-    commitCv.wait(lock, [this, target] {
-        return committedSeq.load(std::memory_order_acquire) >= target || sequenceFailed() || closed.load(std::memory_order_acquire);
-    });
-    --atomicPutWaiters;
-    if (sequenceFailed()) { throwSequenceFailure(); }
+    waitForSequenceVisibility(target);
     if (committedSeq.load(std::memory_order_relaxed) < target) {
         throw std::runtime_error("AkkEngine: engine closed before atomic put publication");
     }
@@ -106,14 +213,7 @@ void waitForKeySequenceReadVisibility() const {
     const uint64_t target = nextSeq > 0 ? nextSeq - 1 : 0;
     if (committedSeq.load(std::memory_order_acquire) >= target) { return; }
 
-    std::unique_lock lock{commitMu};
-    commitCv.wait(
-        lock,
-        [this, target] {
-            return committedSeq.load(std::memory_order_acquire) >= target || sequenceFailed() || closed.load(std::memory_order_acquire);
-        }
-    );
-    if (sequenceFailed()) { throwSequenceFailure(); }
+    waitForSequenceVisibility(target);
 }
 
 [[nodiscard]] fs::path sequenceRecoveryDirectory() const {
@@ -151,6 +251,11 @@ void markSequenceFailed(uint64_t needsRecovery = 0) noexcept {
 void resetCommittedSeq(uint64_t seq) {
     {
         std::lock_guard lock{commitMu};
+        // Standalone resets run during recovery before writer admission.
+        if (auto* ring = standaloneCompletionRing.load(std::memory_order_relaxed)) {
+            for (size_t i = 0; i < commitWindowSize; ++i) { ring[i].store(0, std::memory_order_relaxed); }
+        }
+        standaloneCompletionOverflow.store(false, std::memory_order_relaxed);
         committedSeq.store(seq, std::memory_order_release);
         std::ranges::fill(completedSeqRing, 0);
         completedSeqOverflow.clear();
@@ -163,15 +268,31 @@ void waitForFlushResolution(uint64_t seq) {
         const uint64_t event = flushResolutionEvent.load(std::memory_order_acquire);
         if (sequenceFailed()) { throwSequenceFailure(); }
         if (seq <= committedSeq.load(std::memory_order_acquire)) { return; }
+        // Observe writer drain before the final completion checks. An admitted
+        // writer may have resolved this sequence immediately before leaving.
+        const uint64_t state = lifecycleState.load(std::memory_order_acquire);
+        const bool writersDrained = (state & LIFECYCLE_CLOSED) != 0 && (state & LIFECYCLE_OPERATION_MASK) == 0 &&
+            (!pointWriteGate || pointWritesDrained.load(std::memory_order_acquire));
         // A later, individually resolved record may be flushed across a gap.
         // Reads, compaction and WAL retirement still use their existing bounds.
-        {
+        if (!opts.components.clusterEnabled) {
+            const auto* ring = standaloneCompletionRing.load(std::memory_order_acquire);
+            const auto inRing = [this, ring, seq] {
+                return ring && ring[seq & (commitWindowSize - 1u)].load(std::memory_order_acquire) == seq;
+            };
+            if (inRing()) { return; }
+            if (standaloneCompletionOverflow.load(std::memory_order_acquire)) {
+                std::lock_guard lock{commitMu};
+                if (completedSeqOverflow.contains(seq) || inRing()) { return; }
+            }
+            if (seq <= committedSeq.load(std::memory_order_acquire)) { return; }
+        } else {
             std::lock_guard lock{commitMu};
             if (seq <= committedSeq.load(std::memory_order_relaxed) || completedSeqOverflow.contains(seq) ||
                 (!completedSeqRing.empty() && completedSeqRing[seq & (completedSeqRing.size() - 1u)] == seq)) { return; }
         }
-        const uint64_t state = lifecycleState.load(std::memory_order_acquire);
-        if ((state & LIFECYCLE_CLOSED) != 0 && (state & LIFECYCLE_OPERATION_MASK) == 0) {
+        if (writersDrained) {
+            if (sequenceFailed()) { throwSequenceFailure(); }
             throw std::runtime_error("AkkEngine: cannot flush an unresolved sequence during close");
         }
         flushResolutionEvent.wait(event, std::memory_order_acquire);
@@ -329,6 +450,7 @@ void endOperation() noexcept {
         lifecycleCv.wait(lock, [this]() { return !closing; });
         return false;
     }
+    if (pointWriteGate) { pointWriteGate->stop(); }
     if (pointReadGate) { pointReadGate->stop(); }
     lifecycleState.fetch_or(LIFECYCLE_CLOSED, std::memory_order_acq_rel);
     closed.store(true, std::memory_order_release);

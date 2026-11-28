@@ -88,7 +88,7 @@ void testNonRaftFrontierRejectsLostTailBeforeReconnect() {
         {}, {.mode = ConsistencyMode::PRIMARY_ACK}, {}, {}, 1, testClusterId(99401)};
     ClusterRuntimeOptions options; options.startupRole = NodeStartupRole::PRIMARY;
     options.clusterGroupId = 99401; options.clusterGroupEpoch = 1;
-    options.clusterMembershipPath = dir.filename().string() + ".members";
+    options.clusterMembershipPath = dir / "cluster.members";
     {
         auto n1 = makeRuntime(dir / "n1", cfg, 1, options);
         n1->setState(1, bytesOf("k"), bytesOf("A")); n1->runtime->start();

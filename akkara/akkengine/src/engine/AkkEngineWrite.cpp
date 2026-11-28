@@ -88,7 +88,7 @@ namespace akkaradb::engine {
     }
 
     void AkkEngine::Impl::put(std::span<const uint8_t> key, std::span<const uint8_t> value) {
-        OperationGuard operation{*this};
+        PointWriteAdmission operation{*this};
         if (clusterRuntime && opts.cluster.runtime.requests.enabled) {
             const auto id = newRequestId();
             const auto result = putWithRequest(id, key, value);
@@ -110,7 +110,7 @@ namespace akkaradb::engine {
     }
 
     void AkkEngine::Impl::putHinted(std::span<const uint8_t> key, std::span<const uint8_t> value, uint64_t fp64, uint64_t miniKey) {
-        OperationGuard operation{*this};
+        PointWriteAdmission operation{*this};
         if (clusterRuntime && opts.cluster.runtime.requests.enabled) {
             const auto id = newRequestId();
             const auto result = putWithRequest(id, key, value);
@@ -169,7 +169,7 @@ namespace akkaradb::engine {
     }
 
     void AkkEngine::Impl::remove(std::span<const uint8_t> key) {
-        OperationGuard operation{*this};
+        PointWriteAdmission operation{*this};
         if (clusterRuntime && opts.cluster.runtime.requests.enabled) {
             const auto id = newRequestId();
             const auto result = removeWithRequest(id, key);
@@ -191,7 +191,7 @@ namespace akkaradb::engine {
     }
 
     void AkkEngine::Impl::removeHinted(std::span<const uint8_t> key, uint64_t fp64, uint64_t miniKey) {
-        OperationGuard operation{*this};
+        PointWriteAdmission operation{*this};
         if (clusterRuntime && opts.cluster.runtime.requests.enabled) {
             const auto id = newRequestId();
             const auto result = removeWithRequest(id, key);

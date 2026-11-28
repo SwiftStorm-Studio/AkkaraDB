@@ -474,6 +474,12 @@ configurations with WAL, Blob, and VersionLog. Cluster writes follow the
 ordering rules of their replication coordinators. VersionLog admission is
 configured independently.
 
+Standalone single-key writes use striped lifetime counters. Closing the
+engine stops this admission and waits for admitted point writes and other
+operations before destroying storage. Standalone shared mutation admission
+uses a thread-selected epoch stripe. Exclusive mutation operations, including
+transaction snapshot capture and commit, acquire every stripe in order.
+
 `runtime.parallelWriteOrder` controls same-key ordering for standalone writes:
 
 | Mode | Behavior |
@@ -491,6 +497,12 @@ configured independently.
 `sequence.commitWindowSize == 0` selects the default 65,536-slot commit window.
 Explicit values are rounded up to a power of two and constrained to the
 implementation range of 64 through 2^24 slots.
+
+Standalone writers record out-of-order completions in a tagged atomic ring and
+advance the contiguous publication boundary with compare-and-exchange. A writer
+can publish its immediately contiguous range directly. Completion beyond the
+window uses a mutex-protected overflow set. Flush can inspect an individually
+resolved sequence while reads and WAL retirement use the contiguous boundary.
 
 ### 6.7 Engine Backpressure
 
@@ -842,6 +854,8 @@ in input order, including duplicates. The result vector and retained slots reuse
 their capacity for inline values when possible. Blob and forwarded reads may
 replace the slot's value buffer. Input keys must not refer to output storage.
 If the call throws, the output may be partially updated.
+Large local batches may publish their point-read counters in aggregate at
+the end of the call.
 
 ### 8.3 Range Reads
 

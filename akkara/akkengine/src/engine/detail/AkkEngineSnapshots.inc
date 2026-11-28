@@ -226,11 +226,30 @@ void prepareReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount) {
     #endif
 }
 
+void validateReplicaSnapshotRecords(std::istream& staged, uint64_t seq, uint64_t entryCount) {
+    for (uint64_t i = 0; i < entryCount; ++i) { (void)readStagedSnapshotRecord(staged, seq, i + 1, false); }
+    char extra = 0;
+    if (staged.get(extra)) { throw std::runtime_error("AkkEngine: trailing bytes in replication snapshot staging file"); }
+    if (staged.bad() || !staged.eof()) { throw std::runtime_error("AkkEngine: failed to read replication snapshot staging file"); }
+}
+
+void prepareRaftReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount) {
+    prepareReplicaSnapshotLocked(seq, entryCount);
+    const auto path = replicaSnapshotStagingPath();
+    // Raft recovery depends on this file once the install intent is durable.
+    corruptSnapshotStagingAtTestPoint(path, "snapshot.finish.before_staging_apply");
+    std::ifstream staged{path, std::ios::binary};
+    if (!staged) { throw std::runtime_error("AkkEngine: failed to open replication snapshot staging file for validation"); }
+    if (readReplicaSnapshotStagingHeader(staged) != std::pair{seq, entryCount}) {
+        throw std::runtime_error("AkkEngine: replication snapshot staging metadata mismatch");
+    }
+    validateReplicaSnapshotRecords(staged, seq, entryCount);
+}
+
 void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t partitionOwner = 0) {
     prepareReplicaSnapshotLocked(seq, entryCount);
 
     const auto path = replicaSnapshotStagingPath();
-    corruptSnapshotStagingAtTestPoint(path, "snapshot.finish.before_staging_apply");
     std::ifstream staged{path, std::ios::binary};
     if (!staged) { throw std::runtime_error("AkkEngine: failed to open replication snapshot staging file for apply"); }
 
@@ -243,9 +262,7 @@ void finishReplicaSnapshotLocked(uint64_t seq, uint64_t entryCount, uint64_t par
         // Validate scratch storage before reserving a local commit slot.
         // A corrupt receive can then reconnect without leaving a sequence gap.
         const auto entriesOffset = staged.tellg();
-        for (uint64_t i = 0; i < stagedEntryCount; ++i) { (void)readStagedSnapshotRecord(staged, 0, i + 1, false); }
-        char extra = 0;
-        if (staged.get(extra)) { throw std::runtime_error("AkkEngine: trailing bytes in replication snapshot staging file"); }
+        validateReplicaSnapshotRecords(staged, 0, stagedEntryCount);
         staged.clear();
         staged.seekg(entriesOffset);
         if (!staged) { throw std::runtime_error("AkkEngine: cannot rewind partition snapshot staging file"); }

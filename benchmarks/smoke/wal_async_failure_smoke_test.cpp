@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -30,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -125,7 +127,7 @@ namespace {
             options.execution = wal::WalExecutionMode::ASYNC;
             options.syncPolicy = wal::WalSyncPolicy::NEVER;
             options.backpressure = wal::WalBackpressureMode::BLOCK;
-            options.shardCount = 1;
+            options.shardCount = 16;
             options.groupN = 128;
             options.groupMicros = 1000;
             options.groupBytes = 4ULL * 1024ULL * 1024ULL;
@@ -134,10 +136,12 @@ namespace {
             auto writer = wal::WalWriter::create(dir, options);
             const std::vector<uint8_t> key{'w', 'a', 'l', '-', 'k'};
             const std::vector<uint8_t> value(4096, static_cast<uint8_t>('v'));
+            constexpr uint64_t fingerprint = 15; // Fail the last WAL shard.
+            writer->throwIfFailed();
 
             bool appendFailed = false;
             for (uint64_t seq = 1; seq <= 16; ++seq) {
-                try { writer->append(bytes(key), bytes(value), seq, 0, 0, wal::WalAppendAck::ENQUEUED); }
+                try { writer->append(bytes(key), bytes(value), seq, 0, fingerprint, wal::WalAppendAck::ENQUEUED); }
                 catch (const std::runtime_error&) {
                     appendFailed = true;
                     break;
@@ -155,8 +159,15 @@ namespace {
             require(snap.pendingEntries == 0, "failed async WAL queue must be drained");
             require(snap.pendingBytes == 0, "failed async WAL queue bytes must be cleared");
 
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                bool reported = false;
+                try { writer->throwIfFailed(); }
+                catch (const std::runtime_error& error) { reported = std::string_view{error.what()} == "WAL injected write failure"; }
+                require(reported, "writer must retain the last shard's async failure");
+            }
+
             bool subsequentAppendFailed = false;
-            try { writer->append(bytes(key), bytes(value), 100, 0, 0, wal::WalAppendAck::ENQUEUED); }
+            try { writer->append(bytes(key), bytes(value), 100, 0, fingerprint, wal::WalAppendAck::ENQUEUED); }
             catch (const std::runtime_error&) { subsequentAppendFailed = true; }
             require(subsequentAppendFailed, "poisoned async WAL writer must reject subsequent appends");
         }
@@ -257,12 +268,33 @@ namespace {
             { std::ifstream input{path, std::ios::binary}; input.read(reinterpret_cast<char*>(prefix.data()), prefix.size()); require(bool(input), "failed to read synced WAL header"); }
             // Identical sequences cannot reveal loss through a maximum-sequence check.
             writer->append(second, value, 7, 0, 0, wal::WalAppendAck::SYNCED);
-            { std::array<uint8_t, wal::WalSegmentHeader::SIZE> current{};
+            std::array<uint8_t, wal::WalSegmentHeader::SIZE> current{};
+            {
                 std::ifstream input{path, std::ios::binary}; input.read(reinterpret_cast<char*>(current.data()), current.size());
                 require(wal::WalSegmentHeader::deserialize(current.data()).publishedBytes == fs::file_size(path), "SYNCED ack did not publish its complete record boundary"); }
             writer->close(); writer.reset();
             const auto complete = wal::WalRecovery::recover({.walDir = dir}, [](const auto&) {});
             require(complete.corruptSegments == 0 && complete.entriesReplayed == 2, "valid same-sequence WAL recovery failed");
+
+            // Model a crash after syncing the segment while its checkpoint replacement is incomplete.
+            auto checkpoint = path;
+            checkpoint += ".checkpoint";
+            auto temporary = checkpoint;
+            temporary += ".tmp";
+            const auto writeCheckpointImage = [](const fs::path& file, std::span<const uint8_t> image) {
+                std::ofstream output{file, std::ios::binary | std::ios::trunc};
+                output.write(reinterpret_cast<const char*>(image.data()), image.size());
+                output.close();
+                require(bool(output), "failed to write crash image");
+            };
+            writeCheckpointImage(checkpoint, prefix);
+            writeCheckpointImage(temporary, std::span{current}.first(current.size() / 2));
+            const auto interrupted = wal::WalRecovery::recover({.walDir = dir}, [](const auto&) {});
+            require(interrupted.corruptSegments == 0 && interrupted.entriesReplayed == 2,
+                "incomplete temporary checkpoint prevented recovery of synchronized WAL");
+            fs::remove(temporary);
+            writeCheckpointImage(checkpoint, current);
+
             fs::resize_file(path, firstBytes);
             const auto lost = wal::WalRecovery::recover({.walDir = dir, .checkpointSeq = 7}, [](const auto&) {});
             require(lost.corruptSegments == 1, "record-aligned loss below the checkpoint was accepted");
@@ -393,6 +425,88 @@ namespace {
         throw std::runtime_error(message);
     }
 
+    void testInlineFailureRemainsSynchronous() {
+        const fs::path dir = fs::temp_directory_path() / "akkaradb_wal_inline_failure_smoke";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        setWalFailureInjection("1");
+        try {
+            wal::WalOptions options;
+            options.execution = wal::WalExecutionMode::INLINE;
+            options.syncPolicy = wal::WalSyncPolicy::NEVER;
+            options.shardCount = 2;
+            auto writer = wal::WalWriter::create(dir, options);
+            writer->append(bytes("first"), bytes("value"), 1, 0, 1);
+            requireRuntimeError([&] { writer->append(bytes("first"), bytes("value"), 2, 0, 1); },
+                "inline append must report the injected failure directly");
+            writer->throwIfFailed();
+            require(writer->snapshot().healthy && writer->snapshot().asyncFailures == 0,
+                "inline failure must not appear as a background failure");
+            writer->append(bytes("second"), bytes("value"), 3, 0, 2);
+            writer->close();
+        }
+        catch (...) {
+            clearWalFailureInjection();
+            throw;
+        }
+        clearWalFailureInjection();
+        fs::remove_all(dir, ec);
+    }
+
+    void testPruneDuringSegmentRotation() {
+        constexpr uint64_t checkpoint = 12;
+        constexpr uint64_t lastSequence = 48;
+        const auto dir = fs::temp_directory_path() / "akkaradb_wal_prune_rotation_smoke";
+        std::error_code cleanupError;
+        setWalSegmentBytes("2048");
+        try {
+            for (const auto execution : {wal::WalExecutionMode::INLINE, wal::WalExecutionMode::ASYNC}) {
+                fs::remove_all(dir, cleanupError);
+                wal::WalOptions options;
+                options.execution = execution;
+                options.syncPolicy = wal::WalSyncPolicy::ON_SYNC_ACK;
+                options.shardCount = 2;
+                auto writer = wal::WalWriter::create(dir, options);
+                const std::vector<uint8_t> value(512, 'v');
+                const auto append = [&](uint64_t seq) {
+                    writer->append(bytes("rotation"), bytes(value), seq, 0, 2 + seq % 2, wal::WalAppendAck::WRITTEN);
+                };
+                for (uint64_t seq = 1; seq <= checkpoint; ++seq) { append(seq); }
+                writer->forceSync();
+                require(findWalSegments(dir).size() > options.shardCount, "prune fixture has no closed segment");
+
+                std::barrier start{2};
+                std::exception_ptr failure;
+                std::jthread appender{[&] {
+                    start.arrive_and_wait();
+                    try { for (uint64_t seq = checkpoint + 1; seq <= lastSequence; ++seq) { append(seq); } }
+                    catch (...) { failure = std::current_exception(); }
+                }};
+                start.arrive_and_wait();
+                for (int pass = 0; pass < 4; ++pass) { writer->pruneUntil(checkpoint); }
+                appender.join();
+                if (failure) { std::rethrow_exception(failure); }
+                writer->close();
+                writer.reset();
+
+                std::array<bool, lastSequence + 1> recovered{};
+                const auto result = wal::WalRecovery::recover({.walDir = dir}, [&](const wal::WalRecoveredEntry& entry) {
+                    require(entry.seq <= lastSequence && !recovered[entry.seq] && entry.value == value, "invalid WAL entry after pruning");
+                    recovered[entry.seq] = true;
+                });
+                require(result.corruptSegments == 0 && !recovered[1], "pruning failed to retire the oldest covered segment");
+                require(std::ranges::all_of(std::span{recovered}.subspan(checkpoint + 1), [](bool found) { return found; }),
+                    "pruning lost WAL entries past the recovery checkpoint");
+            }
+        }
+        catch (...) {
+            clearWalSegmentBytes();
+            throw;
+        }
+        clearWalSegmentBytes();
+        fs::remove_all(dir, cleanupError);
+    }
+
     void testForceSyncSkipsCleanShards() {
         for (const auto execution : {wal::WalExecutionMode::INLINE, wal::WalExecutionMode::ASYNC}) {
             const fs::path dir = fs::temp_directory_path() / (execution == wal::WalExecutionMode::INLINE
@@ -462,6 +576,15 @@ namespace {
             require(stats.wal.pendingEntries == 0 && stats.wal.pendingBytes == 0, "engine stats must expose an empty failed WAL queue");
 
             requireRuntimeError([&] { (void)engine->get(bytes(key)); }, "engine get must reject reads after WAL failure");
+            std::vector<uint8_t> out;
+            requireRuntimeError([&] { (void)engine->getInto(bytes(key), out); }, "engine getInto must reject reads after WAL failure");
+            akkaradb::core::BufferArena arena;
+            std::span<const uint8_t> arenaValue;
+            requireRuntimeError([&] { (void)engine->getIntoArena(bytes(key), arena, arenaValue); },
+                "engine getIntoArena must reject reads after WAL failure");
+            const std::array keys{bytes(key)};
+            std::vector<akkaradb::engine::AkkEngine::BatchGetResult> batch;
+            requireRuntimeError([&] { engine->getBatchInto(keys, batch); }, "engine getBatchInto must reject reads after WAL failure");
             requireRuntimeError([&] { engine->put(bytes(key), bytes(value)); }, "engine put must reject writes after WAL failure");
             requireRuntimeError([&] { (void)engine->exists(bytes(key)); }, "engine exists must reject reads after WAL failure");
             requireRuntimeError([&] { engine->forceFlush(); }, "engine forceFlush must reject work after WAL failure");
@@ -486,6 +609,7 @@ int main(int argc, char** argv) {
         }
         if (argc != 1) { throw std::invalid_argument("unexpected WAL test arguments"); }
         testAsyncRotationFailurePoisonsWriter();
+        testInlineFailureRemainsSynchronous();
         testRecoveryStopsAfterCorruptSegmentWithinShard();
         testRecoveryStopsAfterInvalidSegmentHeader();
         testSnapshotRecoveryPreservesWalOrder();
@@ -497,6 +621,7 @@ int main(int argc, char** argv) {
         testRecoveryChecksPublishedRecordBoundary();
         testWalRejectsUnsupportedFormat();
         testWriterTruncatesCorruptTailBeforeAppending();
+        testPruneDuringSegmentRotation();
         testForceSyncSkipsCleanShards();
         testEnginePropagatesAsyncWalFailure();
         return 0;

@@ -219,10 +219,13 @@ void testMirrorRecoveryEngineApi() {
         return stats.mirrorAuthorityLeaderNodeId == 1 && stats.mirrorAuthorityPrimaryNodeId == 1 && stats.mirrorAuthorityEpoch == 1;
     }, std::chrono::seconds{30}));
     AKK_CLUSTER_CHECK(!n1->recoverMirrorWrite());
-    // WAL serialization rejects this synchronously, after authority BEGIN.
+    // Storage validation fails inside ordered admission, after authority BEGIN.
     const std::vector<uint8_t> oversizedKey(65536, 'x');
     bool failed = false;
-    try { n1->put(oversizedKey, bytesOf("invalid")); } catch (const std::invalid_argument&) { failed = true; }
+    try { n1->put(oversizedKey, bytesOf("invalid")); }
+    catch (const ClusterRoutingError& error) {
+        failed = error.outcomeUnknown() && std::string_view{error.what()}.find("65535-byte storage limit") != std::string_view::npos;
+    }
     AKK_CLUSTER_CHECK(failed && n1->stats().cluster.mirrorWritePending);
     auto recovery = std::async(std::launch::async, [&] {
         try { (void)n1->recoverMirrorWrite(); return false; } catch (const std::runtime_error&) { return true; }

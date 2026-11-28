@@ -143,7 +143,8 @@ void testRaftSnapshotPreservesCommittedPrefix(bool streamed, bool equalBoundary)
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryInstall(config, boundary, 2, {.done = false, .value = '1'})));
         AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, 2, 2, 2)));
-        AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1 && runtime->hasState(2, "k", "2"));
+        AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
+        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->hasState(2, "k", "2"); }));
     }
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryInstall(config, boundary, 2, {.includeEntry = !streamed, .value = '1'})));
     const auto response = peer.receiveFrame();
@@ -151,7 +152,9 @@ void testRaftSnapshotPreservesCommittedPrefix(bool streamed, bool equalBoundary)
     uint64_t acknowledged = 0;
     for (unsigned i = 0; i < 8; ++i) { acknowledged |= uint64_t{response.payload.at(9 + i)} << (8 * i); }
     AKK_CLUSTER_CHECK(acknowledged >= boundary && runtime->snapshotsInstalled == 0);
-    AKK_CLUSTER_CHECK(runtime->runtime->raftStats().appliedIndex == 2 && runtime->hasState(2, "k", "2"));
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        return runtime->runtime->raftStats().appliedIndex == 2 && runtime->hasState(2, "k", "2");
+    }));
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, 2, 2, 2)));
     AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1 && runtime->hasState(2, "k", "2"));
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryInstall(config, 3, 3, {.done = false})));
@@ -212,7 +215,10 @@ void testRaftSnapshotAdmissionRace(bool changesTerm) {
     gate.release();
     const auto first = competing.get(), second = snapshot.get();
     AKK_CLUSTER_CHECK(first.payload.at(8) == 1 && second.payload.at(8) == (changesTerm ? 0 : 1));
-    AKK_CLUSTER_CHECK(runtime->snapshotsInstalled == 0 && runtime->runtime->raftStats().appliedIndex == 2 && runtime->hasState(2, "k", "2"));
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        return runtime->runtime->raftStats().appliedIndex == 2 && runtime->hasState(2, "k", "2");
+    }));
+    AKK_CLUSTER_CHECK(runtime->snapshotsInstalled == 0);
     peer.close(); other.close(); runtime->runtime->close();
 }
 
@@ -282,7 +288,8 @@ void testRaftSnapshotStagingSynchronization(bool fails) {
     runtime->runtime->start();
     RaftTestSocket peer; openRaftTestPeer(peer, 34111, 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, 1, {snapshotBoundaryMutation(2, 1, 'b', '1')})));
-    AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1 && runtime->hasState(1, "b", "1"));
+    AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
+    AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->hasState(1, "b", "1"); }));
     auto staged = std::async(std::launch::async, [&] {
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryInstall(config, 3, 3, {.done = false})));
         return peer.receiveFrame();

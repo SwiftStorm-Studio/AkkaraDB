@@ -31,13 +31,12 @@ bool installSnapshotStream(const NodeInfo& peer, uint64_t term, InstallSnapshotR
         if (!logIndex && lastIncludedIndex_ > 0) { logIndex = lastIncludedIndex_; }
         if (!logIndex || *logIndex > commitIndex_) { return false; }
         logIndexValue = *logIndex;
-        snapshotRequests = requestState_;
         if (resultStore_) {
             try { resultSnapshot = resultStore_->capture(); }
             catch (const TransactionSnapshotUnavailable&) { return false; }
+            // A fresh store can precede the first update of requestState_.
+            snapshotRequests = {resultSnapshot->floor, resultSnapshot->generation, logIndexValue, 0, 0};
         }
-        snapshotRequests.sequence = resultSnapshot ? logIndexValue : 0;
-        snapshotRequests.count = snapshotRequests.bytes = 0;
         logTermValue = termAt(logIndexValue);
         configurationGeneration = lastConfigurationGeneration_;
         committedMembers = committedMembers_;

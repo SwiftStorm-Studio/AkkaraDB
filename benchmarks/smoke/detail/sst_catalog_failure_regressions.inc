@@ -182,10 +182,15 @@ void testSstCompactionTerminalIoFailure() {
         auto manifest = mf::Manifest::create(dir / "external.akmf", fast);
         sst::SSTManager::Options options; options.maxLevels = 2; options.maxL0Files = 2; options.compactThreads = 2;
         auto manager = sst::SSTManager::create(dir, options, manifest.get());
+        manager->throwIfBackgroundFailed();
         manager->flush(std::vector{record(a, old, 1), record(z, old, 2)});
         fault.arm(false);
         manager->flush(std::vector{record(z, old, 3)});
-        waitForSst([&] { return manager->compactionSnapshot().compactionFailures != 0; });
+        waitForSst([&] {
+            try { manager->throwIfBackgroundFailed(); }
+            catch (const std::runtime_error&) { return true; }
+            return false;
+        });
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
         require(manager->compactionSnapshot().compactionFailures == 1 && manager->compactionSnapshot().compactionsCompleted == 0,
                 "compaction retried after an uncertain commit outcome");

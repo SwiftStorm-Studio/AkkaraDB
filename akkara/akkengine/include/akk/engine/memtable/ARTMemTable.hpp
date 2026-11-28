@@ -31,7 +31,7 @@ namespace akkaradb::engine::memtable {
         public:
             static constexpr uint8_t MAX_VERSIONS_PER_KEY = 4;
 
-            // A zero generator initial size selects 4 KiB for scans and the BufferArena default for flushes.
+            // A zero generator initial size uses a heap-allocated scan frame and the BufferArena default for flushes.
             explicit ARTMemTable(
                 size_t dataArenaInitialBlockSize = core::BufferArena::DEFAULT_INITIAL_BLOCK_SIZE,
                 size_t dataArenaMaxBlockSize = core::BufferArena::DEFAULT_MAX_BLOCK_SIZE,

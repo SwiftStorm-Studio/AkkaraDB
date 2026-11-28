@@ -40,6 +40,39 @@ void testSharedSstBlockCache() {
                 "reader teardown leaked cache entries or invalidated active pins");
         }
     }
+    {
+        constexpr uint64_t capacity = 512 * 1024 + 1;
+        auto cache = std::make_shared<sst::SSTReader::BlockCache>(capacity);
+        std::vector<std::vector<uint8_t>> keys(384);
+        std::vector<akkaradb::core::RecordView> rows;
+        rows.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            keys[i] = {static_cast<uint8_t>(i >> 8), static_cast<uint8_t>(i)};
+            rows.push_back(record(keys[i], value, i + 1));
+        }
+        sst::SSTWriter::Options writer;
+        writer.blockSize = 4096;
+        (void)sst::SSTWriter::write(root / "many.aksst", rows, writer);
+        auto reader = sst::SSTReader::open(root / "many.aksst", {.sharedBlockCache = cache});
+        auto other = sst::SSTReader::open(root / "one.aksst", {.sharedBlockCache = cache});
+        require(reader && other, "could not open shared-cache eviction fixtures");
+        const auto first = reader->getPinned(keys.front());
+        require(first.has_value(), "could not pin the first block");
+        for (size_t i = 1; i < keys.size(); ++i) {
+            const auto row = reader->getPinned(keys[i]);
+            require(row && row->view.seq() == i + 1, "cache eviction changed a lookup result");
+        }
+        const auto stats = cache->stats();
+        require(stats.capacityBytes == capacity && stats.residentBytes <= capacity &&
+                stats.entries > 0 && stats.entries < keys.size(), "shared-cache eviction exceeded its total budget");
+        require(other->getPinned(key).has_value(), "could not cache the second reader's block");
+        reader.reset();
+        const auto remaining = cache->stats();
+        require(remaining.entries == 1 && remaining.residentBytes > 0 && first->toOwned().value == value,
+            "reader teardown must preserve the other reader and the evicted pin");
+        other.reset();
+        require(cache->stats().entries == 0 && cache->stats().residentBytes == 0, "reader teardown leaked cache entries");
+    }
     sst::SSTManager::Options options; options.compactionMode = sst::SSTCompactionMode::DISABLED;
     options.blockCacheBytes = 8192;
     auto manager = sst::SSTManager::create(root / "managed", options);
