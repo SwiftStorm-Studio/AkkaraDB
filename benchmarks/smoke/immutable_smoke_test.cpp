@@ -24,7 +24,6 @@ namespace {
         akkaradb::Immutable<std::string> value;
     };
 
-    AKKARADB_QUERYABLE(Record, id, value)
 
     template <typename F>
     void requireRejected(F&& f) {

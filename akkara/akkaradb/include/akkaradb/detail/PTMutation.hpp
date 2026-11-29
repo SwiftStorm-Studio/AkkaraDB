@@ -11,6 +11,7 @@
 #pragma once
 
 void put(const Entity& entity) {
+    QueryIndexWrite indexWrite{*this};
     resetTempBuffers();
     Entity workingEntity = entity;
     const PK& pk = entity.*PrimaryKeyPtr;
@@ -128,6 +129,7 @@ void put(const Entity& entity) {
 }
 
 void remove(const PK& pk) {
+    QueryIndexWrite indexWrite{*this};
     resetTempBuffers();
     const auto stableRowId = rowIdOf(pk);
     makePkKey(pk, pkKeyBuffer_);
@@ -162,6 +164,7 @@ void upsert(const PK& pk, std::function<void(Entity &)> update) {
 }
 
 void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
+    QueryIndexWrite indexWrite{*this};
     const PK& newPk = entity.*PrimaryKeyPtr;
     if (oldPk == newPk) {
         put(entity);

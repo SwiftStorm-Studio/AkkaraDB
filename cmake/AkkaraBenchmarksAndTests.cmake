@@ -146,7 +146,7 @@ set(AKKARADB_COMMON_TEST_TARGETS
         akkaradb_parallel_memtable_visibility_smoke_test|benchmarks/smoke/parallel_memtable_visibility_smoke_test.cpp
         akkaradb_sequence_reservation_smoke_test|benchmarks/smoke/sequence_reservation_smoke_test.cpp
         akkaradb_memtable_read_routing_smoke_test|benchmarks/smoke/memtable_read_routing_smoke_test.cpp
-        akkaradb_query_planner_smoke_test|benchmarks/smoke/query_planner_smoke_test.cpp
+        akkaradb_aot_query_smoke_test|benchmarks/smoke/aot_query_smoke_test.cpp
         akkaradb_packed_table_mutation_smoke_test|benchmarks/smoke/packed_table_mutation_smoke_test.cpp
         akkaradb_immutable_smoke_test|benchmarks/smoke/immutable_smoke_test.cpp
         akkaradb_version_log_admission_visibility_smoke_test|benchmarks/smoke/version_log_admission_visibility_smoke_test.cpp
@@ -322,7 +322,7 @@ set(AKKARADB_SMOKE_TEST_TARGETS
         akkaradb_parallel_memtable_visibility_smoke_test
         akkaradb_sequence_reservation_smoke_test
         akkaradb_memtable_read_routing_smoke_test
-        akkaradb_query_planner_smoke_test
+        akkaradb_aot_query_smoke_test
         akkaradb_packed_table_mutation_smoke_test
         akkaradb_immutable_smoke_test
         akkaradb_version_log_admission_visibility_smoke_test

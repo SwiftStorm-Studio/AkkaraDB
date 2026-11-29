@@ -14,8 +14,10 @@
 #include "binpack/BinPack.hpp"
 #include "binpack/detail/MemberPtrTraits.hpp"
 #include "detail/Hash.hpp"
+#include "detail/FieldValue.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
+#include "akk/engine/detail/QueryIndexReader.hpp"
 #include "akk/core/buffer/BufferArena.hpp"
 #include "akk/core/record/KeyFingerprint.hpp"
 
@@ -26,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -50,35 +53,12 @@ namespace akkaradb {
             std::array<std::mutex, stripeCount> stripes;
             std::mutex rowIdMutex;
             RowId nextUnreserved = 0;
+            std::mutex queryIndexMutex;
+            size_t activeTableWrites = 0;
+            uint64_t tableWriteEpoch = 0;
+            std::vector<std::array<uint8_t, 8>> coveredIndexes;
         };
     }
-
-    #define AKKARADB_QUERYABLE_FIELD(Type, Field) ::akkaradb::query::Column<&Type::Field> Field{};
-    #define AKKARADB_DETAIL_EMPTY()
-    #define AKKARADB_DETAIL_DEFER(Id) Id AKKARADB_DETAIL_EMPTY()
-    #define AKKARADB_DETAIL_OBSTRUCT(...) __VA_ARGS__ AKKARADB_DETAIL_DEFER(AKKARADB_DETAIL_EMPTY)()
-    #define AKKARADB_DETAIL_EVAL(...) AKKARADB_DETAIL_EVAL1(AKKARADB_DETAIL_EVAL1(AKKARADB_DETAIL_EVAL1(__VA_ARGS__)))
-    #define AKKARADB_DETAIL_EVAL1(...) AKKARADB_DETAIL_EVAL2(AKKARADB_DETAIL_EVAL2(AKKARADB_DETAIL_EVAL2(__VA_ARGS__)))
-    #define AKKARADB_DETAIL_EVAL2(...) AKKARADB_DETAIL_EVAL3(AKKARADB_DETAIL_EVAL3(AKKARADB_DETAIL_EVAL3(__VA_ARGS__)))
-    #define AKKARADB_DETAIL_EVAL3(...) AKKARADB_DETAIL_EVAL4(AKKARADB_DETAIL_EVAL4(AKKARADB_DETAIL_EVAL4(__VA_ARGS__)))
-    #define AKKARADB_DETAIL_EVAL4(...) AKKARADB_DETAIL_EVAL5(AKKARADB_DETAIL_EVAL5(AKKARADB_DETAIL_EVAL5(__VA_ARGS__)))
-    #define AKKARADB_DETAIL_EVAL5(...) __VA_ARGS__
-    #define AKKARADB_DETAIL_FOR_EACH(Macro, Type, Field, ...) \
-        Macro(Type, Field) \
-        __VA_OPT__(AKKARADB_DETAIL_OBSTRUCT(AKKARADB_DETAIL_FOR_EACH_AGAIN)()(Macro, Type, __VA_ARGS__))
-    #define AKKARADB_DETAIL_FOR_EACH_AGAIN() AKKARADB_DETAIL_FOR_EACH
-
-    #define AKKARADB_QUERYABLE(Type, ...) \
-        [[nodiscard, maybe_unused]] inline auto akkaradbQueryProxy(::akkaradb::query::ProxyTag<Type>) { \
-            struct Proxy { \
-                AKKARADB_DETAIL_EVAL(AKKARADB_DETAIL_FOR_EACH(AKKARADB_QUERYABLE_FIELD, Type, __VA_ARGS__)) \
-            }; \
-            return Proxy{}; \
-        }
-
-    #define AKKARADB_ENTITY(Type, PrimaryKey, ...) \
-        AKKARADB_REF_ENTITY(Type, PrimaryKey); \
-        AKKARADB_QUERYABLE(Type, PrimaryKey __VA_OPT__(,) __VA_ARGS__)
 
     template <typename T>
     struct ForeignKeyValueTraits {
@@ -206,6 +186,11 @@ namespace akkaradb {
                 Entity value;
             };
 
+        private:
+    #include "detail/PTDefs.hpp"
+    #include "detail/query/IndexAccess.hpp"
+
+        public:
             PackedTable(PackedTable&&) noexcept = default;
             PackedTable& operator=(PackedTable&&) noexcept = default;
             PackedTable(const PackedTable&) = delete;
@@ -222,9 +207,12 @@ namespace akkaradb {
         Entity >, "index field must belong to the table entity" ) ;
         const std::string_view fieldName = binpack::detail::memberName<FieldPtr>();
         const auto prefix = makeIndexPrefix(tableName_, fieldName);
+        using Field = binpack::detail::memberOf<FieldPtr>;
+        constexpr bool queryEligible = std::is_integral_v<Field> || std::is_same_v<Field, std::string>;
 
         for (const auto& idx : indexes_) {
             if (idx.fieldName == fieldName) {
+                if constexpr (queryEligible) { verifyQueryIndex(idx); }
                 return Index < FieldPtr >
                 {
                     this, prefix
@@ -232,16 +220,16 @@ namespace akkaradb {
             }
         }
 
-        indexes_.push_back(
-            IndexDef{
-                prefix,
-                std::string(fieldName),
-                [](const Entity& entity, ArenaByteBuffer& out) {
-                    out.clear();
-                    encodeIndexFieldValue(entity.*FieldPtr, out);
-                }
+        IndexDef definition{
+            prefix,
+            std::string(fieldName),
+            [](const Entity& entity, ArenaByteBuffer& out) {
+                out.clear();
+                encodeIndexFieldValue(entity.*FieldPtr, out);
             }
-        );
+        };
+        if constexpr (queryEligible) { verifyQueryIndex(definition); }
+        indexes_.push_back(std::move(definition));
         return Index < FieldPtr >
         {
             this, prefix
@@ -259,21 +247,25 @@ namespace akkaradb {
         static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
         Entity >, "prefix index field must belong to the table entity" ) ;
         using Field = binpack::detail::memberOf<FieldPtr>;
-        static_assert(query::isStringLikeV<Field>, "prefix indexes require string-like fields");
+        static_assert(requires(const Field& value) { std::string_view{value}; }, "prefix indexes require string-like fields");
 
         const std::string_view fieldName = binpack::detail::memberName<FieldPtr>();
-        for (const auto& idx : prefixIndexes_) { if (idx.fieldName == fieldName) { return *this; } }
+        for (const auto& idx : prefixIndexes_) {
+            if (idx.fieldName != fieldName) { continue; }
+            if constexpr (std::is_same_v<Field, std::string>) { verifyQueryIndex(idx); }
+            return *this;
+        }
 
-        prefixIndexes_.push_back(
-            PrefixIndexDef{
-                makePrefixIndexPrefix(tableName_, fieldName),
-                std::string(fieldName),
-                [](const Entity& entity, ArenaByteBuffer& out) {
-                    out.clear();
-                    encodePrefixIndexStringSegment(std::string_view{entity.*FieldPtr}, out, true);
-                }
+        PrefixIndexDef definition{
+            makePrefixIndexPrefix(tableName_, fieldName),
+            std::string(fieldName),
+            [](const Entity& entity, ArenaByteBuffer& out) {
+                out.clear();
+                encodePrefixIndexStringSegment(std::string_view{entity.*FieldPtr}, out, true);
             }
-        );
+        };
+        if constexpr (std::is_same_v<Field, std::string>) { verifyQueryIndex(definition); }
+        prefixIndexes_.push_back(std::move(definition));
         return *this;
     }
 
@@ -311,9 +303,7 @@ namespace akkaradb {
     #include "detail/PTFind.hpp"
 
     #include "detail/PTScan.hpp"
-    #include "detail/query/Plan.hpp"
-    #include "detail/query/BytecodeView.hpp"
-    #include "detail/query/Join.hpp"
+    #include "detail/query/AotQueryView.hpp"
 
     [[nodiscard]] std::string_view tableName() const noexcept { return tableName_; }
     [[nodiscard]] engine::AkkEngine& engine() noexcept { return *engine_; }
@@ -327,7 +317,6 @@ namespace akkaradb {
     template <auto>
     friend class PackedTable;
 
-    #include "detail/PTDefs.hpp"
 
     engine::AkkEngine* engine_ = nullptr;
     std::string tableName_;
@@ -382,7 +371,6 @@ namespace akkaradb {
 
     #include "detail/PTUpdateHooks.hpp"
     #include "detail/PTIndexedLookup.hpp"
-    #include "detail/query/Optimize.hpp"
     #include "detail/PTCodec.hpp"
 };
 

@@ -10,6 +10,8 @@
 // akkquery-clang-plugin/src/AkkaraQueryPlugin.cpp
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/Stmt.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/OperationKinds.h"
@@ -20,16 +22,15 @@
 #include "clang/Lex/Lexer.h"
 #include "clang/Rewrite/Core/Rewriter.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
+#include <initializer_list>
 #include <memory>
-#include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -38,255 +39,8 @@
 
 namespace akkara::query_plugin {
     namespace {
-        enum class IrKind {
-            Unsupported, Column, Literal, Capture, CustomCall, Arithmetic, Compare, Logical, Unary
-        };
-
-        struct CustomOpcodeDecl {
-            const clang::FunctionDecl* function = nullptr;
-            std::string bindingExpression;
-            std::string opcodeExpression;
-            uint8_t arity = 0;
-        };
-
-        struct IrNode {
-            IrKind kind = IrKind::Unsupported;
-            std::string op;
-            std::string text;
-            bool rowDependent = false;
-            bool crossesRef = false;
-            std::string customOpcodeBindingExpression;
-            std::string customOpcodeExpression;
-            uint8_t customOpcodeArity = 0;
-            std::vector<std::string> fieldNames;
-            std::vector<std::string> fieldPointers;
-            std::vector<size_t> fieldIndices;
-            std::vector<IrNode> children;
-        };
-
-        struct PlanSummary {
-            enum class Kind {
-                TableScan, IndexScan, IndexUnion
-            };
-
-            Kind kind = Kind::TableScan;
-            int score = 0;
-            std::string source;
-            bool residual = true;
-
-            [[nodiscard]] bool indexable() const noexcept { return kind == Kind::IndexScan || kind == Kind::IndexUnion; }
-        };
-
-        struct LambdaContext {
-            clang::ASTContext& ast;
-            std::vector<const clang::ParmVarDecl*> rowParams;
-            const std::vector<CustomOpcodeDecl>* customOpcodes = nullptr;
-        };
-
-        struct RewriteResult {
-            std::string replacementSource;
-            std::string reason;
-            bool ok = false;
-        };
-
-        struct FieldPathInfo {
-            std::string display;
-            bool crossesRef = false;
-            std::vector<std::string> names;
-            std::vector<std::string> pointers;
-            std::vector<size_t> indices;
-        };
-
-        struct InitCaptureInfo {
-            std::string name;
-            std::string initializerSource;
-        };
-
-        [[nodiscard]] const clang::Expr* ignoreNoise(const clang::Expr* expr) {
-            if (expr == nullptr) { return nullptr; }
-            return expr->IgnoreParenImpCasts();
-        }
-
-        [[nodiscard]] const clang::Expr* ignoreSourceWrappers(const clang::Expr* expr) {
-            return expr == nullptr ? nullptr : expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
-        }
-
-        [[nodiscard]] std::string sourceText(const clang::ASTContext& context, const clang::Expr* expr) {
-            if (expr == nullptr || expr->getBeginLoc().isInvalid() || expr->getEndLoc().isInvalid()) { return "<expr>"; }
-            const auto range = clang::CharSourceRange::getTokenRange(expr->getSourceRange());
-            const auto text = clang::Lexer::getSourceText(range, context.getSourceManager(), context.getLangOpts());
-            if (text.empty()) { return "<expr>"; }
-            return text.str();
-        }
-
-        [[nodiscard]] std::string sourceText(const clang::ASTContext& context, clang::SourceRange sourceRange) {
-            if (sourceRange.getBegin().isInvalid() || sourceRange.getEnd().isInvalid()) { return {}; }
-            const auto range = clang::CharSourceRange::getTokenRange(sourceRange);
-            const auto text = clang::Lexer::getSourceText(range, context.getSourceManager(), context.getLangOpts());
-            return text.str();
-        }
-
-        [[nodiscard]] bool isRowParam(const clang::Decl* decl, const LambdaContext& context) {
-            const auto* parm = llvm::dyn_cast_or_null<clang::ParmVarDecl>(decl);
-            if (parm == nullptr) { return false; }
-            return std::find(context.rowParams.begin(), context.rowParams.end(), parm) != context.rowParams.end();
-        }
-
-        [[nodiscard]] bool typeLooksLikeAkkaraRef(clang::QualType type) {
-            const std::string spelled = type.getCanonicalType().getUnqualifiedType().getAsString();
-            return spelled.find("akkaradb::Ref<") != std::string::npos || spelled.find("class akkaradb::Ref<") != std::string::npos;
-        }
-
-        [[nodiscard]] std::string fieldPointerText(const clang::ValueDecl* decl) {
-            if (decl == nullptr) { return {}; }
-            const auto* record = llvm::dyn_cast_or_null<clang::RecordDecl>(decl->getDeclContext());
-            if (record == nullptr) { return {}; }
-            return record->getQualifiedNameAsString() + "::" + decl->getNameAsString();
-        }
-
-        [[nodiscard]] size_t fieldIndex(const clang::ValueDecl* decl) {
-            if (decl == nullptr) { return std::numeric_limits<size_t>::max(); }
-            const auto* field = llvm::dyn_cast_or_null<clang::FieldDecl>(decl);
-            if (field == nullptr) { return std::numeric_limits<size_t>::max(); }
-            const auto* record = llvm::dyn_cast_or_null<clang::RecordDecl>(field->getDeclContext());
-            if (record == nullptr) { return std::numeric_limits<size_t>::max(); }
-
-            size_t index = 0;
-            for (const clang::FieldDecl* current : record->fields()) {
-                if (current == field) { return index; }
-                ++index;
-            }
-            return std::numeric_limits<size_t>::max();
-        }
-
-        [[nodiscard]] std::optional<FieldPathInfo> tryFieldPath(const clang::Expr* expr, const LambdaContext& context) {
-            expr = ignoreNoise(expr);
-            if (expr == nullptr) { return std::nullopt; }
-
-            if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
-                const auto base = ignoreNoise(member->getBase());
-                if (const auto* ref = llvm::dyn_cast_or_null<clang::DeclRefExpr>(base); ref != nullptr && isRowParam(
-                    ref->getDecl(),
-                    context
-                )) {
-                    FieldPathInfo out;
-                    out.display = member->getMemberNameInfo().getAsString();
-                    out.names.push_back(out.display);
-                    out.pointers.push_back(fieldPointerText(member->getMemberDecl()));
-                    out.indices.push_back(fieldIndex(member->getMemberDecl()));
-                    return out;
-                }
-                if (auto parent = tryFieldPath(base, context)) {
-                    const std::string name = member->getMemberNameInfo().getAsString();
-                    const bool parentIsRef = typeLooksLikeAkkaraRef(base->getType());
-                    parent->display.append(".");
-                    parent->display.append(name);
-                    parent->names.push_back(name);
-                    parent->pointers.push_back(fieldPointerText(member->getMemberDecl()));
-                    parent->indices.push_back(fieldIndex(member->getMemberDecl()));
-                    parent->crossesRef = parent->crossesRef || parentIsRef;
-                    return parent;
-                }
-                return std::nullopt;
-            }
-
-            if (const auto* member = llvm::dyn_cast<clang::CXXDependentScopeMemberExpr>(expr)) {
-                const auto base = ignoreNoise(member->getBase());
-                if (const auto* ref = llvm::dyn_cast_or_null<clang::DeclRefExpr>(base); ref != nullptr && isRowParam(
-                    ref->getDecl(),
-                    context
-                )) {
-                    FieldPathInfo out;
-                    out.display = member->getMemberNameInfo().getAsString();
-                    out.names.push_back(out.display);
-                    out.indices.push_back(std::numeric_limits<size_t>::max());
-                    return out;
-                }
-                if (auto parent = tryFieldPath(base, context)) {
-                    const std::string name = member->getMemberNameInfo().getAsString();
-                    parent->display.append(".");
-                    parent->display.append(name);
-                    parent->names.push_back(name);
-                    parent->pointers.emplace_back();
-                    parent->indices.push_back(std::numeric_limits<size_t>::max());
-                    return parent;
-                }
-            }
-
-            return std::nullopt;
-        }
-
-        [[nodiscard]] bool dependsOnRow(const clang::Stmt* stmt, const LambdaContext& context) {
-            if (stmt == nullptr) { return false; }
-            if (const auto* expr = llvm::dyn_cast<clang::Expr>(stmt)) { if (tryFieldPath(expr, context).has_value()) { return true; } }
-            for (const clang::Stmt* child : stmt->children()) { if (dependsOnRow(child, context)) { return true; } }
-            return false;
-        }
-
-        [[nodiscard]] bool isLiteralExpr(const clang::Expr* expr) {
-            expr = ignoreNoise(expr);
-            return llvm::isa_and_nonnull<clang::IntegerLiteral>(expr) || llvm::isa_and_nonnull<clang::FloatingLiteral>(expr) ||
-                llvm::isa_and_nonnull<clang::StringLiteral>(expr) || llvm::isa_and_nonnull<clang::CXXBoolLiteralExpr>(expr) ||
-                llvm::isa_and_nonnull<clang::CharacterLiteral>(expr) || llvm::isa_and_nonnull<clang::CXXNullPtrLiteralExpr>(expr);
-        }
-
-        [[nodiscard]] std::optional<std::string> binaryCompareOp(clang::BinaryOperatorKind op) {
-            switch (op) {
-                case clang::BO_EQ: return "eq";
-                case clang::BO_NE: return "ne";
-                case clang::BO_GT: return "gt";
-                case clang::BO_GE: return "ge";
-                case clang::BO_LT: return "lt";
-                case clang::BO_LE: return "le";
-                default: return std::nullopt;
-            }
-        }
-
-        [[nodiscard]] std::optional<std::string> binaryArithmeticOp(clang::BinaryOperatorKind op) {
-            switch (op) {
-                case clang::BO_Add: return "add";
-                case clang::BO_Sub: return "sub";
-                case clang::BO_Mul: return "mul";
-                case clang::BO_Div: return "div";
-                case clang::BO_Rem: return "mod";
-                default: return std::nullopt;
-            }
-        }
-
-        [[nodiscard]] std::optional<std::string> overloadedCompareOp(clang::OverloadedOperatorKind op) {
-            switch (op) {
-                case clang::OO_EqualEqual: return "eq";
-                case clang::OO_ExclaimEqual: return "ne";
-                case clang::OO_Greater: return "gt";
-                case clang::OO_GreaterEqual: return "ge";
-                case clang::OO_Less: return "lt";
-                case clang::OO_LessEqual: return "le";
-                default: return std::nullopt;
-            }
-        }
-
-        [[nodiscard]] std::optional<std::string> overloadedArithmeticOp(clang::OverloadedOperatorKind op) {
-            switch (op) {
-                case clang::OO_Plus: return "add";
-                case clang::OO_Minus: return "sub";
-                case clang::OO_Star: return "mul";
-                case clang::OO_Slash: return "div";
-                case clang::OO_Percent: return "mod";
-                default: return std::nullopt;
-            }
-        }
-
-        [[nodiscard]] std::optional<std::string> methodQueryOp(llvm::StringRef name) {
-            if (name == "startsWith" || name == "starts_with") { return "starts_with"; }
-            if (name == "contains") { return "contains"; }
-            if (name == "like") { return "like"; }
-            if (name == "endsWith" || name == "ends_with") { return "ends_with"; }
-            return std::nullopt;
-        }
-
-        [[nodiscard]] bool isReadOnlyProxyMethod(llvm::StringRef name) {
-            return methodQueryOp(name).has_value() || name == "field" || name == "mapGet" || name == "get" ||
-                name == "in" || name == "notIn" || name == "isNull" || name == "isNotNull";
+        [[nodiscard]] bool oneOf(llvm::StringRef name, std::initializer_list<llvm::StringRef> choices) {
+            return std::find(choices.begin(), choices.end(), name) != choices.end();
         }
 
         [[nodiscard]] bool isStandardCharacterAllocator(const clang::CXXRecordDecl* record) {
@@ -310,1495 +64,716 @@ namespace akkara::query_plugin {
             return isStandardCharacterAllocator(args[2].getAsType()->getAsCXXRecordDecl());
         }
 
-        [[nodiscard]] const clang::FunctionDecl* canonicalFunctionDecl(const clang::FunctionDecl* function) {
-            return function == nullptr ? nullptr : function->getCanonicalDecl();
+        [[nodiscard]] bool inNamespace(const clang::DeclContext* context, llvm::StringRef name) {
+            const auto* ns = context == nullptr ? nullptr : llvm::dyn_cast<clang::NamespaceDecl>(context->getRedeclContext());
+            while (ns != nullptr && ns->isInline()) { ns = llvm::dyn_cast<clang::NamespaceDecl>(ns->getParent()); }
+            if (ns == nullptr) { return false; }
+            const auto [parent, leaf] = name.rsplit("::");
+            return leaf.empty() ? ns->getName() == parent && ns->getParent()->isTranslationUnit() :
+                ns->getName() == leaf && inNamespace(ns->getParent(), parent);
         }
 
-        [[nodiscard]] const clang::FunctionDecl* functionDeclFromTemplateArgExpr(const clang::Expr* expr) {
-            expr = ignoreNoise(expr);
-            if (const auto* unary = llvm::dyn_cast_or_null<clang::UnaryOperator>(expr)) {
-                if (unary->getOpcode() == clang::UO_AddrOf) { expr = ignoreNoise(unary->getSubExpr()); }
-            }
-            if (const auto* ref = llvm::dyn_cast_or_null<clang::DeclRefExpr>(expr)) {
-                return canonicalFunctionDecl(llvm::dyn_cast_or_null<clang::FunctionDecl>(ref->getDecl()));
-            }
-            return nullptr;
+        [[nodiscard]] bool isStandardRecord(const clang::CXXRecordDecl* record) {
+            if (record == nullptr || !record->isInStdNamespace()) { return false; }
+            return isStandardString(record) || oneOf(record->getName(), {
+                "vector", "array", "span", "deque", "list",
+                "map", "unordered_map", "set", "unordered_set",
+                "pair", "tuple", "optional", "variant", "initializer_list",
+            });
         }
 
-        [[nodiscard]] const clang::FunctionDecl* functionDeclFromTemplateArg(const clang::TemplateArgument& arg) {
-            if (arg.getKind() == clang::TemplateArgument::Declaration) {
-                return canonicalFunctionDecl(llvm::dyn_cast_or_null<clang::FunctionDecl>(arg.getAsDecl()));
+        [[nodiscard]] bool canReadField(clang::QualType type) {
+            if (type->isArithmeticType() || type->isEnumeralType()) { return !type->isSpecificBuiltinType(clang::BuiltinType::LongDouble); }
+            const auto* record = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+            if (record == nullptr || !record->isInStdNamespace()) { return false; }
+            const auto args = record->getTemplateArgs().asArray();
+            const auto name = record->getName();
+            if (isStandardString(record)) {
+                return name == "basic_string" && args[0].getAsType()->isCharType();
             }
-            if (arg.getKind() == clang::TemplateArgument::Expression) { return functionDeclFromTemplateArgExpr(arg.getAsExpr()); }
-            return nullptr;
+            if (name == "vector" || name == "optional" || name == "array") {
+                const auto* allocator = name == "vector" ? args[1].getAsType()->getAsCXXRecordDecl() : nullptr;
+                return (name != "vector" || (allocator != nullptr && allocator->isInStdNamespace() &&
+                    allocator->getIdentifier() != nullptr && allocator->getName() == "allocator")) && canReadField(args[0].getAsType());
+            }
+            if (name == "map" || name == "unordered_map" || name == "pair") {
+                if (!canReadField(args[0].getAsType()) || !canReadField(args[1].getAsType())) { return false; }
+                if (name == "pair") { return true; }
+                const auto* comparer = args[2].getAsType()->getAsCXXRecordDecl();
+                if (comparer == nullptr || !comparer->isInStdNamespace()) { return false; }
+                if (name == "map") { return comparer->getName() == "less" || comparer->getName() == "greater"; }
+                const auto* equality = args[3].getAsType()->getAsCXXRecordDecl();
+                return comparer->getName() == "hash" && equality != nullptr &&
+                    equality->isInStdNamespace() && equality->getName() == "equal_to";
+            }
+            if (name == "tuple" && args[0].getKind() == clang::TemplateArgument::Pack) {
+                return std::all_of(args[0].pack_begin(), args[0].pack_end(), [](const auto& arg) { return canReadField(arg.getAsType()); });
+            }
+            return false;
         }
 
-        [[nodiscard]] std::optional<uint64_t> unsignedIntegralTemplateArg(const clang::TemplateArgument& arg) {
-            if (arg.getKind() != clang::TemplateArgument::Integral) { return std::nullopt; }
-            const llvm::APSInt& value = arg.getAsIntegral();
-            if (value.isSigned() && value.isNegative()) { return std::nullopt; }
-            if (value.getActiveBits() > 64) { return std::nullopt; }
-            return value.getZExtValue();
+        [[nodiscard]] bool withinNamespace(const clang::DeclContext* context, llvm::StringRef name) {
+            for (; context != nullptr; context = context->getParent()) {
+                if (inNamespace(context, name)) { return true; }
+            }
+            return false;
         }
 
-        [[nodiscard]] const clang::TemplateSpecializationType* templateSpecializationType(clang::QualType type) {
-            if (type.isNull()) { return nullptr; }
-            const clang::Type* desugared = type.getTypePtr()->getUnqualifiedDesugaredType();
-            return llvm::dyn_cast_or_null<clang::TemplateSpecializationType>(desugared);
+        [[nodiscard]] bool isLibraryIterator(clang::QualType type) {
+            const auto* record = type->getAsCXXRecordDecl();
+            if (record == nullptr || record->getIdentifier() == nullptr) { return false; }
+            const auto name = record->getName();
+            const auto* scope = record->getDeclContext();
+            return (inNamespace(scope, "__gnu_cxx") && name == "__normal_iterator") ||
+                (withinNamespace(scope, "std") &&
+                    (name.contains("iterator") || name == "__wrap_iter" || name == "__bounded_iter"));
         }
 
-        [[nodiscard]] std::optional<CustomOpcodeDecl> customOpcodeDeclFromVar(const clang::VarDecl* var) {
-            if (var == nullptr) { return std::nullopt; }
-
-            llvm::ArrayRef<clang::TemplateArgument> args;
-            std::string templateName;
-            if (const auto* spec = templateSpecializationType(var->getType())) {
-                const clang::TemplateDecl* templ = spec->getTemplateName().getAsTemplateDecl();
-                if (templ == nullptr) { return std::nullopt; }
-                templateName = templ->getQualifiedNameAsString();
-                args = spec->template_arguments();
+        [[nodiscard]] bool isRangeOperation(const clang::CXXOperatorCallExpr* op) {
+            if (op->getOperator() == clang::OO_Pipe) { return withinNamespace(op->getDirectCallee()->getDeclContext(), "std::ranges"); }
+            if (op->getOperator() != clang::OO_Call) { return false; }
+            const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(op->getArg(0)->IgnoreParenImpCasts());
+            if (ref == nullptr) { return false; }
+            const auto* variable = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
+            if (variable == nullptr) { return false; }
+            const auto name = variable->getName();
+            const auto* scope = variable->getDeclContext();
+            if (inNamespace(scope, "std::ranges")) {
+                return oneOf(name, {
+                    "find", "find_if", "count", "count_if", "contains",
+                    "any_of", "all_of", "none_of", "equal", "lexicographical_compare",
+                    "min", "max", "min_element", "max_element", "distance",
+                    "size", "empty", "begin", "end", "is_sorted",
+                });
             }
-            else if (const auto* record = var->getType()->getAsCXXRecordDecl()) {
-                const auto* classSpec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-                if (classSpec == nullptr || classSpec->getSpecializedTemplate() == nullptr) { return std::nullopt; }
-                templateName = classSpec->getSpecializedTemplate()->getQualifiedNameAsString();
-                args = classSpec->getTemplateArgs().asArray();
+            if (inNamespace(scope, "std::ranges::views") || inNamespace(scope, "std::views")) {
+                return oneOf(name, {
+                    "filter", "transform", "take", "drop", "reverse",
+                    "join", "keys", "values", "elements", "all",
+                    "take_while", "drop_while",
+                });
             }
-            else { return std::nullopt; }
-
-            if (templateName.find("akkaradb::query::bytecode::StaticCustomOpcodeRegistration") == std::string::npos) {
-                return std::nullopt;
-            }
-            if (args.size() < 3) { return std::nullopt; }
-
-            const clang::FunctionDecl* function = functionDeclFromTemplateArg(args[0]);
-            auto opcode = unsignedIntegralTemplateArg(args[1]);
-            auto arity = unsignedIntegralTemplateArg(args[2]);
-            if (function == nullptr || !opcode.has_value() || !arity.has_value() || *opcode > std::numeric_limits<uint16_t>::max() || *arity
-                > std::numeric_limits<uint8_t>::max()) { return std::nullopt; }
-
-            std::string name = var->getQualifiedNameAsString();
-            if (name.empty() || name.find("(anonymous namespace)") != std::string::npos) { name = var->getNameAsString(); }
-
-            return CustomOpcodeDecl{function, name + ".binding()", name + ".opcode", static_cast<uint8_t>(*arity)};
+            return false;
         }
 
-        class LambdaAnalyzer {
+        [[nodiscard]] bool isReadOnlyCall(const clang::CallExpr* call) {
+            const auto* callee = call->getDirectCallee();
+            if (callee == nullptr) { return false; }
+            const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
+            if (method != nullptr && method->isConst() && method->getParent()->getQualifiedNameAsString() == "akkaradb::Ref") {
+                const auto name = method->getNameAsString();
+                return name == "operator->" || name == "operator*" || name == "value" || name == "id" || name == "rowId";
+            }
+            if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call)) {
+                if (isRangeOperation(op)) { return true; }
+                const bool libraryIterator = callee->getASTContext().getSourceManager().isInSystemHeader(callee->getLocation()) &&
+                    std::any_of(op->arg_begin(), op->arg_end(), [](const auto* arg) { return isLibraryIterator(arg->getType()); });
+                if (method != nullptr && (!method->isConst() ||
+                    (!isStandardRecord(method->getParent()) && !libraryIterator))) { return false; }
+                if (!callee->isInStdNamespace() && !libraryIterator) { return false; }
+                switch (op->getOperator()) {
+                    case clang::OO_EqualEqual: case clang::OO_ExclaimEqual: case clang::OO_Less: case clang::OO_LessEqual:
+                    case clang::OO_Greater: case clang::OO_GreaterEqual: case clang::OO_Spaceship:
+                    case clang::OO_Star: case clang::OO_Arrow: case clang::OO_Subscript:
+                    case clang::OO_Plus: case clang::OO_Minus: return true;
+                    default: return false;
+                }
+            }
+            if (method != nullptr) {
+                if (!method->isConst()) { return false; }
+                const auto name = method->getNameAsString();
+                if (!isStandardRecord(method->getParent())) { return false; }
+                if (const auto* conversion = llvm::dyn_cast<clang::CXXConversionDecl>(method)) {
+                    return conversion->getConversionType()->isBooleanType() ||
+                        isStandardString(conversion->getConversionType()->getAsCXXRecordDecl());
+                }
+                return oneOf(name, {
+                    "starts_with", "ends_with", "contains", "size", "length",
+                    "empty", "find", "rfind", "compare", "substr",
+                    "find_first_of", "find_first_not_of", "find_last_of", "find_last_not_of",
+                    "at", "front", "back", "data", "count",
+                    "begin", "end", "cbegin", "cend", "rbegin", "rend",
+                    "crbegin", "crend", "lower_bound", "upper_bound", "equal_range",
+                    "has_value", "value", "value_or", "index", "valueless_by_exception",
+                });
+            }
+
+            const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(call->getCallee()->IgnoreParenImpCasts());
+            if (!inNamespace(callee->getDeclContext(), "std")) {
+                if (ref == nullptr) { return false; }
+                if (!inNamespace(ref->getFoundDecl()->getDeclContext(), "std")) {
+                    const auto qualifier = ref->getQualifierLoc().getSourceRange();
+                    const auto& ast = callee->getASTContext();
+                    auto spelling = clang::Lexer::getSourceText(clang::CharSourceRange::getTokenRange(qualifier),
+                        ast.getSourceManager(), ast.getLangOpts()).trim();
+                    // Some standard math overloads resolve to declarations in the C headers.
+                    if (!ast.getSourceManager().isInSystemHeader(callee->getLocation()) ||
+                        (spelling != "std::" && spelling != "::std::")) { return false; }
+                }
+            }
+            return oneOf(callee->getNameAsString(), {
+                "get", "get_if", "holds_alternative", "visit", "apply",
+                "size", "ssize", "empty", "begin", "end",
+                "cbegin", "cend", "data", "min", "max",
+                "clamp", "minmax", "abs", "fabs", "sqrt",
+                "cbrt", "pow", "hypot", "exp", "exp2",
+                "expm1", "log", "log2", "log10", "log1p",
+                "sin", "cos", "tan", "asin", "acos",
+                "atan", "atan2", "sinh", "cosh", "tanh",
+                "floor", "ceil", "round", "trunc", "fmod",
+                "remainder", "copysign", "isnan", "isfinite", "isinf",
+                "isnormal", "signbit", "fpclassify", "lerp", "midpoint",
+                "cmp_equal", "cmp_not_equal", "cmp_less", "cmp_less_equal", "cmp_greater", "cmp_greater_equal",
+                "all_of", "any_of", "none_of", "find", "find_if",
+                "count", "count_if", "equal", "distance", "is_sorted",
+                "accumulate", "reduce", "gcd", "lcm", "in_range",
+            });
+        }
+
+        [[nodiscard]] bool isReadOnly(const clang::Expr* expr, const clang::ASTContext& ast) {
+            if (expr->containsErrors() || expr->getType().isVolatileQualified()) { return false; }
+            if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) { return !binary->isAssignmentOp(); }
+            if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) { return !unary->isIncrementDecrementOp(); }
+            if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
+                const auto* constructor = ctor->getConstructor();
+                return constructor->isTrivial() || isStandardRecord(constructor->getParent()) ||
+                    isStandardCharacterAllocator(constructor->getParent());
+            }
+            if (const auto* temporary = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(expr)) {
+                const auto* destructor = temporary->getTemporary()->getDestructor();
+                return destructor->isTrivial() || isStandardRecord(destructor->getParent()) ||
+                    isStandardCharacterAllocator(destructor->getParent());
+            }
+            if (llvm::isa<clang::CastExpr, clang::ParenExpr, clang::MemberExpr, clang::AbstractConditionalOperator,
+                    clang::ArraySubscriptExpr, clang::CXXRewrittenBinaryOperator, clang::ExprWithCleanups,
+                    clang::MaterializeTemporaryExpr, clang::InitListExpr, clang::CXXDefaultArgExpr>(expr)) { return true; }
+            return !expr->HasSideEffects(ast);
+        }
+
+        [[nodiscard]] const clang::Expr* returnedExpression(const clang::Stmt* statement) {
+            const auto* body = llvm::dyn_cast_or_null<clang::CompoundStmt>(statement);
+            const auto* stmt = body != nullptr && body->size() == 1 ?
+                llvm::dyn_cast<clang::ReturnStmt>(body->body_front()) : nullptr;
+            return stmt == nullptr ? nullptr : stmt->getRetValue();
+        }
+
+        [[nodiscard]] bool unknownCallable(const clang::Expr* expr, const clang::ASTContext& ast) {
+            expr = expr->IgnoreUnlessSpelledInSource();
+            if (llvm::isa<clang::LambdaExpr>(expr)) { return false; }
+            const auto type = expr->getType();
+            if (type->isFunctionType() || type->isFunctionPointerType() || type->isMemberFunctionPointerType()) { return true; }
+            const auto* record = type->getAsCXXRecordDecl();
+            if (record == nullptr) { return false; }
+            const auto* definition = record->getDefinition();
+            if (definition == nullptr) { return false; }
+            if (withinNamespace(record->getDeclContext(), "std::ranges")) { return false; }
+            if (inNamespace(record->getDeclContext(), "std") && record->getIdentifier() != nullptr) {
+                if (oneOf(record->getName(), {
+                    "identity", "less", "less_equal", "greater", "greater_equal",
+                    "equal_to", "not_equal_to", "plus", "minus", "multiplies",
+                })) { return false; }
+            }
+            if (definition->isLambda()) { return true; }
+            return !definition->lookup(ast.DeclarationNames.getCXXOperatorName(clang::OO_Call)).empty();
+        }
+
+        class PredicateValidation {
             public:
-                explicit LambdaAnalyzer(LambdaContext context) : context_{std::move(context)} {}
+                explicit PredicateValidation(const clang::ASTContext& ast) : ast_{ast} {}
 
-                [[nodiscard]] static const clang::Expr* predicate(const clang::LambdaExpr* lambda) {
-                    const auto* body = llvm::dyn_cast<clang::CompoundStmt>(lambda->getBody());
-                    if (body == nullptr || body->size() != 1) { return nullptr; }
-                    const auto* ret = llvm::dyn_cast<clang::ReturnStmt>(body->body_front());
-                    return ret == nullptr ? nullptr : ret->getRetValue();
+                [[nodiscard]] const clang::Expr* unsupportedEffect(const clang::Expr* expr) {
+                    bool reachesStd = false;
+                    return unsupportedEffect(expr, reachesStd);
                 }
 
-                [[nodiscard]] const clang::Expr* firstUnsupportedEffect(const clang::Expr* expr) const {
-                    if (!isReadOnlyExpression(expr)) { return expr; }
-                    // These operands are unevaluated.
+            private:
+                [[nodiscard]] static const clang::FunctionDecl* namedFunction(const clang::Expr* argument) {
+                    argument = argument->IgnoreParenImpCasts();
+                    if (const auto* address = llvm::dyn_cast<clang::UnaryOperator>(argument)) {
+                        if (address->getOpcode() != clang::UO_AddrOf) { return nullptr; }
+                        argument = address->getSubExpr()->IgnoreParenImpCasts();
+                    }
+                    const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(argument);
+                    return ref == nullptr ? nullptr : llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl());
+                }
+
+                [[nodiscard]] bool standardDerived(const clang::FunctionDecl* function) {
+                    if (function == nullptr || function->isVariadic()) { return false; }
+                    if (const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(function)) {
+                        if (method->isVirtual() || (!method->isStatic() && !method->isConst())) { return false; }
+                    }
+
+                    const clang::FunctionDecl* definition = nullptr;
+                    const auto* body = function->getBody(definition);
+                    if (body == nullptr || ast_.getSourceManager().isInSystemHeader(definition->getLocation())) { return false; }
+
+                    if (verified_.contains(definition)) { return true; }
+                    if (!active_.insert(definition).second) { return false; }
+                    bool reachesStd = false;
+                    const bool accepted = readOnlyStmt(body, reachesStd) && reachesStd;
+                    active_.erase(definition);
+                    if (accepted) { verified_.insert(definition); }
+                    return accepted;
+                }
+
+                [[nodiscard]] bool readOnlyStmt(const clang::Stmt* stmt, bool& reachesStd) {
+                    if (const auto* block = llvm::dyn_cast<clang::CompoundStmt>(stmt)) {
+                        return std::all_of(block->body_begin(), block->body_end(), [&](const auto* child) {
+                            return readOnlyStmt(child, reachesStd);
+                        });
+                    }
+                    if (const auto* result = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
+                        return result->getRetValue() != nullptr && unsupportedEffect(result->getRetValue(), reachesStd) == nullptr;
+                    }
+                    if (const auto* declaration = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
+                        for (const auto* decl : declaration->decls()) {
+                            const auto* variable = llvm::dyn_cast<clang::VarDecl>(decl);
+                            if (variable == nullptr || !variable->hasLocalStorage() || !variable->hasInit()) { return false; }
+                            const auto type = variable->getType();
+                            const auto valueType = type.getNonReferenceType();
+                            if (!valueType.isConstQualified() || unsupportedEffect(variable->getInit(), reachesStd) != nullptr) { return false; }
+                            if (const auto* record = type->getAsCXXRecordDecl()) {
+                                if (!record->hasTrivialDestructor() && !isStandardRecord(record)) { return false; }
+                            }
+                        }
+                        return true;
+                    }
+                    if (const auto* branch = llvm::dyn_cast<clang::IfStmt>(stmt)) {
+                        return branch->getInit() == nullptr && branch->getConditionVariable() == nullptr &&
+                            unsupportedEffect(branch->getCond(), reachesStd) == nullptr &&
+                            readOnlyStmt(branch->getThen(), reachesStd) &&
+                            (branch->getElse() == nullptr || readOnlyStmt(branch->getElse(), reachesStd));
+                    }
+                    return false;
+                }
+
+                [[nodiscard]] const clang::Expr* unsupportedEffect(const clang::Expr* expr, bool& reachesStd) {
+                    if (const auto* callback = llvm::dyn_cast<clang::LambdaExpr>(expr)) {
+                        if (callback->isMutable()) { return expr; }
+                        // A generic callback's instantiated body exposes overloaded operators and dependent calls.
+                        bool checkedSpecialization = false;
+                        const auto* function = callback->getCallOperator()->getDescribedFunctionTemplate();
+                        if (function != nullptr) {
+                            for (const auto* specialization : function->specializations()) {
+                                const auto* result = returnedExpression(specialization->getBody());
+                                if (result == nullptr || unsupportedEffect(result, reachesStd) != nullptr) { return expr; }
+                                checkedSpecialization = true;
+                            }
+                        }
+                        if (!checkedSpecialization) {
+                            const auto* result = returnedExpression(callback->getBody());
+                            if (result == nullptr || unsupportedEffect(result, reachesStd) != nullptr) { return expr; }
+                        }
+                        for (const auto* init : callback->capture_inits()) {
+                            if (init != nullptr && unsupportedEffect(init, reachesStd) != nullptr) { return expr; }
+                        }
+                        return nullptr;
+                    }
+                    if (expr->containsErrors() || expr->getType().isVolatileQualified()) { return expr; }
+                    if (const auto* call = llvm::dyn_cast<clang::CallExpr>(expr)) {
+                        const auto* callee = call->getDirectCallee();
+                        if (isReadOnlyCall(call)) {
+                            reachesStd |= ast_.getSourceManager().isInSystemHeader(callee->getLocation());
+                        }
+                        else if (standardDerived(callee)) { reachesStd = true; }
+                        else { return expr; }
+
+                        auto args = llvm::ArrayRef(call->getArgs(), call->getNumArgs());
+                        if (llvm::isa<clang::CXXOperatorCallExpr>(call)) {
+                            if (const auto* method = llvm::dyn_cast_or_null<clang::CXXMethodDecl>(callee); method != nullptr && !method->isStatic()) {
+                                args = args.drop_front();
+                            }
+                        }
+                        for (const auto* arg : args) {
+                            if (!unknownCallable(arg, ast_)) { continue; }
+                            if (!standardDerived(namedFunction(arg))) { return arg; }
+                            reachesStd = true;
+                        }
+                    }
+                    else if (!isReadOnly(expr, ast_)) { return expr; }
                     if (llvm::isa<clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr>(expr)) { return nullptr; }
                     if (const auto* arg = llvm::dyn_cast<clang::CXXDefaultArgExpr>(expr)) {
-                        return firstUnsupportedEffect(arg->getExpr()) == nullptr ? nullptr : arg;
+                        return unsupportedEffect(arg->getExpr(), reachesStd) ? arg : nullptr;
                     }
                     for (const auto* child : expr->children()) {
                         if (child == nullptr) { continue; }
                         const auto* subExpr = llvm::dyn_cast<clang::Expr>(child);
                         if (subExpr == nullptr) { return expr; }
-                        if (const auto* effect = firstUnsupportedEffect(subExpr)) { return effect; }
+                        if (const auto* effect = unsupportedEffect(subExpr, reachesStd)) { return effect; }
                     }
                     return nullptr;
                 }
 
-                [[nodiscard]] IrNode analyze(const clang::Expr* expr) const { return parseExpr(expr); }
+                const clang::ASTContext& ast_;
+                std::unordered_set<const clang::FunctionDecl*> active_;
+                std::unordered_set<const clang::FunctionDecl*> verified_;
+        };
 
-                [[nodiscard]] PlanSummary plan(const IrNode& node) const { return planNode(node); }
+        class RawLambda {
+            public:
+                RawLambda(const clang::ASTContext& ast, const clang::LambdaExpr& lambda)
+                    : ast_{ast}, lambda_{lambda}, parameter_{lambda.getCallOperator()->getParamDecl(0)} {}
 
-                [[nodiscard]] RewriteResult rewrite(
-                    const clang::LambdaExpr* lambda,
-                    const IrNode& node,
-                    bool allowHostFallback = true
-                ) const {
-                    RewriteResult result;
-                    if (lambda == nullptr) {
-                        result.reason = "missing lambda";
-                        return result;
+                [[nodiscard]] bool analyze(const clang::Expr* predicate) {
+                    const auto* op = lambda_.getCallOperator();
+                    const auto* qualifiedType = op->getType()->getAs<clang::FunctionProtoType>();
+                    if (op->isConsteval() || (!op->getReturnType()->isArithmeticType() && !op->getReturnType()->isEnumeralType())) { return false; }
+                    if (qualifiedType->hasExceptionSpec() || lambda_.isGenericLambda() || parameter_->getIdentifier() == nullptr ||
+                        !parameter_->getType()->isLValueReferenceType()) { return false; }
+
+                    const auto type = parameter_->getType()->getPointeeType();
+                    entity_ = type->getAsCXXRecordDecl();
+                    if (!type.isConstQualified() || type.isVolatileQualified() || entity_ == nullptr ||
+                        !entity_->isAggregate() || entity_->isUnion() || entity_->getNumBases() != 0 ||
+                        entity_->getIdentifier() == nullptr) { return false; }
+
+                    for (const auto& capture : lambda_.captures()) {
+                        if (capture.getCaptureKind() != clang::LCK_ByCopy || !capture.capturesVariable()) { return false; }
                     }
 
-                    const auto entity = entityTypeText(lambda);
-                    if (!entity.has_value()) {
-                        result.reason = "bytecode rewrite requires a non-generic typed lambda parameter";
-                        return result;
-                    }
+                    const auto range = fileRange(lambda_.getSourceRange());
+                    const auto parameterRange = fileRange(parameter_->getSourceRange());
+                    if (range.isInvalid() || parameterRange.isInvalid() ||
+                        lambda_.getBody()->getBeginLoc().isMacroID()) { return false; }
+                    range_ = range;
+                    if (!addEdit(parameterRange, "const auto& " + parameter_->getNameAsString()) ||
+                        !collect(predicate) || fields_.empty()) { return false; }
+                    RemainingRowUses rowUses{*parameter_, rewrittenUses_};
+                    if (!rowUses.TraverseStmt(const_cast<clang::Expr*>(predicate))) { return false; }
 
-                    auto expression = renderBytecodeDescriptor(*entity, node, result.reason);
-                    if (!expression.has_value()) {
-                        if (allowHostFallback) {
-                            auto host = renderHostCallDescriptor(lambda, *entity, result.reason);
-                            if (host.has_value()) { return {.replacementSource = std::move(*host), .ok = true}; }
+                    // Recover the type as spelled so local types and aliases stay in scope.
+                    const auto* typeInfo = parameter_->getTypeSourceInfo();
+                    const auto refLoc = typeInfo->getTypeLoc().getAs<clang::LValueReferenceTypeLoc>();
+                    if (!refLoc) { return false; }
+                    const auto typeRange = fileRange(refLoc.getPointeeLoc().getSourceRange());
+                    if (typeRange.isInvalid()) { return false; }
+                    const auto entityText = clang::Lexer::getSourceText(typeRange, ast_.getSourceManager(), ast_.getLangOpts());
+                    if (entityText.empty()) { return false; }
+                    const std::string entityType = "::std::remove_cv_t<" + entityText.str() + ">";
+                    guardsOnly_ = collectIndexGuards(predicate);
+                    prefix_ = "::akkaradb::query::detail::";
+                    prefix_ += indexBounds_.empty() ? "makeAotPredicate<" : "makeIndexedAotPredicate<";
+                    prefix_ += entityType + ">(";
+                    if (!indexBounds_.empty()) {
+                        indexCode_ = " if constexpr (::akkaradb::query::detail::isIndexProbe<decltype(" +
+                            parameter_->getNameAsString() + ")>) { return ::std::tuple{";
+                        size_t activeUnion = 0;
+                        for (const auto& bound : indexBounds_) {
+                            if (activeUnion != bound.unionGroup) {
+                                if (activeUnion != 0) { indexCode_.back() = ')'; indexCode_ += ','; }
+                                activeUnion = bound.unionGroup;
+                                if (activeUnion != 0) { indexCode_ += "::akkaradb::query::detail::makeIndexUnion("; }
+                            }
+                            indexCode_ += "::akkaradb::query::detail::makeIndexBound<&" + entityType + "::" + bound.field +
+                                ">(::akkaradb::query::detail::IndexOp::" + bound.op + ", " + bound.value + "),";
                         }
-                        if (result.reason.empty()) {
-                            result.reason = containsRefCrossing(node)
-                                                ? "field path crosses akkaradb::Ref<T>; use an explicit join or resolved field"
-                                                : "lambda cannot be rendered as an Akkara bytecode descriptor";
-                        }
-                        return result;
+                        if (activeUnion != 0) { indexCode_.back() = ')'; indexCode_ += ','; }
+                        indexCode_ += "}; } else { ";
                     }
-
-                    auto initCaptures = collectInitCaptures(lambda);
-                    if (!initCaptures.has_value()) {
-                        result.reason = "lambda init-capture source could not be recovered";
-                        return result;
-                    }
-
-                    result.replacementSource = wrapWithInitCaptures(*expression, *initCaptures);
-                    result.ok = true;
-                    return result;
+                    return true;
                 }
 
-                void print(const IrNode& node, const PlanSummary& plan) const {
-                    llvm::errs() << "  ir: ";
-                    printNode(node);
-                    llvm::errs() << '\n';
-
-                    llvm::errs() << "  plan: ";
-                    switch (plan.kind) {
-                        case PlanSummary::Kind::TableScan: llvm::errs() << "table-scan";
-                            break;
-                        case PlanSummary::Kind::IndexScan: llvm::errs() << "index-scan(" << plan.source << ", score=" << plan.score << ')';
-                            break;
-                        case PlanSummary::Kind::IndexUnion: llvm::errs() << "index-union(" << plan.source << ", score=" << plan.score <<
-                                ')';
-                            break;
+                bool apply(clang::Rewriter& rewriter) const {
+                    // Keep capture initializers intact. They may contain their own queries.
+                    for (const auto& edit : edits_) {
+                        if (rewriter.ReplaceText(edit.range, edit.text)) { return false; }
                     }
-                    if (plan.residual) { llvm::errs() << " + residual-filter"; }
-                    llvm::errs() << '\n';
+                    std::string declarations = indexCode_;
+                    for (const auto* field : fields_) {
+                        declarations += " auto " + slotName(*field) + " = ::akkaradb::query::detail::makeAotField<" +
+                            std::to_string(field->getFieldIndex()) + ">(" + parameter_->getNameAsString() +
+                            ", [](const auto& entity) -> decltype(auto) { return (entity." + field->getNameAsString() + "); }); ";
+                    }
+                    if (!indexCode_.empty() && rewriter.InsertTextBefore(lambda_.getBody()->getEndLoc(), " } ")) { return false; }
+                    const char* suffix = indexCode_.empty() ? ")" : guardsOnly_ ? ", true)" : ", false)";
+                    return !rewriter.InsertTextAfterToken(lambda_.getBody()->getBeginLoc(), declarations) &&
+                        !rewriter.InsertTextBefore(range_.getBegin(), prefix_) &&
+                        !rewriter.InsertTextBefore(range_.getEnd(), suffix);
                 }
 
             private:
-                [[nodiscard]] const CustomOpcodeDecl* findCustomOpcode(const clang::FunctionDecl* function) const {
-                    function = canonicalFunctionDecl(function);
-                    if (function == nullptr || context_.customOpcodes == nullptr) { return nullptr; }
-                    for (const auto& opcode : *context_.customOpcodes) { if (opcode.function == function) { return &opcode; } }
-                    return nullptr;
-                }
+                class RemainingRowUses final : public clang::RecursiveASTVisitor<RemainingRowUses> {
+                    public:
+                        RemainingRowUses(const clang::ParmVarDecl& parameter, const std::unordered_set<unsigned>& rewritten)
+                            : parameter_{parameter}, rewritten_{rewritten} {}
 
-                [[nodiscard]] std::optional<std::vector<InitCaptureInfo>> collectInitCaptures(const clang::LambdaExpr* lambda) const {
-                    std::vector<InitCaptureInfo> out;
-                    for (const clang::LambdaCapture& capture : lambda->captures()) {
-                        if (!capture.capturesVariable()) { continue; }
-                        const auto* captured = llvm::dyn_cast_or_null<clang::VarDecl>(capture.getCapturedVar());
-                        if (captured == nullptr || !captured->isInitCapture()) { continue; }
-                        if (captured->getIdentifier() == nullptr || captured->getInit() == nullptr) { return std::nullopt; }
-                        std::string initializer = sourceText(context_.ast, captured->getInit());
-                        if (initializer.empty() || initializer == "<expr>") { return std::nullopt; }
-                        out.push_back(InitCaptureInfo{captured->getNameAsString(), std::move(initializer)});
-                    }
-                    return out;
-                }
+                        bool VisitDeclRefExpr(clang::DeclRefExpr* ref) {
+                            return ref->getDecl() != &parameter_ || rewritten_.contains(ref->getLocation().getRawEncoding());
+                        }
 
-                [[nodiscard]] static std::string wrapWithInitCaptures(
-                    std::string expression,
-                    const std::vector<InitCaptureInfo>& initCaptures
-                ) {
-                    if (initCaptures.empty()) { return expression; }
-
-                    std::string out = "([&]() { ";
-                    for (const auto& capture : initCaptures) {
-                        out.append("auto ");
-                        out.append(capture.name);
-                        out.append(" = ");
-                        out.append(capture.initializerSource);
-                        out.append("; ");
-                    }
-                    out.append("return ");
-                    out.append(expression);
-                    out.append("; }())");
-                    return out;
-                }
-
-                struct BytecodeField {
-                    std::string name;
-                    std::string pointer;
-                    std::string pathExpression;
-                    size_t index = std::numeric_limits<size_t>::max();
-                    bool topLevel = false;
+                    private:
+                        const clang::ParmVarDecl& parameter_;
+                        const std::unordered_set<unsigned>& rewritten_;
                 };
 
-                struct BytecodeConstant {
-                    std::string valueExpression;
-                    std::string sourceExpression;
-                    bool dynamic = false;
+                struct Edit {
+                    clang::CharSourceRange range;
+                    std::string text;
                 };
 
-                struct BytecodePlanHint {
-                    std::string op;
-                    uint16_t field = 0;
-                    uint16_t constant = 0;
-                    int score = 0;
-                };
-
-                struct BytecodeCustomOpcode {
-                    std::string bindingExpression;
-                };
-
-                struct BytecodeBuild {
-                    std::vector<std::string> code;
-                    std::vector<BytecodeConstant> constants;
-                    std::vector<BytecodeField> fields;
-                    std::vector<BytecodeCustomOpcode> customOpcodes;
-                    std::vector<BytecodePlanHint> hints;
-                    std::string reason;
-
-                    [[nodiscard]] bool ok() const noexcept { return reason.empty(); }
-
-                    [[nodiscard]] bool hasDynamicConstants() const noexcept {
-                        return std::any_of(
-                            constants.begin(),
-                            constants.end(),
-                            [](const BytecodeConstant& constant) { return constant.dynamic; }
-                        );
-                    }
-
-                    void fail(std::string message) { if (reason.empty()) { reason = std::move(message); } }
-
-                    void emitByte(uint16_t value) { code.push_back(std::to_string(value & 0xFFU)); }
-
-                    void emitOp(std::string_view op) {
-                        code.emplace_back("static_cast<::std::uint8_t>(::akkaradb::query::bytecode::Opcode::");
-                        code.back().append(op);
-                        code.back().append(")");
-                    }
-
-                    void emitU16(uint16_t value) {
-                        emitByte(value);
-                        emitByte(static_cast<uint16_t>(value >> 8));
-                    }
-
-                    [[nodiscard]] size_t currentOffset() const noexcept { return code.size(); }
-
-                    void patchU16(size_t offset, size_t value) {
-                        if (offset + 1 >= code.size()) {
-                            fail("bytecode jump patch offset is out of range");
-                            return;
-                        }
-                        if (value > std::numeric_limits<uint16_t>::max()) {
-                            fail("bytecode jump target is too large");
-                            return;
-                        }
-                        code[offset] = std::to_string(value & 0xFFU);
-                        code[offset + 1] = std::to_string((value >> 8) & 0xFFU);
-                    }
-
-                    [[nodiscard]] size_t emitJump(std::string_view op) {
-                        emitOp(op);
-                        const size_t offset = currentOffset();
-                        emitU16(0);
-                        return offset;
-                    }
-
-                    void emitU16Expr(std::string_view value) {
-                        code.emplace_back("static_cast<::std::uint8_t>((");
-                        code.back().append(value);
-                        code.back().append(") & 0xFFU)");
-                        code.emplace_back("static_cast<::std::uint8_t>(((");
-                        code.back().append(value);
-                        code.back().append(") >> 8) & 0xFFU)");
-                    }
-
-                    [[nodiscard]] std::optional<uint16_t> addField(const IrNode& node) {
-                        if (node.kind != IrKind::Column) {
-                            fail("bytecode field operand is not a column");
-                            return std::nullopt;
-                        }
-                        if (node.crossesRef) {
-                            fail("bytecode field path crosses akkaradb::Ref<T>; use a host call or an explicit join");
-                            return std::nullopt;
-                        }
-                        if (node.fieldNames.empty() || node.fieldPointers.empty() || node.fieldIndices.empty()) {
-                            fail("bytecode field path could not be resolved");
-                            return std::nullopt;
-                        }
-                        if (node.fieldPointers.front().empty()) {
-                            fail("bytecode field pointer/index could not be resolved; use a typed lambda parameter");
-                            return std::nullopt;
-                        }
-
-                        std::string path;
-                        for (size_t i = 0; i < node.fieldNames.size(); ++i) {
-                            path.append(".");
-                            path.append(node.fieldNames[i]);
-                        }
-
-                        const auto existing = std::find_if(
-                            fields.begin(),
-                            fields.end(),
-                            [&](const BytecodeField& field) { return field.pathExpression == path; }
-                        );
-                        if (existing != fields.end()) { return static_cast<uint16_t>(std::distance(fields.begin(), existing)); }
-                        if (fields.size() >= std::numeric_limits<uint16_t>::max()) {
-                            fail("bytecode query has too many fields");
-                            return std::nullopt;
-                        }
-                        const bool topLevel = node.fieldNames.size() == 1 && node.fieldIndices.front() != std::numeric_limits<
-                            size_t>::max();
-                        fields.push_back(
-                            BytecodeField{node.text, node.fieldPointers.front(), std::move(path), node.fieldIndices.front(), topLevel}
-                        );
-                        return static_cast<uint16_t>(fields.size() - 1);
-                    }
-
-                    [[nodiscard]] static std::optional<BytecodeConstant> renderValue(const IrNode& node) {
-                        const std::string_view text{node.text};
-
-                        if (node.kind == IrKind::Capture) {
-                            return BytecodeConstant{"::akkaradb::query::bytecode::valueFrom(__value_${index})", node.text, true};
-                        }
-
-                        if (node.kind != IrKind::Literal || text == "nullptr") { return std::nullopt; }
-                        if (text == "true") {
-                            return BytecodeConstant{"::akkaradb::query::bytecode::Value::boolean(true)", node.text, false};
-                        }
-                        if (text == "false") {
-                            return BytecodeConstant{"::akkaradb::query::bytecode::Value::boolean(false)", node.text, false};
-                        }
-                        if (!text.empty() && (text.front() == '"' || text.starts_with("R\"") || text.starts_with("u8\"") || text.
-                            starts_with("L\"") || text.starts_with("u\"") || text.starts_with("U\""))) {
-                            return BytecodeConstant{"::akkaradb::query::bytecode::Value::string(" + node.text + ")", node.text, false};
-                        }
-                        if (text.find('.') != std::string_view::npos || text.find('e') != std::string_view::npos || text.find('E') !=
-                            std::string_view::npos) {
-                            return BytecodeConstant{"::akkaradb::query::bytecode::Value::floating(" + node.text + ")", node.text, false};
-                        }
-                        const bool unsignedLiteral = text.find('u') != std::string_view::npos || text.find('U') != std::string_view::npos;
-                        if (unsignedLiteral) {
-                            return BytecodeConstant{"::akkaradb::query::bytecode::Value::uinteger(" + node.text + ")", node.text, false};
-                        }
-                        return BytecodeConstant{"::akkaradb::query::bytecode::Value::integer(" + node.text + ")", node.text, false};
-                    }
-
-                    [[nodiscard]] std::optional<uint16_t> addConstant(const IrNode& node) {
-                        auto value = renderValue(node);
-                        if (!value.has_value()) {
-                            fail("bytecode literal/capture is not supported yet");
-                            return std::nullopt;
-                        }
-
-                        const auto existing = std::find_if(
-                            constants.begin(),
-                            constants.end(),
-                            [&](const BytecodeConstant& constant) {
-                                return constant.sourceExpression == value->sourceExpression && constant.valueExpression == value->
-                                    valueExpression && constant.dynamic == value->dynamic;
-                            }
-                        );
-                        if (existing != constants.end()) { return static_cast<uint16_t>(std::distance(constants.begin(), existing)); }
-                        if (constants.size() >= std::numeric_limits<uint16_t>::max()) {
-                            fail("bytecode query has too many constants");
-                            return std::nullopt;
-                        }
-                        constants.push_back(std::move(*value));
-                        return static_cast<uint16_t>(constants.size() - 1);
-                    }
-
-                    [[nodiscard]] std::optional<uint16_t> addBooleanConstant(bool value) {
-                        IrNode node{.kind = IrKind::Literal, .text = value ? "true" : "false", .rowDependent = false};
-                        return addConstant(node);
-                    }
-
-                    bool addCustomOpcode(const IrNode& node) {
-                        if (node.customOpcodeBindingExpression.empty() || node.customOpcodeExpression.empty()) {
-                            fail("custom opcode registration metadata is incomplete");
-                            return false;
-                        }
-                        const auto existing = std::find_if(
-                            customOpcodes.begin(),
-                            customOpcodes.end(),
-                            [&](const BytecodeCustomOpcode& binding) {
-                                return binding.bindingExpression == node.customOpcodeBindingExpression;
-                            }
-                        );
-                        if (existing != customOpcodes.end()) { return true; }
-                        if (customOpcodes.size() >= std::numeric_limits<uint16_t>::max()) {
-                            fail("bytecode query has too many custom opcode bindings");
-                            return false;
-                        }
-                        customOpcodes.push_back(BytecodeCustomOpcode{node.customOpcodeBindingExpression});
-                        return true;
-                    }
-
-                    [[nodiscard]] static std::optional<std::string> opcodeForCompare(std::string_view op) {
-                        if (op == "eq") { return "Eq"; }
-                        if (op == "ne") { return "Ne"; }
-                        if (op == "lt") { return "Lt"; }
-                        if (op == "le") { return "Le"; }
-                        if (op == "gt") { return "Gt"; }
-                        if (op == "ge") { return "Ge"; }
-                        return std::nullopt;
-                    }
-
-                    [[nodiscard]] static std::optional<std::string> opcodeForArithmetic(std::string_view op) {
-                        if (op == "add") { return "Add"; }
-                        if (op == "sub") { return "Sub"; }
-                        if (op == "mul") { return "Mul"; }
-                        if (op == "div") { return "Div"; }
-                        if (op == "mod") { return "Mod"; }
-                        return std::nullopt;
-                    }
-
-                    [[nodiscard]] static std::optional<std::string> hintOpForCompare(std::string_view op, bool reversed) {
-                        if (op == "eq") { return "RequiredEq"; }
-                        if (op == "starts_with" && !reversed) { return "StartsWith"; }
-                        if (op == "ne") { return std::nullopt; }
-                        if (!reversed) {
-                            if (op == "lt") { return "Lt"; }
-                            if (op == "le") { return "Le"; }
-                            if (op == "gt") { return "Gt"; }
-                            if (op == "ge") { return "Ge"; }
-                        }
-                        else {
-                            if (op == "lt") { return "Gt"; }
-                            if (op == "le") { return "Ge"; }
-                            if (op == "gt") { return "Lt"; }
-                            if (op == "ge") { return "Le"; }
-                        }
-                        return std::nullopt;
-                    }
-
-                    [[nodiscard]] static int hintScore(std::string_view op) {
-                        if (op == "RequiredEq") { return 100; }
-                        if (op == "StartsWith") { return 95; }
-                        if (op == "Gt" || op == "Ge" || op == "Lt" || op == "Le") { return 80; }
-                        return 0;
-                    }
-
-                    void maybeAddPlanHint(const IrNode& node) {
-                        if (node.kind != IrKind::Compare || node.children.size() != 2) { return; }
-                        const IrNode* column = nullptr;
-                        const IrNode* value = nullptr;
-                        bool reversed = false;
-                        if (node.children[0].kind == IrKind::Column && (node.children[1].kind == IrKind::Literal || node.children[1].kind ==
-                            IrKind::Capture)) {
-                            column = &node.children[0];
-                            value = &node.children[1];
-                        }
-                        else if ((node.children[0].kind == IrKind::Literal || node.children[0].kind == IrKind::Capture) && node.children[1].
-                            kind == IrKind::Column) {
-                            column = &node.children[1];
-                            value = &node.children[0];
-                            reversed = true;
-                        }
-                        else { return; }
-
-                        auto hintOp = hintOpForCompare(node.op, reversed);
-                        if (!hintOp.has_value()) { return; }
-                        auto field = addField(*column);
-                        auto constant = addConstant(*value);
-                        if (!field.has_value() || !constant.has_value()) { return; }
-                        hints.push_back(BytecodePlanHint{*hintOp, *field, *constant, hintScore(*hintOp)});
-                    }
-
-                    bool compile(const IrNode& node, bool allowPlanHints = true) {
-                        if (!ok()) { return false; }
-
-                        switch (node.kind) {
-                            case IrKind::Column: {
-                                auto field = addField(node);
-                                if (!field.has_value()) { return false; }
-                                emitOp("LoadField");
-                                emitU16(*field);
-                                return true;
-                            }
-                            case IrKind::Capture: [[fallthrough]];
-                            case IrKind::Literal: {
-                                auto constant = addConstant(node);
-                                if (!constant.has_value()) { return false; }
-                                emitOp("PushConst");
-                                emitU16(*constant);
-                                return true;
-                            }
-                            case IrKind::CustomCall: {
-                                if (node.children.size() != node.customOpcodeArity) {
-                                    fail("custom opcode call arity does not match its registration: " + node.text);
-                                    return false;
-                                }
-                                if (!addCustomOpcode(node)) { return false; }
-                                for (const auto& child : node.children) { if (!compile(child, false)) { return false; } }
-                                emitOp("CallCustom");
-                                emitU16Expr(node.customOpcodeExpression);
-                                return true;
-                            }
-                            case IrKind::Unsupported: fail(
-                                    "unsupported row-dependent expression cannot be emitted as bytecode yet: " + node.text
-                                );
-                                return false;
-                            case IrKind::Unary: if (node.op != "not" || node.children.size() != 1) {
-                                    fail("unsupported unary bytecode operation");
-                                    return false;
-                                }
-                                if (!compile(node.children[0], false)) { return false; }
-                                emitOp("Not");
-                                return true;
-                            case IrKind::Arithmetic: {
-                                if (node.children.size() != 2) {
-                                    fail("malformed bytecode arithmetic expression");
-                                    return false;
-                                }
-                                auto op = opcodeForArithmetic(node.op);
-                                if (!op.has_value()) {
-                                    fail("unsupported arithmetic bytecode operation");
-                                    return false;
-                                }
-                                if (!compile(node.children[0], false) || !compile(node.children[1], false)) {
-                                    return false;
-                                }
-                                emitOp(*op);
-                                return true;
-                            }
-                            case IrKind::Logical: {
-                                if (node.children.size() != 2 || (node.op != "and" && node.op != "or")) {
-                                    fail("unsupported logical bytecode operation");
-                                    return false;
-                                }
-                                const bool isAnd = node.op == "and";
-                                const bool childHintsAllowed = allowPlanHints && isAnd;
-                                if (!compile(node.children[0], childHintsAllowed)) { return false; }
-                                const size_t jumpToConstant = emitJump(isAnd ? "JumpIfFalse" : "JumpIfTrue");
-                                if (!compile(node.children[1], childHintsAllowed)) { return false; }
-                                const size_t jumpToEnd = emitJump("Jump");
-                                const size_t constantOffset = currentOffset();
-                                auto constant = addBooleanConstant(!isAnd);
-                                if (!constant.has_value()) { return false; }
-                                emitOp("PushConst");
-                                emitU16(*constant);
-                                const size_t endOffset = currentOffset();
-                                patchU16(jumpToConstant, constantOffset);
-                                patchU16(jumpToEnd, endOffset);
-                                if (!ok()) { return false; }
-                                return true;
-                            }
-                            case IrKind::Compare: {
-                                if (node.children.size() != 2) {
-                                    fail("malformed bytecode comparison");
-                                    return false;
-                                }
-                                auto op = opcodeForCompare(node.op);
-                                if (!op.has_value()) {
-                                    if (node.op == "starts_with") { op = "StartsWith"; }
-                                    else if (node.op == "ends_with") { op = "EndsWith"; }
-                                    else if (node.op == "contains") { op = "Contains"; }
-                                    else if (node.op == "like") { op = "Like"; }
-                                }
-                                if (!op.has_value()) {
-                                    fail("bytecode method comparison lowering is not implemented yet: " + node.op);
-                                    return false;
-                                }
-                                if (allowPlanHints) { maybeAddPlanHint(node); }
-                                if (!ok()) { return false; }
-                                if (!compile(node.children[0], false) || !compile(node.children[1], false)) {
-                                    return false;
-                                }
-                                emitOp(*op);
-                                return true;
-                            }
-                        }
-                        fail("unknown bytecode IR node");
-                        return false;
-                    }
-                };
-
-                [[nodiscard]] static std::optional<std::string> entityTypeText(const clang::LambdaExpr* lambda) {
-                    if (lambda == nullptr || lambda->getCallOperator() == nullptr || lambda->getCallOperator()->getNumParams() != 1) {
-                        return std::nullopt;
-                    }
-                    clang::QualType type = lambda->getCallOperator()->getParamDecl(0)->getType().getNonReferenceType().getUnqualifiedType();
-                    if (type.isNull() || type->isDependentType() || type->isUndeducedAutoType()) { return std::nullopt; }
-                    if (const auto* record = type->getAsCXXRecordDecl()) {
-                        std::string name = record->getQualifiedNameAsString();
-                        if (!name.empty()) { return name; }
-                    }
-                    std::string name = type.getAsString();
-                    if (name.empty() || name.find("auto") != std::string::npos) { return std::nullopt; }
-                    return name;
+                [[nodiscard]] clang::CharSourceRange fileRange(clang::SourceRange range) const {
+                    if (range.getBegin().isMacroID() || range.getEnd().isMacroID()) { return {}; }
+                    return clang::Lexer::makeFileCharRange(clang::CharSourceRange::getTokenRange(range),
+                        ast_.getSourceManager(), ast_.getLangOpts());
                 }
 
-                [[nodiscard]] static std::string joinComma(const std::vector<std::string>& values) {
-                    std::string out;
-                    for (size_t i = 0; i < values.size(); ++i) {
-                        if (i != 0) { out.append(", "); }
-                        out.append(values[i]);
-                    }
-                    return out;
-                }
-
-                static void sortPlanHints(BytecodeBuild& build) {
-                    std::stable_sort(
-                        build.hints.begin(),
-                        build.hints.end(),
-                        [](const BytecodePlanHint& lhs, const BytecodePlanHint& rhs) { return lhs.score > rhs.score; }
-                    );
-                }
-
-                static void renderPlanMetadata(std::ostream& out, const BytecodeBuild& build, bool hostCall) {
-                    if (!build.hasDynamicConstants()) {
-                        out << "static constexpr ::std::array<::akkaradb::query::bytecode::Value, " << build.constants.size() <<
-                            "> __akk_constants{";
-                        for (size_t i = 0; i < build.constants.size(); ++i) {
-                            if (i != 0) { out << ", "; }
-                            out << build.constants[i].valueExpression;
-                        }
-                        out << "}; ";
-                    }
-
-                    out << "static constexpr ::std::array<::akkaradb::query::bytecode::FieldBinding<__AkkEntity>, " << build.fields.size()
-                        << "> __akk_fields{";
-                    for (size_t i = 0; i < build.fields.size(); ++i) {
-                        if (i != 0) { out << ", "; }
-                        const auto& field = build.fields[i];
-                        if (hostCall) {
-                            out << "::akkaradb::query::bytecode::makeFieldBinding<&" << field.pointer << ">(\"" << field.name << "\")";
-                        }
-                        else if (field.topLevel) {
-                            out << "::akkaradb::query::bytecode::makeTopLevelFieldBinding<&" << field.pointer << ", " << field.index <<
-                                ">(\"" << field.name << "\")";
-                        }
-                        else {
-                            out << "::akkaradb::query::bytecode::FieldBinding<__AkkEntity>{";
-                            out <<
-                                "+[](const __AkkEntity& __akk_entity) -> ::akkaradb::query::bytecode::Value { return ::akkaradb::query::bytecode::valueFrom(__akk_entity"
-                                << field.pathExpression << "); }, ";
-                            out << "nullptr, \"" << field.name << "\", nullptr, false}";
+                bool addEdit(clang::CharSourceRange range, std::string text) {
+                    if (range.isInvalid()) { return false; }
+                    const auto& sm = ast_.getSourceManager();
+                    const auto [file, start] = sm.getDecomposedLoc(range.getBegin());
+                    const auto [endFile, end] = sm.getDecomposedLoc(range.getEnd());
+                    const auto [lambdaFile, lambdaStart] = sm.getDecomposedLoc(range_.getBegin());
+                    if (file != lambdaFile || endFile != file || start < lambdaStart ||
+                        end > sm.getFileOffset(range_.getEnd())) { return false; }
+                    for (const auto& edit : edits_) {
+                        if (edit.range.getBegin() == range.getBegin() && edit.range.getEnd() == range.getEnd()) {
+                            return edit.text == text;
                         }
                     }
-                    out << "}; ";
-
-                    out << "static constexpr ::std::array<::akkaradb::query::bytecode::PlanHint, " << build.hints.size() <<
-                        "> __akk_hints{";
-                    for (size_t i = 0; i < build.hints.size(); ++i) {
-                        if (i != 0) { out << ", "; }
-                        const auto& hint = build.hints[i];
-                        out << "::akkaradb::query::bytecode::PlanHint{::akkaradb::query::bytecode::PlanHintOp::" << hint.op << ", " << hint.
-                            field << ", " << hint.constant << "}";
-                    }
-                    out << "}; ";
-                }
-
-                [[nodiscard]] static std::optional<std::string> renderBytecodeDescriptor(
-                    const std::string& entity, const IrNode& node, std::string& reason
-                ) {
-                    BytecodeBuild build;
-                    if (!build.compile(node) || !build.ok()) {
-                        reason = build.reason.empty() ? "lambda cannot be emitted as composable bytecode" : build.reason;
-                        return std::nullopt;
-                    }
-                    build.emitOp("Return");
-                    sortPlanHints(build);
-
-                    std::ostringstream out;
-                    out << "([&]() { ";
-                    out << "using __AkkEntity = " << entity << "; ";
-
-                    out << "static constexpr ::std::array<::akkaradb::query::bytecode::CustomOpcodeBinding, " << build.customOpcodes.size()
-                        << "> __akk_custom_opcodes{";
-                    for (size_t i = 0; i < build.customOpcodes.size(); ++i) {
-                        if (i != 0) { out << ", "; }
-                        out << build.customOpcodes[i].bindingExpression;
-                    }
-                    out << "}; ";
-                    out << "static constexpr ::std::array<const void*, " << build.customOpcodes.size() << "> __akk_custom_opcode_captures{";
-                    for (size_t i = 0; i < build.customOpcodes.size(); ++i) {
-                        if (i != 0) { out << ", "; }
-                        out << "nullptr";
-                    }
-                    out << "}; ";
-
-                    out << "static constexpr ::std::array<::std::uint8_t, " << build.code.size() << "> __akk_code{";
-                    out << joinComma(build.code);
-                    out << "}; ";
-                    renderPlanMetadata(out, build, false);
-
-                    const bool dynamicConstants = build.hasDynamicConstants();
-                    if (dynamicConstants) {
-                        out << "struct __AkkCaptures { ";
-                        for (size_t i = 0; i < build.constants.size(); ++i) {
-                            const auto& constant = build.constants[i];
-                            if (!constant.dynamic) { continue; }
-                            out << "::std::remove_cvref_t<decltype(" << constant.sourceExpression << ")> __value_" << i << "; ";
-                        }
-                        out << "::std::array<::akkaradb::query::bytecode::Value, " << build.constants.size() << "> constants; ";
-                        out << "__AkkCaptures(";
-                        bool first = true;
-                        for (size_t i = 0; i < build.constants.size(); ++i) {
-                            const auto& constant = build.constants[i];
-                            if (!constant.dynamic) { continue; }
-                            if (!first) { out << ", "; }
-                            first = false;
-                            out << "::std::remove_cvref_t<decltype(" << constant.sourceExpression << ")> __arg_" << i;
-                        }
-                        out << ") : ";
-                        first = true;
-                        for (size_t i = 0; i < build.constants.size(); ++i) {
-                            const auto& constant = build.constants[i];
-                            if (!constant.dynamic) { continue; }
-                            if (!first) { out << ", "; }
-                            first = false;
-                            out << "__value_" << i << "(::std::move(__arg_" << i << "))";
-                        }
-                        if (!first) { out << ", "; }
-                        out << "constants{";
-                        for (size_t i = 0; i < build.constants.size(); ++i) {
-                            if (i != 0) { out << ", "; }
-                            const auto& constant = build.constants[i];
-                            if (constant.dynamic) { out << "::akkaradb::query::bytecode::valueFrom(__value_" << i << ")"; }
-                            else { out << constant.valueExpression; }
-                        }
-                        out << "} {} }; ";
-                        out << "auto __akk_captures = ::std::make_shared<__AkkCaptures>(";
-                        first = true;
-                        for (size_t i = 0; i < build.constants.size(); ++i) {
-                            const auto& constant = build.constants[i];
-                            if (!constant.dynamic) { continue; }
-                            if (!first) { out << ", "; }
-                            first = false;
-                            out << constant.sourceExpression;
-                        }
-                        out << "); ";
-                    }
-
-                    out << "return ::akkaradb::query::bytecode::CompiledQueryDescriptor<__AkkEntity>{";
-                    out << ".code = __akk_code, ";
-                    out << ".constants = " << (dynamicConstants ? "__akk_captures->constants" : "__akk_constants") << ", ";
-                    out << ".fields = __akk_fields, ";
-                    out << ".hostCalls = {}, ";
-                    out << ".customOpcodes = __akk_custom_opcodes, ";
-                    out << ".planHints = __akk_hints, ";
-                    out << ".customOpcodeCaptures = __akk_custom_opcode_captures";
-                    if (dynamicConstants) { out << ", .captures = __akk_captures.get(), .capturesOwner = __akk_captures"; }
-                    else { out << ", .captures = nullptr, .capturesOwner = {}"; }
-                    out << "}; ";
-                    out << "}())";
-                    return out.str();
-                }
-
-                [[nodiscard]] bool addHostComparisonHint(
-                    BytecodeBuild& build, std::string_view op, const clang::Expr* column, const clang::Expr* bound, bool reversed
-                ) const {
-                    const auto* member = llvm::dyn_cast_or_null<clang::MemberExpr>(ignoreNoise(column));
-                    if (member == nullptr || member->isArrow()) { return false; }
-                    const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
-                    const auto* row = llvm::dyn_cast_or_null<clang::DeclRefExpr>(ignoreNoise(member->getBase()));
-                    if (field == nullptr || field->isBitField() || row == nullptr || !isRowParam(row->getDecl(), context_)) { return false; }
-                    const auto* rowType = row->getType()->getAsRecordDecl();
-                    if (rowType == nullptr || rowType->getCanonicalDecl() != field->getParent()->getCanonicalDecl()) { return false; }
-
-                    const auto fieldType = field->getType();
-                    const auto comparisonType = column->getType();
-                    if (!fieldType->isIntegerType() || !comparisonType->isIntegerType() || !bound->getType()->isIntegerType()) {
-                        return false;
-                    }
-                    const auto width = context_.ast.getIntWidth(fieldType);
-                    const auto comparisonWidth = context_.ast.getIntWidth(comparisonType);
-                    const bool fieldSigned = fieldType->isSignedIntegerType();
-                    const bool comparisonSigned = comparisonType->isSignedIntegerType();
-                    // The built-in comparison must preserve every value of the stored field.
-                    if (width > 64 || comparisonWidth < width || (fieldSigned && !comparisonSigned) ||
-                        (!fieldSigned && comparisonSigned && comparisonWidth == width)) { return false; }
-
-                    auto hintOp = BytecodeBuild::hintOpForCompare(op, reversed);
-                    if (!hintOp.has_value() || (fieldType->isBooleanType() && op != "eq")) { return false; }
-                    const auto value = bound->getIntegerConstantExpr(context_.ast);
-                    if (!value.has_value()) { return false; }
-                    auto normalized = value->extOrTrunc(width);
-                    normalized.setIsUnsigned(!fieldSigned);
-                    if (llvm::APSInt::compareValues(normalized, *value) != 0) { return false; }
-                    // The index encoder currently converts through long double, which has 53 bits on Windows.
-                    if (fieldSigned ? normalized.getSignificantBits() > 54 : normalized.getActiveBits() > 53) { return false; }
-
-                    const auto columnIndex = build.addField(parseExpr(member));
-                    if (!columnIndex.has_value()) { return false; }
-                    const auto constantText = fieldType->isBooleanType() ? (normalized.isZero() ? "false" : "true") :
-                        std::to_string(normalized.getExtValue()) + (fieldSigned ? "LL" : "ULL");
-                    const auto constantIndex = build.addConstant(IrNode{.kind = IrKind::Literal, .text = constantText});
-                    if (!constantIndex.has_value()) { return false; }
-                    build.hints.push_back({*hintOp, *columnIndex, *constantIndex, BytecodeBuild::hintScore(*hintOp)});
+                    edits_.push_back({range, std::move(text)});
                     return true;
                 }
 
-                bool collectHostGuardHints(BytecodeBuild& build, const clang::Expr* expr) const {
-                    const auto* bin = llvm::dyn_cast_or_null<clang::BinaryOperator>(ignoreNoise(expr));
-                    if (bin == nullptr) { return false; }
-                    if (bin->getOpcode() == clang::BO_LAnd) {
-                        // A later guard must not suppress an earlier C++ expression that can throw.
-                        return collectHostGuardHints(build, bin->getLHS()) && collectHostGuardHints(build, bin->getRHS());
-                    }
-                    const auto op = binaryCompareOp(bin->getOpcode());
-                    return op.has_value() && (addHostComparisonHint(build, *op, bin->getLHS(), bin->getRHS(), false) ||
-                                              addHostComparisonHint(build, *op, bin->getRHS(), bin->getLHS(), true));
+                struct IndexBoundSource {
+                    std::string field;
+                    std::string op;
+                    std::string value;
+                    size_t unionGroup = 0;
+                };
+
+                [[nodiscard]] const clang::FieldDecl* directField(const clang::Expr* expr) const {
+                    const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr->IgnoreParenImpCasts());
+                    if (member == nullptr || member->isArrow()) { return nullptr; }
+                    const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(member->getBase()->IgnoreParenImpCasts());
+                    if (base == nullptr || base->getDecl() != parameter_) { return nullptr; }
+                    return llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
                 }
 
-                [[nodiscard]] std::optional<std::string> renderHostCallDescriptor(
-                    const clang::LambdaExpr* lambda,
-                    const std::string& entity,
-                    std::string& reason
-                ) const {
-                    const std::string lambdaSource = sourceText(
-                        context_.ast,
-                        lambda == nullptr ? clang::SourceRange{} : lambda->getSourceRange()
-                    );
-                    if (lambdaSource.empty()) {
-                        reason = "bytecode host-call fallback could not recover lambda source";
-                        return std::nullopt;
-                    }
-
-                    BytecodeBuild plan;
-                    const auto rowType = lambda->getCallOperator()->getParamDecl(0)->getType();
-                    if (rowType->isLValueReferenceType() && rowType.getNonReferenceType().isConstQualified()) {
-                        collectHostGuardHints(plan, predicate(lambda));
-                    }
-                    sortPlanHints(plan);
-
-                    std::ostringstream out;
-                    out << "([&]() { ";
-                    out << "using __AkkEntity = " << entity << "; ";
-                    out << "auto __akk_lambda = " << lambdaSource << "; ";
-                    out <<
-                        "struct __AkkCaptures { ::std::remove_cvref_t<decltype(__akk_lambda)> lambda; explicit __AkkCaptures(::std::remove_cvref_t<decltype(__akk_lambda)> value) : lambda(::std::move(value)) {} }; ";
-                    out << "auto __akk_captures = ::std::make_shared<__AkkCaptures>(::std::move(__akk_lambda)); ";
-                    out << "static constexpr ::std::array<::std::uint8_t, 4> __akk_code{";
-                    out << "static_cast<::std::uint8_t>(::akkaradb::query::bytecode::Opcode::HostCallBool), 0, 0, ";
-                    out << "static_cast<::std::uint8_t>(::akkaradb::query::bytecode::Opcode::Return)}; ";
-                    out << "static constexpr ::std::array<::akkaradb::query::bytecode::HostCallThunk<__AkkEntity>, 1> __akk_host_calls{";
-                    out <<
-                        "+[](const __AkkEntity& __akk_entity, const void* __akk_raw) -> bool { return static_cast<const __AkkCaptures*>(__akk_raw)->lambda(__akk_entity); }}; ";
-                    renderPlanMetadata(out, plan, true);
-                    out << "return ::akkaradb::query::bytecode::CompiledQueryDescriptor<__AkkEntity>{";
-                    out <<
-                        ".code = __akk_code, .constants = __akk_constants, .fields = __akk_fields, .hostCalls = __akk_host_calls, .customOpcodes = {}, .planHints = __akk_hints, ";
-                    out << ".captures = __akk_captures.get(), .capturesOwner = __akk_captures}; ";
-                    out << "}())";
-                    return out.str();
+                [[nodiscard]] static bool narrowString(clang::QualType type) {
+                    const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+                    return isStandardString(spec) && spec->getName() == "basic_string" && spec->getTemplateArgs().get(0).getAsType()->isCharType();
                 }
 
-                [[nodiscard]] bool isReadOnlyCall(const clang::CallExpr* call) const {
-                    const auto* callee = call->getDirectCallee();
-                    if (callee == nullptr) {
-                        const auto* member = llvm::dyn_cast_or_null<clang::CXXDependentScopeMemberExpr>(ignoreNoise(call->getCallee()));
-                        return member != nullptr && !member->isImplicitAccess() && dependsOnRow(member->getBase(), context_) &&
-                            isReadOnlyProxyMethod(member->getMemberNameInfo().getAsString());
-                    }
-                    if (findCustomOpcode(callee) != nullptr) { return true; }
-
-                    const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
-                    if (method != nullptr && !method->isConst()) { return false; }
-                    const auto* record = method == nullptr ? nullptr :
-                        llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(method->getParent());
-                    if (record != nullptr && record->getSpecializedTemplate()->getQualifiedNameAsString() == "akkaradb::Ref") {
-                        const std::string name = method->getNameAsString();
-                        return name == "operator->" || name == "operator*" || name == "value" || name == "id" || name == "rowId";
-                    }
-
-                    if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call)) {
-                        if (!callee->isInStdNamespace()) { return false; }
-                        if (!overloadedCompareOp(op->getOperator()) && op->getOperator() != clang::OO_Spaceship) { return false; }
-                        return std::any_of(call->arg_begin(), call->arg_end(), [](const clang::Expr* arg) {
-                            return isStandardString(arg->getType()->getAsCXXRecordDecl());
-                        });
-                    }
-                    if (method == nullptr || !isStandardString(method->getParent())) { return false; }
-                    if (const auto* conversion = llvm::dyn_cast<clang::CXXConversionDecl>(method)) {
-                        return isStandardString(conversion->getConversionType()->getAsCXXRecordDecl());
-                    }
-                    if (method->getIdentifier() == nullptr) { return false; }
-                    const auto name = method->getName();
-                    return methodQueryOp(name).has_value() || name == "size" || name == "length" || name == "empty";
+                [[nodiscard]] bool ownedCapture(const clang::Expr* expr) const {
+                    const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+                    return ref != nullptr && std::any_of(lambda_.capture_begin(), lambda_.capture_end(), [&](const auto& capture) {
+                        return capture.getCaptureKind() == clang::LCK_ByCopy && capture.capturesVariable() &&
+                            capture.getCapturedVar() == ref->getDecl();
+                    });
                 }
 
-                [[nodiscard]] bool isReadOnlyExpression(const clang::Expr* expr) const {
-                    if (expr->containsErrors() || expr->getType().isVolatileQualified()) { return false; }
-                    if (const auto* call = llvm::dyn_cast<clang::CallExpr>(expr)) { return isReadOnlyCall(call); }
-                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) { return !binary->isAssignmentOp(); }
-                    if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) { return !unary->isIncrementDecrementOp(); }
-                    if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
-                        const auto* constructor = ctor->getConstructor();
-                        const auto* record = constructor->getParent();
-                        return constructor->isTrivial() || isStandardString(record) || isStandardCharacterAllocator(record);
+                bool addIndexBound(const clang::FieldDecl& field, llvm::StringRef op, const clang::Expr* limit) {
+                    limit = limit->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                    const auto fieldType = field.getType();
+                    if (fieldType->isIntegerType()) {
+                        if (!limit->getType()->isIntegerType() ||
+                            (!ownedCapture(limit) && !limit->getIntegerConstantExpr(ast_))) { return false; }
                     }
-                    if (const auto* temporary = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(expr)) {
-                        const auto* destructor = temporary->getTemporary()->getDestructor();
-                        const auto* record = destructor->getParent();
-                        return destructor->isTrivial() || isStandardString(record) || isStandardCharacterAllocator(record);
+                    else {
+                        if (!narrowString(fieldType)) { return false; }
+                        if (const auto* literal = llvm::dyn_cast<clang::StringLiteral>(limit)) {
+                            if (!literal->isOrdinary()) { return false; }
+                        }
+                        else if (!ownedCapture(limit) || !narrowString(limit->getType())) { return false; }
                     }
-                    if (llvm::isa<clang::CastExpr, clang::ParenExpr, clang::MemberExpr, clang::CXXDependentScopeMemberExpr,
-                            clang::AbstractConditionalOperator, clang::ArraySubscriptExpr, clang::CXXRewrittenBinaryOperator,
-                            clang::ExprWithCleanups, clang::MaterializeTemporaryExpr, clang::InitListExpr,
-                            clang::CXXStdInitializerListExpr, clang::CXXDefaultArgExpr>(expr)) { return true; }
-                    return !expr->HasSideEffects(context_.ast);
+                    const auto range = fileRange(limit->getSourceRange());
+                    if (range.isInvalid()) { return false; }
+                    const auto text = clang::Lexer::getSourceText(range, ast_.getSourceManager(), ast_.getLangOpts());
+                    if (text.empty()) { return false; }
+                    indexBounds_.push_back({field.getNameAsString(), op.str(), text.str()});
+                    return true;
                 }
 
-                [[nodiscard]] IrNode parseExpr(const clang::Expr* expr) const {
-                    expr = ignoreNoise(expr);
-                    if (expr == nullptr) { return unsupported("<null>"); }
-
-                    if (auto field = tryFieldPath(expr, context_)) {
-                        IrNode out{
-                            .kind = IrKind::Column,
-                            .text = std::move(field->display),
-                            .rowDependent = true,
-                            .crossesRef = field->crossesRef
-                        };
-                        out.fieldNames = std::move(field->names);
-                        out.fieldPointers = std::move(field->pointers);
-                        out.fieldIndices = std::move(field->indices);
-                        return out;
+                bool integralGuard(const clang::BinaryOperator& op, const clang::Expr* member, const clang::Expr* value, bool reversed) {
+                    const auto* field = directField(member);
+                    if (field == nullptr || !field->getType()->isIntegerType() || !member->getType()->isIntegerType()) { return false; }
+                    // The comparison must preserve the order of every stored field value after promotions.
+                    if ((field->getType()->isSignedIntegerType() && !member->getType()->isSignedIntegerType()) ||
+                        ast_.getIntWidth(field->getType()) > ast_.getIntWidth(member->getType())) { return false; }
+                    switch (op.getOpcode()) {
+                        case clang::BO_EQ: return addIndexBound(*field, "equal", value);
+                        case clang::BO_LT: return addIndexBound(*field, reversed ? "greater" : "less", value);
+                        case clang::BO_LE: return addIndexBound(*field, reversed ? "greaterEqual" : "lessEqual", value);
+                        case clang::BO_GT: return addIndexBound(*field, reversed ? "less" : "greater", value);
+                        case clang::BO_GE: return addIndexBound(*field, reversed ? "lessEqual" : "greaterEqual", value);
+                        default: return false;
                     }
+                }
 
-                    if (const auto* bin = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
-                        if (bin->getOpcode() == clang::BO_LAnd || bin->getOpcode() == clang::BO_LOr) {
-                            return logical(bin->getOpcode() == clang::BO_LAnd ? "and" : "or", bin->getLHS(), bin->getRHS());
-                        }
-                        if (auto op = binaryCompareOp(bin->getOpcode())) { return compare(*op, bin->getLHS(), bin->getRHS()); }
-                        if (auto op = binaryArithmeticOp(bin->getOpcode())) { return arithmetic(*op, bin->getLHS(), bin->getRHS()); }
+                bool collectUnionTerms(const clang::Expr* expr) {
+                    expr = expr->IgnoreParenImpCasts();
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr);
+                        binary != nullptr && binary->getOpcode() == clang::BO_LOr) {
+                        return collectUnionTerms(binary->getLHS()) && collectUnionTerms(binary->getRHS());
                     }
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr);
+                        binary != nullptr && binary->getOpcode() != clang::BO_EQ) { return false; }
+                    const auto start = indexBounds_.size();
+                    return collectIndexGuards(expr) && indexBounds_.size() == start + 1 && indexBounds_.back().op == "equal";
+                }
 
-                    if (const auto* opCall = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expr)) {
-                        const auto op = opCall->getOperator();
-                        if ((op == clang::OO_AmpAmp || op == clang::OO_PipePipe) && opCall->getNumArgs() == 2) {
-                            return logical(op == clang::OO_AmpAmp ? "and" : "or", opCall->getArg(0), opCall->getArg(1));
+                bool collectIndexGuards(const clang::Expr* expr) {
+                    expr = expr->IgnoreParenImpCasts();
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
+                        if (binary->getOpcode() == clang::BO_LAnd) {
+                            // A later guard cannot skip an earlier predicate that may throw.
+                            return collectIndexGuards(binary->getLHS()) && collectIndexGuards(binary->getRHS());
                         }
-                        if (auto compareOp = overloadedCompareOp(op); compareOp && opCall->getNumArgs() == 2) {
-                            return compare(*compareOp, opCall->getArg(0), opCall->getArg(1));
+                        if (binary->getOpcode() == clang::BO_LOr) {
+                            const auto start = indexBounds_.size();
+                            if (!collectUnionTerms(binary->getLHS()) || !collectUnionTerms(binary->getRHS()) ||
+                                indexBounds_.size() - start > 32) {
+                                indexBounds_.resize(start);
+                                return false;
+                            }
+                            for (size_t i = start; i < indexBounds_.size(); ++i) { indexBounds_[i].unionGroup = start + 1; }
+                            return true;
                         }
-                        if (auto arithmeticOp = overloadedArithmeticOp(op); arithmeticOp && opCall->getNumArgs() == 2) {
-                            return arithmetic(*arithmeticOp, opCall->getArg(0), opCall->getArg(1));
-                        }
-                        if (op == clang::OO_Exclaim && opCall->getNumArgs() == 1) {
-                            IrNode out{.kind = IrKind::Unary, .op = "not", .rowDependent = dependsOnRow(expr, context_)};
-                            out.children.push_back(parseExpr(opCall->getArg(0)));
-                            return out;
+                        return integralGuard(*binary, binary->getLHS(), binary->getRHS(), false) ||
+                            integralGuard(*binary, binary->getRHS(), binary->getLHS(), true);
+                    }
+                    if (const auto* rewritten = llvm::dyn_cast<clang::CXXRewrittenBinaryOperator>(expr)) {
+                        if (rewritten->getOperator() == clang::BO_EQ) {
+                            return collectIndexGuards(rewritten->getSemanticForm());
                         }
                     }
-
-                    if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
-                        if (unary->getOpcode() == clang::UO_LNot) {
-                            IrNode out{.kind = IrKind::Unary, .op = "not", .rowDependent = dependsOnRow(expr, context_)};
-                            out.children.push_back(parseExpr(unary->getSubExpr()));
-                            return out;
+                    if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expr)) {
+                        if (op->getOperator() == clang::OO_EqualEqual && op->getNumArgs() == 2 &&
+                            op->getDirectCallee() != nullptr && op->getDirectCallee()->isInStdNamespace()) {
+                            for (unsigned side = 0; side < 2; ++side) {
+                                const auto* field = directField(op->getArg(side));
+                                if (field != nullptr && narrowString(field->getType()) &&
+                                    addIndexBound(*field, "equal", op->getArg(1 - side))) { return true; }
+                            }
                         }
                     }
-
                     if (const auto* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr)) {
-                        if (const auto* callee = call->getMethodDecl(); callee != nullptr && callee->getIdentifier() != nullptr) {
-                            if (auto op = methodQueryOp(callee->getName())) {
-                                IrNode out{.kind = IrKind::Compare, .op = *op, .rowDependent = dependsOnRow(expr, context_)};
-                                out.children.push_back(parseExpr(call->getImplicitObjectArgument()));
-                                if (call->getNumArgs() == 1) { out.children.push_back(parseExpr(call->getArg(0))); }
-                                else { out.children.push_back(unsupported("<missing argument>")); }
-                                return out;
+                        if (call->getMethodDecl() != nullptr && call->getMethodDecl()->getNameAsString() == "starts_with" &&
+                            call->getNumArgs() == 1) {
+                            const auto* field = directField(call->getImplicitObjectArgument());
+                            if (field != nullptr && narrowString(field->getType())) {
+                                return addIndexBound(*field, "prefix", call->getArg(0));
                             }
                         }
                     }
-
-                    if (const auto* call = llvm::dyn_cast<clang::CallExpr>(expr)) {
-                        if (const auto* callee = ignoreNoise(call->getCallee())) {
-                            if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(callee)) {
-                                if (auto op = methodQueryOp(member->getMemberNameInfo().getAsString())) {
-                                    IrNode out{.kind = IrKind::Compare, .op = *op, .rowDependent = dependsOnRow(expr, context_)};
-                                    out.children.push_back(parseExpr(member->getBase()));
-                                    if (call->getNumArgs() == 1) { out.children.push_back(parseExpr(call->getArg(0))); }
-                                    else { out.children.push_back(unsupported("<missing argument>")); }
-                                    return out;
-                                }
-                            }
-                            if (const auto* member = llvm::dyn_cast<clang::CXXDependentScopeMemberExpr>(callee)) {
-                                if (auto op = methodQueryOp(member->getMemberNameInfo().getAsString())) {
-                                    IrNode out{.kind = IrKind::Compare, .op = *op, .rowDependent = dependsOnRow(expr, context_)};
-                                    out.children.push_back(parseExpr(member->getBase()));
-                                    if (call->getNumArgs() == 1) { out.children.push_back(parseExpr(call->getArg(0))); }
-                                    else { out.children.push_back(unsupported("<missing argument>")); }
-                                    return out;
-                                }
-                            }
-                        }
-                        if (const auto* opcode = findCustomOpcode(call->getDirectCallee())) {
-                            IrNode out{
-                                .kind = IrKind::CustomCall,
-                                .op = "custom",
-                                .text = sourceText(context_.ast, expr),
-                                .rowDependent = dependsOnRow(expr, context_)
-                            };
-                            out.customOpcodeBindingExpression = opcode->bindingExpression;
-                            out.customOpcodeExpression = opcode->opcodeExpression;
-                            out.customOpcodeArity = opcode->arity;
-                            if (call->getNumArgs() != opcode->arity) {
-                                out.kind = IrKind::Unsupported;
-                                out.crossesRef = false;
-                                return out;
-                            }
-                            for (const clang::Expr* arg : call->arguments()) { out.children.push_back(parseExpr(arg)); }
-                            return out;
-                        }
-                    }
-
-                    if (isLiteralExpr(expr)) {
-                        return IrNode{.kind = IrKind::Literal, .text = sourceText(context_.ast, expr), .rowDependent = false};
-                    }
-
-                    if (!dependsOnRow(expr, context_)) {
-                        return IrNode{.kind = IrKind::Capture, .text = sourceText(context_.ast, expr), .rowDependent = false};
-                    }
-
-                    std::string text = sourceText(context_.ast, expr);
-                    IrNode out = unsupported(text);
-                    out.crossesRef = text.find("->") != std::string::npos;
-                    return out;
-                }
-
-                [[nodiscard]] IrNode logical(std::string op, const clang::Expr* lhs, const clang::Expr* rhs) const {
-                    IrNode out{.kind = IrKind::Logical, .op = std::move(op), .rowDependent = true};
-                    out.children.push_back(parseExpr(lhs));
-                    out.children.push_back(parseExpr(rhs));
-                    out.rowDependent = out.children[0].rowDependent || out.children[1].rowDependent;
-                    return out;
-                }
-
-                [[nodiscard]] IrNode compare(std::string op, const clang::Expr* lhs, const clang::Expr* rhs) const {
-                    IrNode out{.kind = IrKind::Compare, .op = std::move(op), .rowDependent = true};
-                    out.children.push_back(parseExpr(lhs));
-                    out.children.push_back(parseExpr(rhs));
-                    out.rowDependent = out.children[0].rowDependent || out.children[1].rowDependent;
-                    return out;
-                }
-
-                [[nodiscard]] IrNode arithmetic(std::string op, const clang::Expr* lhs, const clang::Expr* rhs) const {
-                    IrNode out{.kind = IrKind::Arithmetic, .op = std::move(op), .rowDependent = true};
-                    out.children.push_back(parseExpr(lhs));
-                    out.children.push_back(parseExpr(rhs));
-                    out.rowDependent = out.children[0].rowDependent || out.children[1].rowDependent;
-                    return out;
-                }
-
-                [[nodiscard]] static IrNode unsupported(std::string text) {
-                    return IrNode{.kind = IrKind::Unsupported, .text = std::move(text), .rowDependent = true};
-                }
-
-                [[nodiscard]] static bool isColumn(const IrNode& node) noexcept { return node.kind == IrKind::Column; }
-
-                [[nodiscard]] static bool isValue(const IrNode& node) noexcept {
-                    return node.kind == IrKind::Literal || node.kind == IrKind::Capture;
-                }
-
-                [[nodiscard]] static int compareScore(std::string_view op) noexcept {
-                    if (op == "eq") { return 100; }
-                    if (op == "starts_with" || op == "like") { return 95; }
-                    if (op == "gt" || op == "ge" || op == "lt" || op == "le") { return 80; }
-                    if (op == "ne" || op == "contains" || op == "ends_with") { return 10; }
-                    return 0;
-                }
-
-                [[nodiscard]] PlanSummary planNode(const IrNode& node) const {
-                    if (node.kind == IrKind::Logical && node.children.size() == 2) {
-                        const PlanSummary lhs = planNode(node.children[0]);
-                        const PlanSummary rhs = planNode(node.children[1]);
-                        if (node.op == "and") {
-                            if (!lhs.indexable()) {
-                                return rhs.indexable() ? PlanSummary{rhs.kind, rhs.score, rhs.source, true} : tablePlan();
-                            }
-                            if (!rhs.indexable()) { return PlanSummary{lhs.kind, lhs.score, lhs.source, true}; }
-                            const PlanSummary& best = lhs.score >= rhs.score ? lhs : rhs;
-                            return PlanSummary{best.kind, best.score, best.source, true};
-                        }
-                        if (node.op == "or") {
-                            if (!lhs.indexable() || !rhs.indexable()) { return tablePlan(); }
-                            const int score = std::min({lhs.score, rhs.score, 70});
-                            return PlanSummary{PlanSummary::Kind::IndexUnion, score, lhs.source + " | " + rhs.source, true};
-                        }
-                    }
-
-                    if (node.kind == IrKind::Compare && node.children.size() == 2) {
-                        const IrNode& lhs = node.children[0];
-                        const IrNode& rhs = node.children[1];
-                        const IrNode* column = nullptr;
-                        if (isColumn(lhs) && isValue(rhs)) { column = &lhs; }
-                        else if (isValue(lhs) && isColumn(rhs)) { column = &rhs; }
-                        if (column == nullptr) { return tablePlan(); }
-
-                        const int score = compareScore(node.op);
-                        if (score <= 0) { return tablePlan(); }
-                        return PlanSummary{PlanSummary::Kind::IndexScan, score, column->text + " " + node.op, node.op != "eq"};
-                    }
-
-                    if (node.kind == IrKind::Unary && node.op == "not" && node.children.size() == 1) {
-                        PlanSummary child = planNode(node.children[0]);
-                        if (!child.indexable()) { return tablePlan(); }
-                        child.score = std::min(child.score, 10);
-                        child.residual = true;
-                        return child;
-                    }
-
-                    return tablePlan();
-                }
-
-                [[nodiscard]] static PlanSummary tablePlan() { return PlanSummary{}; }
-
-                [[nodiscard]] static bool containsRefCrossing(const IrNode& node) {
-                    if (node.crossesRef) { return true; }
-                    for (const auto& child : node.children) { if (containsRefCrossing(child)) { return true; } }
                     return false;
                 }
 
-                [[nodiscard]] static std::optional<std::string> renderQueryExpression(const IrNode& node) {
-                    switch (node.kind) {
-                        case IrKind::Column: return renderQueryColumn(node);
-                        case IrKind::Literal:
-                        case IrKind::Capture: return node.text;
-                        case IrKind::CustomCall: return std::nullopt;
-                        case IrKind::Unsupported: return std::nullopt;
-                        case IrKind::Arithmetic: {
-                            if (node.children.size() != 2) { return std::nullopt; }
-                            auto lhs = renderQueryExpression(node.children[0]);
-                            auto rhs = renderQueryExpression(node.children[1]);
-                            if (!lhs.has_value() || !rhs.has_value()) { return std::nullopt; }
-                            if (node.op == "add") { return "(" + *lhs + " + " + *rhs + ")"; }
-                            if (node.op == "sub") { return "(" + *lhs + " - " + *rhs + ")"; }
-                            if (node.op == "mul") { return "(" + *lhs + " * " + *rhs + ")"; }
-                            if (node.op == "div") { return "(" + *lhs + " / " + *rhs + ")"; }
-                            if (node.op == "mod") { return "(" + *lhs + " % " + *rhs + ")"; }
-                            return std::nullopt;
-                        }
-                        case IrKind::Unary: {
-                            if (node.op != "not" || node.children.size() != 1) { return std::nullopt; }
-                            auto child = renderQueryExpression(node.children[0]);
-                            if (!child.has_value()) { return std::nullopt; }
-                            return "!(" + *child + ")";
-                        }
-                        case IrKind::Logical: {
-                            if (node.children.size() != 2) { return std::nullopt; }
-                            auto lhs = renderQueryExpression(node.children[0]);
-                            auto rhs = renderQueryExpression(node.children[1]);
-                            if (!lhs.has_value() || !rhs.has_value()) { return std::nullopt; }
-                            const char* op = node.op == "and" ? " && " : node.op == "or" ? " || " : nullptr;
-                            if (op == nullptr) { return std::nullopt; }
-                            return "(" + *lhs + op + *rhs + ")";
-                        }
-                        case IrKind::Compare: {
-                            if (node.children.size() != 2) { return std::nullopt; }
-                            auto lhs = renderQueryExpression(node.children[0]);
-                            auto rhs = renderQueryExpression(node.children[1]);
-                            if (!lhs.has_value() || !rhs.has_value()) { return std::nullopt; }
-
-                            if (node.op == "eq") { return "(" + *lhs + " == " + *rhs + ")"; }
-                            if (node.op == "ne") { return "(" + *lhs + " != " + *rhs + ")"; }
-                            if (node.op == "gt") { return "(" + *lhs + " > " + *rhs + ")"; }
-                            if (node.op == "ge") { return "(" + *lhs + " >= " + *rhs + ")"; }
-                            if (node.op == "lt") { return "(" + *lhs + " < " + *rhs + ")"; }
-                            if (node.op == "le") { return "(" + *lhs + " <= " + *rhs + ")"; }
-                            if (node.op == "starts_with") { return "::akkaradb::query::startsWith(" + *lhs + ", " + *rhs + ")"; }
-                            if (node.op == "ends_with") { return "::akkaradb::query::endsWith(" + *lhs + ", " + *rhs + ")"; }
-                            if (node.op == "contains") { return "::akkaradb::query::contains(" + *lhs + ", " + *rhs + ")"; }
-                            if (node.op == "like") { return "::akkaradb::query::like(" + *lhs + ", " + *rhs + ")"; }
-                            return std::nullopt;
-                        }
-                    }
-                    return std::nullopt;
+                [[nodiscard]] static std::string slotName(const clang::FieldDecl& field) {
+                    return "__akkara_aot_field_" + std::to_string(field.getFieldIndex());
                 }
 
-                [[nodiscard]] static std::optional<std::string> renderQueryColumn(const IrNode& node) {
-                    if (node.fieldNames.empty()) { return std::nullopt; }
-                    if (node.crossesRef) { return std::nullopt; }
-                    if (node.fieldPointers.empty() || node.fieldPointers.front().empty()) { return std::nullopt; }
-
-                    std::string out = "::akkaradb::query::Column<&" + node.fieldPointers.front() + ">{}";
-                    if (node.fieldNames.size() == 1) { return out; }
-                    if (node.fieldPointers.size() != node.fieldNames.size()) { return std::nullopt; }
-
-                    for (size_t i = 1; i < node.fieldNames.size(); ++i) {
-                        if (node.fieldPointers[i].empty()) { return std::nullopt; }
-                        out = "::akkaradb::query::field<&" + node.fieldPointers[i] + ">(" + out + ")";
-                    }
-                    return out;
-                }
-
-                static void printNode(const IrNode& node) {
-                    switch (node.kind) {
-                        case IrKind::Column: llvm::errs() << "col(" << node.text << ')';
-                            return;
-                        case IrKind::Literal: llvm::errs() << "lit(" << node.text << ')';
-                            return;
-                        case IrKind::Capture: llvm::errs() << "capture(" << node.text << ')';
-                            return;
-                        case IrKind::CustomCall: llvm::errs() << "custom(" << node.text << ')';
-                            return;
-                        case IrKind::Unsupported: llvm::errs() << "unsupported(" << node.text << ')';
-                            return;
-                        case IrKind::Arithmetic: llvm::errs() << node.op << '(';
-                            for (size_t i = 0; i < node.children.size(); ++i) {
-                                if (i != 0) { llvm::errs() << ", "; }
-                                printNode(node.children[i]);
-                            }
-                            llvm::errs() << ')';
-                            return;
-                        case IrKind::Unary: llvm::errs() << node.op << '(';
-                            if (!node.children.empty()) { printNode(node.children[0]); }
-                            llvm::errs() << ')';
-                            return;
-                        case IrKind::Compare:
-                        case IrKind::Logical: llvm::errs() << node.op << '(';
-                            for (size_t i = 0; i < node.children.size(); ++i) {
-                                if (i != 0) { llvm::errs() << ", "; }
-                                printNode(node.children[i]);
-                            }
-                            llvm::errs() << ')';
-                            return;
-                    }
-                }
-
-                LambdaContext context_;
-        };
-
-        [[nodiscard]] const clang::LambdaExpr* findLambdaArgument(const clang::CallExpr* expr) {
-            if (expr == nullptr) { return nullptr; }
-            for (const clang::Expr* arg : expr->arguments()) {
-                arg = ignoreSourceWrappers(arg);
-                if (const auto* lambda = llvm::dyn_cast_or_null<clang::LambdaExpr>(arg)) { return lambda; }
-            }
-            return nullptr;
-        }
-
-        [[nodiscard]] bool lambdaHasTypedSingleParam(const clang::LambdaExpr* lambda) {
-            if (lambda == nullptr) { return false; }
-            const clang::CXXMethodDecl* call = lambda->getCallOperator();
-            if (call == nullptr || call->getNumParams() != 1) { return false; }
-            const clang::QualType type = call->getParamDecl(0)->getType();
-            if (type.isNull()) { return false; }
-            if (type->isDependentType()) { return false; }
-            return type.getAsString().find("auto") == std::string::npos;
-        }
-
-        [[nodiscard]] bool containsAkkaraPackedTable(std::string_view text) {
-            return text.find("akkaradb::PackedTable") != std::string_view::npos;
-        }
-
-        [[nodiscard]] bool containsAkkaraQueryView(std::string_view text) {
-            return containsAkkaraPackedTable(text) && text.find("QueryView") != std::string_view::npos;
-        }
-
-        [[nodiscard]] std::string canonicalTypeName(clang::QualType type) {
-            if (type.isNull()) { return {}; }
-            return type.getCanonicalType().getUnqualifiedType().getAsString();
-        }
-
-        [[nodiscard]] bool isAkkaraQueryApiCall(const clang::CallExpr* expr, const clang::FunctionDecl* callee) {
-            if (callee == nullptr) { return false; }
-
-            const llvm::StringRef name = callee->getName();
-            if (name != "query" && name != "where") { return false; }
-
-            if (const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(callee)) {
-                const std::string parentName = method->getParent()->getQualifiedNameAsString();
-                if (name == "query" && containsAkkaraPackedTable(parentName)) { return true; }
-                if (name == "where" && containsAkkaraQueryView(parentName)) { return true; }
-            }
-
-            if (const auto* memberCall = llvm::dyn_cast_or_null<clang::CXXMemberCallExpr>(expr)) {
-                const clang::Expr* object = memberCall->getImplicitObjectArgument();
-                const std::string objectType = object == nullptr ? std::string{} : canonicalTypeName(object->getType());
-                if (name == "query" && containsAkkaraPackedTable(objectType)) { return true; }
-                if (name == "where" && containsAkkaraQueryView(objectType)) { return true; }
-            }
-
-            return false;
-        }
-
-        [[nodiscard]] bool containsAkkaraBytecodeQueryView(std::string_view text) {
-            return text.find("BytecodeQueryView") != std::string_view::npos;
-        }
-
-        [[nodiscard]] bool callNameIs(const clang::CallExpr* expr, llvm::StringRef expected) {
-            const clang::FunctionDecl* callee = expr == nullptr ? nullptr : expr->getDirectCallee();
-            return callee != nullptr && callee->getName() == expected;
-        }
-
-        [[nodiscard]] bool whereReceiverCanUseBytecodeDescriptor(const clang::CallExpr* expr) {
-            const auto* memberCall = llvm::dyn_cast_or_null<clang::CXXMemberCallExpr>(expr);
-            if (memberCall == nullptr) { return false; }
-
-            const clang::Expr* object = ignoreSourceWrappers(memberCall->getImplicitObjectArgument());
-            if (object == nullptr) { return false; }
-
-            if (containsAkkaraBytecodeQueryView(canonicalTypeName(object->getType()))) { return true; }
-
-            const auto* objectCall = llvm::dyn_cast_or_null<clang::CallExpr>(object);
-            if (objectCall == nullptr || !callNameIs(objectCall, "query")) { return false; }
-            return lambdaHasTypedSingleParam(findLambdaArgument(objectCall));
-        }
-
-        class QueryCallVisitor final : public clang::RecursiveASTVisitor<QueryCallVisitor> {
-            public:
-                QueryCallVisitor(clang::ASTContext& context, clang::Rewriter* rewriter, bool dump, bool rewrite)
-                    : context_{context}, rewriter_{rewriter}, dump_{dump}, rewrite_{rewrite} {}
-
-                bool VisitVarDecl(clang::VarDecl* decl) {
-                    if (auto opcode = customOpcodeDeclFromVar(decl)) {
-                        customOpcodes_.push_back(std::move(*opcode));
-                        if (dump_) {
-                            llvm::errs() << "  custom-opcode: " << decl->getNameAsString() << " arity=" << static_cast<unsigned>(
-                                customOpcodes_.back().arity) << '\n';
+                [[nodiscard]] bool referencesParameter(const clang::Stmt* stmt) const {
+                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(stmt)) { return ref->getDecl() == parameter_; }
+                    if (const auto* callback = llvm::dyn_cast<clang::LambdaExpr>(stmt)) {
+                        for (const auto& capture : callback->captures()) {
+                            if (capture.capturesVariable() && capture.getCapturedVar() == parameter_) { return true; }
                         }
                     }
-                    if (rewrite_ && initializerCanBecomeBytecodeView(decl->getInit())) {
-                        bytecodeComposableViews_.insert(canonicalValueDecl(decl));
-                        if (dump_) { llvm::errs() << "  bytecode-view: " << decl->getNameAsString() << '\n'; }
+                    for (const auto* child : stmt->children()) {
+                        if (child != nullptr && referencesParameter(child)) { return true; }
+                    }
+                    return false;
+                }
+
+                bool collect(const clang::Expr* expr) {
+                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) { return ref->getDecl() != parameter_; }
+                    if (llvm::isa<clang::LambdaExpr, clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr,
+                            clang::CXXTypeidExpr>(expr)) { return !referencesParameter(expr); }
+                    if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
+                        if (unary->getOpcode() == clang::UO_AddrOf) { return !referencesParameter(expr); }
+                    }
+                    if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
+                        const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(member->getBase()->IgnoreParenImpCasts());
+                        if (base != nullptr && base->getDecl() == parameter_) {
+                            const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+                            if (member->isArrow() || field == nullptr || field->isBitField() || field->isMutable() ||
+                                field->getType()->isReferenceType() || field->getType().isVolatileQualified() ||
+                                field->getParent()->getCanonicalDecl() != entity_->getCanonicalDecl() ||
+                                !canReadField(field->getType())) { return false; }
+                            if (std::find(fields_.begin(), fields_.end(), field) == fields_.end()) { fields_.push_back(field); }
+                            rewrittenUses_.insert(base->getLocation().getRawEncoding());
+                            return addEdit(fileRange(member->getSourceRange()), slotName(*field) + ".get()");
+                        }
+                    }
+                    for (const auto* child : expr->children()) {
+                        if (child == nullptr) { continue; }
+                        const auto* subExpr = llvm::dyn_cast<clang::Expr>(child);
+                        if (subExpr == nullptr || !collect(subExpr)) { return false; }
                     }
                     return true;
                 }
 
-                bool VisitCallExpr(clang::CallExpr* expr) {
-                    if (!dump_ && !rewrite_) { return true; }
+                const clang::ASTContext& ast_;
+                const clang::LambdaExpr& lambda_;
+                const clang::ParmVarDecl* parameter_;
+                const clang::CXXRecordDecl* entity_ = nullptr;
+                clang::CharSourceRange range_;
+                std::vector<const clang::FieldDecl*> fields_;
+                std::unordered_set<unsigned> rewrittenUses_;
+                std::vector<Edit> edits_;
+                std::string prefix_;
+                std::string indexCode_;
+                std::vector<IndexBoundSource> indexBounds_;
+                bool guardsOnly_ = false;
+        };
 
-                    const clang::FunctionDecl* callee = expr->getDirectCallee();
-                    if (callee == nullptr) { return true; }
+        class QueryCallVisitor final : public clang::RecursiveASTVisitor<QueryCallVisitor> {
+            public:
+                QueryCallVisitor(clang::ASTContext& context, clang::Rewriter* rewriter, bool dump)
+                    : context_{context}, rewriter_{rewriter}, dump_{dump} {}
 
-                    if (!isAkkaraQueryApiCall(expr, callee)) { return true; }
+                bool VisitCXXMemberCallExpr(clang::CXXMemberCallExpr* call) {
+                    const auto* method = call->getMethodDecl();
+                    if ((!rewriter_ && !dump_) || method == nullptr || call->getNumArgs() != 1) { return true; }
+                    const auto name = method->getNameAsString();
+                    const auto* owner = method->getParent();
+                    const auto* table = name == "query" ? owner :
+                        (name == "where" && owner->getName() == "QueryView" ?
+                            llvm::dyn_cast<clang::CXXRecordDecl>(owner->getDeclContext()) : nullptr);
+                    if (table == nullptr || table->getName() != "PackedTable") { return true; }
+                    const auto* ns = llvm::dyn_cast<clang::NamespaceDecl>(table->getDeclContext());
+                    if (ns == nullptr || ns->getQualifiedNameAsString() != "akkaradb") { return true; }
 
-                    const clang::LambdaExpr* lambda = findLambdaArgument(expr);
-                    if (lambda == nullptr) { return true; }
-                    const auto name = callee->getNameAsString();
-
-                    LambdaContext lambdaContext{context_, {}, &customOpcodes_};
-                    for (const clang::ParmVarDecl* param : lambda->getCallOperator()->parameters()) {
-                        lambdaContext.rowParams.push_back(param);
-                    }
-                    LambdaAnalyzer analyzer{std::move(lambdaContext)};
-                    const auto* predicate = LambdaAnalyzer::predicate(lambda);
-                    if (predicate == nullptr) {
-                        diagnose(lambda->getBody()->getBeginLoc(), "body must contain exactly one `return <predicate>;` statement");
+                    const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(call->getArg(0)->IgnoreUnlessSpelledInSource()->IgnoreParens());
+                    if (lambda == nullptr || lambda->getCallOperator()->getNumParams() != 1 ||
+                        !visited_.insert(lambda->getBeginLoc().getRawEncoding()).second) { return true; }
+                    const auto* ret = returnedExpression(lambda->getBody());
+                    if (ret == nullptr) {
+                        diagnose(lambda->getBeginLoc(), "body must contain exactly one return expression");
                         return true;
                     }
-                    if (const auto* effect = analyzer.firstUnsupportedEffect(predicate)) {
+                    if (const auto* effect = PredicateValidation{context_}.unsupportedEffect(ret)) {
                         diagnose(effect->getExprLoc(), "predicate must be read-only; mutation and unrecognized calls are unsupported");
                         return true;
                     }
 
-                    if (rewrite_ && name == "where" && !whereReceiverCanUseBytecodeDescriptor(expr) && !
-                        whereReceiverCanBecomeBytecodeView(expr)) {
-                        if (dump_) { llvm::errs() << "  rewrite skipped: where receiver is not bytecode-composable\n"; }
-                        return true;
-                    }
-
-                    const auto loc = expr->getBeginLoc();
-                    if (!loc.isValid()) { return true; }
-
-                    const auto& sourceManager = context_.getSourceManager();
-                    if (dump_) {
-                        llvm::errs() << "[akkara-query] candidate call `" << name << "` at " << sourceManager.getFilename(loc) << ':' <<
-                            sourceManager.getSpellingLineNumber(loc) << ':' << sourceManager.getSpellingColumnNumber(loc) << '\n';
-                    }
-
-                    const IrNode ir = analyzer.analyze(predicate);
-                    const PlanSummary plan = analyzer.plan(ir);
-                    if (dump_) { analyzer.print(ir, plan); }
-
-                    if (rewrite_ && rewriter_ != nullptr) {
-                        const RewriteResult result = analyzer.rewrite(lambda, ir, name != "where");
-                        if (result.ok) {
-                            const bool failed = rewriter_->ReplaceText(lambda->getSourceRange(), result.replacementSource);
-                            if (!failed) {
-                                ++rewriteCount_;
-                                if (dump_) { llvm::errs() << "  rewrite: " << result.replacementSource << '\n'; }
-                            }
-                            else {
-                                llvm::errs() << "[akkara-query] rewrite failed at " << sourceManager.getFilename(loc) << ':' <<
-                                    sourceManager.getSpellingLineNumber(loc) << ':' << sourceManager.getSpellingColumnNumber(loc) << '\n';
-                            }
+                    RawLambda lowering{context_, *lambda};
+                    const bool generated = lowering.analyze(ret);
+                    if (dump_) { llvm::errs() << "[akkara-query] " << (generated ? "aot_raw" : "aot_decoded") << '\n'; }
+                    if (rewriter_ != nullptr && generated) {
+                        if (!lowering.apply(*rewriter_)) {
+                            diagnose(lambda->getBeginLoc(), "could not rewrite Raw predicate");
                         }
-                        else {
-                            if (name == "where") {
-                                if (dump_) {
-                                    llvm::errs() << "  rewrite skipped: where lambda is not composable bytecode: " << result.reason << '\n';
-                                }
-                            }
-                            else {
-                                llvm::errs() << "[akkara-query] rewrite skipped at " << sourceManager.getFilename(loc) << ':' <<
-                                    sourceManager.getSpellingLineNumber(loc) << ':' << sourceManager.getSpellingColumnNumber(loc) << ": " <<
-                                    result.reason << '\n';
-                            }
-                        }
+                        else { ++rewriteCount_; }
                     }
-
                     return true;
                 }
 
                 [[nodiscard]] size_t rewriteCount() const noexcept { return rewriteCount_; }
 
             private:
-                clang::ASTContext& context_;
-                clang::Rewriter* rewriter_ = nullptr;
-                bool dump_;
-                bool rewrite_;
-                size_t rewriteCount_ = 0;
-                std::vector<CustomOpcodeDecl> customOpcodes_;
-                std::unordered_set<const clang::ValueDecl*> bytecodeComposableViews_;
-
-                void diagnose(clang::SourceLocation location, llvm::StringRef message) const {
+                void diagnose(clang::SourceLocation where, const char* message) {
                     auto& diagnostics = context_.getDiagnostics();
-                    const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error, "AkkaraDB query lambda: %0");
-                    diagnostics.Report(location, id) << message;
+                    const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error, "AkkaraDB query %0");
+                    diagnostics.Report(where, id) << message;
                 }
 
-                [[nodiscard]] static const clang::ValueDecl* canonicalValueDecl(const clang::ValueDecl* decl) {
-                    if (decl == nullptr) { return nullptr; }
-                    return llvm::dyn_cast_or_null<clang::ValueDecl>(decl->getCanonicalDecl());
-                }
-
-                [[nodiscard]] bool lambdaCanRewriteAsComposableWhereBytecode(const clang::LambdaExpr* lambda) const {
-                    if (!lambdaHasTypedSingleParam(lambda)) { return false; }
-                    const auto* predicate = LambdaAnalyzer::predicate(lambda);
-                    if (predicate == nullptr) { return false; }
-                    LambdaContext lambdaContext{context_, {}, &customOpcodes_};
-                    for (const clang::ParmVarDecl* param : lambda->getCallOperator()->parameters()) {
-                        lambdaContext.rowParams.push_back(param);
-                    }
-                    LambdaAnalyzer analyzer{std::move(lambdaContext)};
-                    if (analyzer.firstUnsupportedEffect(predicate) != nullptr) { return false; }
-                    const IrNode ir = analyzer.analyze(predicate);
-                    return analyzer.rewrite(lambda, ir, false).ok;
-                }
-
-                [[nodiscard]] bool initializerCanBecomeBytecodeView(const clang::Expr* expr) const {
-                    expr = ignoreSourceWrappers(expr);
-                    if (expr == nullptr) { return false; }
-
-                    if (containsAkkaraBytecodeQueryView(canonicalTypeName(expr->getType()))) { return true; }
-
-                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
-                        return bytecodeComposableViews_.contains(canonicalValueDecl(ref->getDecl()));
-                    }
-
-                    const auto* call = llvm::dyn_cast<clang::CallExpr>(expr);
-                    if (call == nullptr) { return false; }
-                    const clang::FunctionDecl* callee = call->getDirectCallee();
-                    if (const auto* member = llvm::dyn_cast<clang::CXXMemberCallExpr>(call);
-                        member != nullptr && (callNameIs(call, "scanMode") || callNameIs(call, "limit"))) {
-                        const auto* receiver = member->getImplicitObjectArgument();
-                        if (receiver != nullptr && containsAkkaraQueryView(canonicalTypeName(receiver->getType()))) {
-                            return initializerCanBecomeBytecodeView(receiver);
-                        }
-                    }
-                    if (!isAkkaraQueryApiCall(call, callee)) { return false; }
-
-                    const llvm::StringRef name = callee->getName();
-                    const clang::LambdaExpr* lambda = findLambdaArgument(call);
-                    if (name == "query") { return lambdaHasTypedSingleParam(lambda); }
-                    if (name != "where") { return false; }
-                    if (!lambdaCanRewriteAsComposableWhereBytecode(lambda)) { return false; }
-                    return whereReceiverCanUseBytecodeDescriptor(call) || whereReceiverCanBecomeBytecodeView(call);
-                }
-
-                [[nodiscard]] bool whereReceiverCanBecomeBytecodeView(const clang::CallExpr* expr) const {
-                    const auto* memberCall = llvm::dyn_cast_or_null<clang::CXXMemberCallExpr>(expr);
-                    if (memberCall == nullptr) { return false; }
-                    return initializerCanBecomeBytecodeView(memberCall->getImplicitObjectArgument());
-                }
+                clang::ASTContext& context_;
+                clang::Rewriter* rewriter_;
+                bool dump_;
+                size_t rewriteCount_ = 0;
+                std::unordered_set<unsigned> visited_;
         };
 
         class AkkaraQueryConsumer final : public clang::ASTConsumer {
@@ -1817,7 +792,7 @@ namespace akkara::query_plugin {
                       rewriteOutput_{std::move(rewriteOutput)} {}
 
                 void HandleTranslationUnit(clang::ASTContext& context) override {
-                    QueryCallVisitor visitor{context, rewrite_ ? &rewriter_ : nullptr, dump_, rewrite_};
+                    QueryCallVisitor visitor{context, rewrite_ ? &rewriter_ : nullptr, dump_};
                     visitor.TraverseDecl(context.getTranslationUnitDecl());
                     if (!rewrite_ || context.getDiagnostics().hasErrorOccurred()) { return; }
                     if (rewriteInPlace_) { overwriteChangedFiles(visitor.rewriteCount()); }
@@ -1900,7 +875,7 @@ namespace akkara::query_plugin {
             private:
                 static void printHelp() {
                     llvm::errs() << "akkara-query plugin arguments:\n" <<
-                        "  dump                  Print candidate query calls, lowered IR, and plan summaries.\n" <<
+                        "  dump                  Print the chosen predicate evaluation mode.\n" <<
                         "  rewrite               Rewrite supported query/where lambdas in a sidecar source file.\n" <<
                         "  rewrite-in-place      Overwrite changed source files in place; intended only for copied work trees.\n" <<
                         "  rewrite-output=<path> Output path for rewrite mode.\n" << "  help                  Print this help text.\n";
@@ -1916,5 +891,5 @@ namespace akkara::query_plugin {
 
 static clang::FrontendPluginRegistry::Add<akkara::query_plugin::AkkaraQueryAction> registerAkkaraQueryPlugin{
     "akkara-query",
-    "AkkaraDB Native C++ query lambda rewriter skeleton"
+    "AkkaraDB Native C++ AOT query rewriter"
 };

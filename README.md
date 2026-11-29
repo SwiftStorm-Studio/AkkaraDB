@@ -67,8 +67,6 @@ struct User {
     std::string name;
 };
 
-AKKARADB_QUERYABLE(User, id, email, name)
-
 auto db = akkaradb::AkkaraDB::open("data", akkaradb::StartupMode::FAST);
 auto users = db->table<&User::id>("users");
 
@@ -77,14 +75,19 @@ users.put({1, "alice@example.test", "Alice"});
 
 auto alice = users.get(1ULL);
 
-using akkaradb::query::ScanMode;
-users.analyzeQueryStatistics();  // Refresh after large data or distribution changes.
-auto query = users.query([](auto user) { return user.email == "alice@example.test"; });
-auto plan = query.explain();  // Describes the plan without reading rows.
-auto firstPlan = query.limit(1).explain();  // The row goal used by first().
-auto withIndex = query.scanMode(ScanMode::FORCE_INDEX).count();
-auto withTableScan = query.scanMode(ScanMode::FORCE_TABLE_SCAN).count();
+auto query = users.query([](const User& user) { return user.email == "alice@example.test"; });
+auto plan = query.explain();
+auto firstMatch = query.first();
+auto matches = query.count();
 ```
+
+Native C++ queries evaluate ordinary C++ predicates. The [Clang rewriter](akkara/akkquery-clang-plugin/README.md)
+generates lazy BinPack field reads and extracts supported index conditions.
+A rewritten query can select a primary-key lookup or range, a registered
+secondary or prefix index, or a union of indexed equality terms. The
+original predicate still runs on the candidates. Use `query.explain()` to
+inspect the selected access path or `findBy<&User::email>(...)` for an
+explicit secondary-index lookup.
 
 Minimal low-level engine example:
 

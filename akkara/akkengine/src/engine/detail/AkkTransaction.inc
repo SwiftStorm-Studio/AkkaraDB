@@ -144,6 +144,22 @@ class AkkEngine::Transaction::Impl {
                 }
             }
         }
+        static std::optional<std::vector<uint8_t>> snapshotGet(
+            const Engine::TransactionReadSnapshot& snapshot, std::span<const uint8_t> key) {
+            const auto& source = snapshot.source;
+            auto mt = source.memtable.get(key);
+            auto st = source.sst.get(key);
+            if (mt && (!st || mt->seq() >= st->seq)) {
+                if (mt->isTombstone()) { return {}; }
+                return Engine::materializeQueryValue(mt->flags(), mt->value(), source.storage->blobManager.get());
+            }
+            if (st) {
+                if (st->isTombstone()) { return {}; }
+                return Engine::materializeQueryValue(st->flags, st->value, source.storage->blobManager.get());
+            }
+            return {};
+        }
+
         static core::ArenaGenerator<ScanRecordView> scanRows(std::shared_ptr<Engine::TransactionReadSnapshot> snapshot,
             Writes overlay, std::vector<uint8_t> start, std::vector<uint8_t> end, core::BufferArena& arena) {
             auto records = storedScanGenerator(snapshot->source.memtable.fork({start, end}), snapshot->source.sst.fork(start, end));
@@ -280,18 +296,7 @@ std::optional<std::vector<uint8_t>> AkkEngine::Transaction::get(std::span<const 
     if (impl_->distributedId) {
         return impl_->distributedGet(key, impl_->engine->usesPartitionRaft() ? impl_->engine->partitionIndex(key) : uint16_t{0});
     }
-    const auto& source = impl_->snapshot->source;
-    auto mt = source.memtable.get(key);
-    auto st = source.sst.get(key);
-    if (mt && (!st || mt->seq() >= st->seq)) {
-        if (mt->isTombstone()) { return {}; }
-        return AkkEngine::Impl::materializeQueryValue(mt->flags(), mt->value(), source.storage->blobManager.get());
-    }
-    if (st) {
-        if (st->isTombstone()) { return {}; }
-        return AkkEngine::Impl::materializeQueryValue(st->flags, st->value, source.storage->blobManager.get());
-    }
-    return {};
+    return Impl::snapshotGet(*impl_->snapshot, key);
 }
 bool AkkEngine::Transaction::exists(std::span<const uint8_t> key) { return get(key).has_value(); }
 std::vector<AkkEngine::BatchGetResult> AkkEngine::Transaction::getBatch(std::span<const std::span<const uint8_t>> keys) {

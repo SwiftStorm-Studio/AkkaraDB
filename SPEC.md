@@ -4440,9 +4440,8 @@ foreign-key actions require external synchronization.
 
 ### 17.4 Entity Declaration
 
-`AKKARADB_QUERYABLE(Type, fields...)` defines query-column proxy metadata.
-`AKKARADB_ENTITY(Type, PrimaryKey, fields...)` registers both `RefTraits` and
-query metadata.
+`AKKARADB_REF_ENTITY(Type, PrimaryKey)` registers `RefTraits` for entity
+reference resolution. Query predicates use the entity's ordinary C++ members.
 
 The primary key field cannot be `Immutable<T>`.
 
@@ -4456,8 +4455,7 @@ Packed-table functionality includes:
 - table scan,
 - secondary-index registration and exact lookup,
 - prefix-index registration for string-like fields,
-- query planning/evaluation helpers,
-- joins,
+- single-table queries with native C++ predicates,
 - stable row-id lookup,
 - primary-key updates,
 - reference binding,
@@ -4564,88 +4562,59 @@ Concrete encoding behavior is defined by `TypeAdapter<T>`.
 
 ### 18.2 Struct Metadata
 
-Member names and declaring classes are derived through the local type-traits and
-macro infrastructure. Queryable fields create column proxies so typed query
-expressions can be built without stringly typed field references.
+Member names and declaring classes are derived through the local type traits
+and Boost.PFR. Raw field access uses the offset table of the default BinPack
+aggregate adapter.
 
-### 18.3 Query Helpers
+### 18.3 Native C++ Queries
 
-The query layer builds typed expression trees and plan objects. It can use
-secondary indexes and prefix indexes when a supported predicate maps to an
-ordered byte range. Otherwise it evaluates predicates over decoded rows from
-the relevant scan.
+`PackedTable::query()` starts an unfiltered view. `query(predicate)` and
+`where(predicate)` accept const-callable C++ predicates on the entity.
+Predicates are stored by value and applied in the order added, with
+short-circuit evaluation. Ordinary C++ capture rules apply. Referenced objects
+must remain valid throughout evaluation.
 
-C++ typed and bytecode query views support `scanMode(query::ScanMode)` and
-`explain()`. The scan mode belongs to the view and is carried through
-supported `where()` and `limit()` calls. The modes are:
+The view reads one table in encoded primary-key order. `limit(n)` caps
+matches after all filters, repeated limits use the smallest cap, and a zero
+limit opens no scan. Each traversal acquires its own read cut. The table and
+engine must outlive the view and its iterators.
 
-- `AUTO` uses predicate-based scores to find an applicable index. When query
-  statistics are available, it compares the cost of that index with the table
-  scan. Primary-key equality stays on its point-lookup path.
-- `FORCE_INDEX` requires an applicable primary-key lookup or secondary/prefix
-  index scan. If none is available, execution throws `std::logic_error`.
-- `FORCE_TABLE_SCAN` uses the table key range, even for a primary-key equality.
+`count()` and `any()` consume matches without creating result entries, and
+`any()` stops at the first match. Decoded predicates decode each candidate at
+most once even when several filters use the entity. Iteration, `first()`, and
+`toVector()` materialize matching entries on demand. `explain()` reports the
+scan and predicate evaluation path without opening a scan.
 
-`explain()` returns a textual description from the same planner used by
-execution, without opening a scan, fetching rows, or running the predicate.
-It shows the access path, reason, requested mode, number of scan ranges,
-selected index fields when available, predicate evaluation path, and limit.
-An unavailable forced index is reported in the explanation. `limit(0)` produces
-an empty plan under every mode. A changed access path can change traversal order
-and therefore which rows `first()` or a nonzero limit returns.
+The optional Clang plugin validates inline predicates and lowers supported
+top-level fields to lazy, typed BinPack reads. The generated C++ retains the
+original operators, capture initialization, and recognized standard-library
+calls, including read-only string, numeric, container, and range operations.
+A referenced field is read at most once per predicate evaluation. Containers
+retain their normal C++ types and use their BinPack adapters when read.
+Other accepted predicates execute as compiled C++ against the decoded entity.
+The rewriter extracts leading index conditions for direct integral
+comparisons, string equality, and `std::string::starts_with`. Operands can be
+literals, integral constant expressions, or owned scalar/string captures.
+The planner can intersect bounds on the same index and union up to 32
+individually indexed equality terms. It chooses among available access paths
+with fixed priorities and evaluates the full predicate on candidates.
+Expressions with a potentially throwing earlier term keep that evaluation
+order.
 
-`PackedTable::analyzeQueryStatistics()` counts table rows and samples up to
-1024 encoded keys from each registered secondary or prefix index. It reads
-existing data and keeps the statistics in that table handle. Call it after
-registering indexes and loading the data, and again after major changes in
-row count or value distribution. Statistics are advisory, are not persisted,
-and do not add work to writes. An unavailable sample or a mismatched index
-row count leaves the predicate-based plan in place.
+Automatic secondary and prefix access and multi-index union use a common
+local read snapshot for candidate and row reads. Registering an eligible
+secondary index checks coverage of existing table rows when needed. Missing
+coverage, incompatible writer registrations, an in-progress packed-table
+write, or unavailable snapshot capacity leave a safe access path in place.
+Incomplete indexes remain available to explicit `findBy` calls under its
+existing contract. For order preservation, range, prefix, and union paths
+that require sorting cap their buffered keys and fall back to the table range
+at the same read cut when the cap is exceeded. Automatic secondary selection
+currently requires a standalone engine with global sequence allocation.
 
-The estimate compares sequential row visits with index candidates that
-require point lookups. `first()` and `any()` plan for one match, and
-`limit(n)` supplies the requested row count. For bounded queries, the cost
-model estimates when matches will occur from the average candidate fraction.
-The estimates do not filter rows. `explain()` shows both estimated costs and
-candidate counts when `AUTO` uses statistics. To inspect the plan used by
-`first()`, call `limit(1).explain()` on the unfiltered typed or bytecode view.
+The JVM query serializer and JNI bytecode runtime use their existing wire and
+evaluation contracts.
 
-A primary-key equality on an integral or string key can use a single key
-lookup when it is required by the predicate, including as part of an AND
-expression. The retrieved row still has to satisfy the full predicate. The
-bytecode planner uses this path when a `RequiredEq` hint identifies the primary
-key and the comparison can match only one stored key.
-
-In C++ typed queries, Boolean columns support equality comparisons such as
-`active == true`. The equality and ordering operators compare integral values
-across widths and signedness. An integer literal outside the indexed field's
-representable range does not become an index boundary or equality key. The same
-fallback applies to comparisons between different arithmetic types when one is
-floating point. The planner can evaluate the predicate during a scan, including
-a scan selected by another predicate.
-
-Floating-point comparisons treat `-0.0` and `+0.0` as equal. Index searches for
-equality or membership at zero include both signs, and ordered ranges include
-or exclude both as the operator requires. NaN is unordered, so `<`, `<=`, `>`
-and `>=` against NaN evaluate to false. These predicates have the same
-semantics with or without a secondary index. The existing encoding for
-floating-point index keys continues to distinguish the two signs of zero.
-
-Native query bytecode support exists for the JNI/query rewrite path. It is a
-build/runtime feature on top of the same raw records and BinPack/schema
-contracts, not a separate storage model.
-
-The C++ Clang query plugin requires inline predicate lambdas passed to
-`PackedTable::query` or the resulting query view's `where` to contain a single
-`return <predicate>;` statement with a read-only expression. It reports extra
-statements, mutation, and unrecognized calls as compile errors. Registered query
-opcodes used in these predicates must also be read-only.
-
-When `PackedTable::query` falls back to the original C++ predicate, the Clang
-plugin can emit index hints for leading AND terms that compare a direct integer
-field to a compile-time bound. It does so only when the comparison and index
-encoding agree, preserving left-to-right short-circuit behavior. The C++
-predicate still runs in full for each candidate.
 
 ## 19. JVM and JNI Integration
 

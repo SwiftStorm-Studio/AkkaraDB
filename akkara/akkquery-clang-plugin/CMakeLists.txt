@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(AkkaraQueryClangPlugin
         VERSION 0.1.0
-        DESCRIPTION "Clang plugin skeleton for rewriting AkkaraDB Native C++ query lambdas"
+        DESCRIPTION "Clang plugin for AkkaraDB Native C++ AOT query lambdas"
         LANGUAGES C CXX
 )
 

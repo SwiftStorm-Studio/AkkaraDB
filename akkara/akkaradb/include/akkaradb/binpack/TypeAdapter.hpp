@@ -56,6 +56,9 @@ namespace akkaradb::binpack {
 
     template <typename T>
     struct TypeAdapter {
+        static constexpr bool usesAggregateOffsets =
+            std::is_aggregate_v<T> && !std::is_array_v<T> && !detail::aggregateMemcpyFastPath<T>;
+
         template <typename Out>
         static void write(const T& v, Out& out) {
             if constexpr (std::is_enum_v<T>) {

@@ -47,17 +47,17 @@ struct SelfReference {
     uint64_t code;
     std::optional<uint64_t> parent;
 };
-AKKARADB_ENTITY(Parent, id, code)
-AKKARADB_ENTITY(Child, id, parent, group, name)
-AKKARADB_ENTITY(OptionalChild, id, parent)
-AKKARADB_ENTITY(SelfReference, id, code, parent)
+AKKARADB_REF_ENTITY(Parent, id);
+AKKARADB_REF_ENTITY(Child, id);
+AKKARADB_REF_ENTITY(OptionalChild, id);
+AKKARADB_REF_ENTITY(SelfReference, id);
 
 struct NarrowParent { uint32_t id; uint64_t code; };
 struct MixedChild { uint64_t id; uint64_t parent; uint32_t code; };
 struct SharedKeyChild { uint64_t id; uint64_t group; };
-AKKARADB_ENTITY(NarrowParent, id, code)
-AKKARADB_ENTITY(MixedChild, id, parent, code)
-AKKARADB_ENTITY(SharedKeyChild, id, group)
+AKKARADB_REF_ENTITY(NarrowParent, id);
+AKKARADB_REF_ENTITY(MixedChild, id);
+AKKARADB_REF_ENTITY(SharedKeyChild, id);
 
 namespace {
     void testParallelInserts() {
@@ -175,8 +175,22 @@ namespace {
         AKK_TEST_CHECK(rejected);
     }
 
+    // Inspect the prefix index itself so a table scan cannot hide missing or stale entries.
+    template <typename Table>
+    size_t countNameIndexEntries(Table& table, std::string_view prefix) {
+        using namespace akkaradb;
+        std::vector<uint8_t> start(8);
+        detail::writeLe64(detail::fnv1a64(std::string{table.tableName()} + ":pfx:name"), start.data());
+        for (const unsigned char ch : prefix) {
+            start.push_back(ch);
+            if (ch == 0) { start.push_back(0xff); }
+        }
+        auto end = start;
+        if (!detail::incrementLexicographicBytes(end.data(), end.size())) { end.clear(); }
+        return table.engine().count(start, end);
+    }
+
     void testPutUpdatesOnlyChangedIndexes() {
-        using akkaradb::query::ScanMode;
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Child::id>("put_index_changes");
         table.indexed<&Child::group>().prefixIndexed<&Child::name>();
@@ -198,7 +212,7 @@ namespace {
             AKK_TEST_CHECK(table.rowIdOf(row.id) == rowId);
         };
         const auto prefixCount = [&](const std::string& name) {
-            return table.query(akkaradb::query::Column<&Child::name>{}.startsWith(name)).scanMode(ScanMode::FORCE_INDEX).count();
+            return countNameIndexEntries(table, name);
         };
         update({10, 2, 42, beforeName}, 1, 0);
         AKK_TEST_CHECK(table.findBy<&Child::group>(42).has_value());
@@ -265,18 +279,15 @@ namespace {
     }
 
     void testPutAddsLateRegisteredIndexes() {
-        using akkaradb::query::ScanMode;
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Child::id>("put_late_indexes");
         table.put({1, 1, 42, "before"});
         table.indexed<&Child::group>().prefixIndexed<&Child::name>();
-        const auto prefix = table.query(akkaradb::query::Column<&Child::name>{}.startsWith(std::string{"bef"}))
-                                .scanMode(ScanMode::FORCE_INDEX);
-        AKK_TEST_CHECK(!table.findBy<&Child::group>(42).has_value() && !prefix.any());
+        AKK_TEST_CHECK(!table.findBy<&Child::group>(42).has_value() && countNameIndexEntries(table, "bef") == 0);
         table.put({1, 2, 42, "before"});
         const auto row = table.findBy<&Child::group>(42);
         AKK_TEST_CHECK(row && row->id == 1 && row->parent == 2);
-        AKK_TEST_CHECK(prefix.count() == 1);
+        AKK_TEST_CHECK(countNameIndexEntries(table, "bef") == 1);
     }
 
     void testMixedWidthForeignKeys() {
@@ -347,9 +358,8 @@ namespace {
         children.indexed<&Child::group>().prefixIndexed<&Child::name>().foreignKey<&Child::parent>(parents);
         parents.put({1, 10});
         children.put({1, 1, 42, "before"});
-        const auto beforePrefix = akkaradb::query::Column<&Child::name>{}.startsWith(std::string{"bef"});
         AKK_TEST_CHECK(children.findBy<&Child::group>(42).has_value());
-        AKK_TEST_CHECK(children.query(beforePrefix).toVector().size() == 1);
+        AKK_TEST_CHECK(countNameIndexEntries(children, "bef") == 1);
 
         bool rejected = false;
         try { children.put({1, 999, 43, "after"}); }
@@ -358,14 +368,13 @@ namespace {
         const auto row = children.get(1);
         AKK_TEST_CHECK(row && row->parent == 1 && row->group == 42 && row->name == "before");
         AKK_TEST_CHECK(children.findBy<&Child::group>(42).has_value());
-        AKK_TEST_CHECK(children.query(beforePrefix).toVector().size() == 1);
+        AKK_TEST_CHECK(countNameIndexEntries(children, "bef") == 1);
 
         children.put({1, 1, 43, "after"});
         AKK_TEST_CHECK(!children.findBy<&Child::group>(42).has_value());
         AKK_TEST_CHECK(children.findBy<&Child::group>(43).has_value());
-        AKK_TEST_CHECK(children.query(beforePrefix).toVector().empty());
-        const auto afterPrefix = akkaradb::query::Column<&Child::name>{}.startsWith(std::string{"aft"});
-        AKK_TEST_CHECK(children.query(afterPrefix).toVector().size() == 1);
+        AKK_TEST_CHECK(countNameIndexEntries(children, "bef") == 0);
+        AKK_TEST_CHECK(countNameIndexEntries(children, "aft") == 1);
     }
 
     void testCascadeNonPrimaryKeyUpdate() {

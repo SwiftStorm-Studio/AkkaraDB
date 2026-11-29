@@ -10,16 +10,6 @@
 // akkaradb/include/akkaradb/detail/PTCodec.hpp
 #pragma once
 
-[[nodiscard]] static uint32_t readLe32(const uint8_t* src) noexcept {
-    return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) | (static_cast<uint32_t>(src[2]) << 16) | (static_cast<
-        uint32_t>(src[3]) << 24);
-}
-
-[[nodiscard]] static uint32_t readBe32(const uint8_t* src) noexcept {
-    return (static_cast<uint32_t>(src[0]) << 24) | (static_cast<uint32_t>(src[1]) << 16) | (static_cast<uint32_t>(src[2]) << 8) |
-        static_cast<uint32_t>(src[3]);
-}
-
 template <typename Field, typename Out>
 static void encodeIndexFieldValue(const Field& value, Out& out) {
     using EncodedField = std::remove_cvref_t<Field>;
@@ -60,8 +50,8 @@ void makePkKey(const PK& pk, ArenaByteBuffer& out) const {
     encodePrimaryKeyBytes(pk, out);
 }
 
-template <typename Key>
-static void encodePrimaryKeyBytes(const Key& pk, ArenaByteBuffer& out) {
+template <typename Key, typename Out>
+static void encodePrimaryKeyBytes(const Key& pk, Out& out) {
     if constexpr (std::is_integral_v<Key> && !std::is_same_v<Key, bool> && sizeof(Key) <= 8) { encodeSortableIntegral(pk, out); }
     else { binpack::BinPack::encodeInto(pk, out); }
 }
@@ -311,29 +301,6 @@ static void encodePrefixIndexStringSegment(std::string_view value, Out& out, boo
         out.push_back(0);
         out.push_back(0);
     }
-}
-
-template <typename Out>
-void makePrefixIndexSearchPrefix(const std::array<uint8_t, 8>& prefix, std::span<const uint8_t> escapedPrefixBytes, Out& out) const {
-    out.clear();
-    out.insert(out.end(), prefix.begin(), prefix.end());
-    out.insert(out.end(), escapedPrefixBytes.begin(), escapedPrefixBytes.end());
-}
-
-[[nodiscard]] static std::optional<size_t> prefixIndexPkOffset(std::span<const uint8_t> key, size_t fieldOffset) {
-    for (size_t i = fieldOffset; i + 1 < key.size();) {
-        if (key[i] != 0) {
-            ++i;
-            continue;
-        }
-        if (key[i + 1] == 0) { return i + 2; }
-        if (key[i + 1] == 0xFF) {
-            i += 2;
-            continue;
-        }
-        return std::nullopt;
-    }
-    return std::nullopt;
 }
 
 void makeIndexKey(

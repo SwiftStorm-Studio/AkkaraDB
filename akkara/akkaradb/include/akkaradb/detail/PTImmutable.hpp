@@ -14,7 +14,7 @@ template <typename X>
 static consteval bool hasImmutableFields() {
     using Field = std::remove_cvref_t<X>;
     if constexpr (isImmutableField<Field>) { return true; }
-    else if constexpr (query::isOptional<Field>) { return hasImmutableFields<typename Field::value_type>(); }
+    else if constexpr (detail::isOptionalField<Field>) { return hasImmutableFields<typename Field::value_type>(); }
     else if constexpr (std::is_aggregate_v<Field> && !std::is_array_v<Field>) {
         return []<size_t... I>(std::index_sequence<I...>) {
             return (hasImmutableFields<boost::pfr::tuple_element_t<I, Field>>() || ...);
@@ -27,7 +27,7 @@ template <typename X>
 static void sealImmutableFields(const X& value) {
     using Field = std::remove_cvref_t<X>;
     if constexpr (isImmutableField<Field>) { value.seal(); }
-    else if constexpr (query::isOptional<Field>) { if (value) { sealImmutableFields(*value); } }
+    else if constexpr (detail::isOptionalField<Field>) { if (value) { sealImmutableFields(*value); } }
     else if constexpr (std::is_aggregate_v<Field> && !std::is_array_v<Field>) {
         boost::pfr::for_each_field(value, [](const auto& field) { sealImmutableFields(field); });
     }
@@ -39,7 +39,7 @@ static void ensureImmutableFieldsUnchanged(const X& oldValue, const X& newValue)
     if constexpr (isImmutableField<Field>) {
         if (!(oldValue.get() == newValue.get())) { throw std::runtime_error("AkkaraDB Immutable: persisted field cannot be modified"); }
     }
-    else if constexpr (query::isOptional<Field>) {
+    else if constexpr (detail::isOptionalField<Field>) {
         using Inner = std::remove_cvref_t<decltype(*std::declval<const Field&>())>;
         if constexpr (isImmutableField<Inner>) {
             if (oldValue.has_value() != newValue.has_value()) {

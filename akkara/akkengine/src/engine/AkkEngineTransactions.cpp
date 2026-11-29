@@ -9,6 +9,7 @@
 
 // akkengine/src/engine/AkkEngineTransactions.cpp
 #include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/QueryIndexReader.hpp"
 
 namespace akkaradb::engine {
     server::detail::ApiTransactions& server::detail::ApiEngineAccess::transactions(AkkEngine& engine) noexcept {
@@ -24,6 +25,43 @@ namespace akkaradb::engine {
     }
 
     #include "detail/AkkTransaction.inc"
+
+    bool detail::QueryIndexReader::supported(const AkkEngine& engine) noexcept {
+        if (!engine.impl_) { return false; }
+        const auto& impl = *engine.impl_;
+        return !impl.opts.components.clusterEnabled &&
+            impl.opts.runtime.sequence.allocation == AkkEngineOptions::SequenceAllocationMode::GLOBAL_ATOMIC;
+    }
+
+    class detail::QueryIndexReader::State {
+        public:
+            explicit State(std::shared_ptr<AkkEngine::Impl::TransactionReadSnapshot> snapshot)
+                : snapshot{std::move(snapshot)} {}
+            std::shared_ptr<AkkEngine::Impl::TransactionReadSnapshot> snapshot;
+    };
+
+    std::optional<detail::QueryIndexReader> detail::QueryIndexReader::begin(AkkEngine& engine) {
+        if (!supported(engine)) { return std::nullopt; }
+        auto& impl = *engine.impl_;
+        auto operation = std::make_shared<AkkEngine::Impl::OperationGuard>(impl);
+        impl.waitForVersionLogRecovery();
+        std::unique_lock admission{impl.mutationEpochMu};
+        impl.throwIfBackgroundFailed();
+        try {
+            auto snapshot = impl.captureTransactionReadSnapshot(std::move(operation));
+            return QueryIndexReader{std::make_shared<State>(std::move(snapshot))};
+        }
+        catch (const TransactionSnapshotUnavailable&) { return std::nullopt; }
+    }
+
+    std::optional<std::vector<uint8_t>> detail::QueryIndexReader::get(std::span<const uint8_t> key) const {
+        return AkkEngine::Transaction::Impl::snapshotGet(*state_->snapshot, key);
+    }
+
+    core::ArenaGenerator<AkkEngine::ScanRecordView> detail::QueryIndexReader::scan(
+        core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end) const {
+        return AkkEngine::Transaction::Impl::scanRows(state_->snapshot, {}, {start.begin(), start.end()}, {end.begin(), end.end()}, arena);
+    }
 
     AkkEngine::Transaction AkkEngine::Impl::begin(TransactionOptions options) {
     auto operation = std::make_shared<OperationGuard>(*this);

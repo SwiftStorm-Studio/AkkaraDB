@@ -57,7 +57,7 @@ PackedTable& foreignKey(PackedTable<TargetPrimaryKeyPtr>& target) {
                     exists = lookup(value);
                 }
                 else if constexpr (std::is_integral_v<ComparableField> && std::is_integral_v<ComparableTargetField>) {
-                    exists = query::integerFits<ComparableTargetField>(value) && lookup(static_cast<ComparableTargetField>(value));
+                    exists = detail::integerFits<ComparableTargetField>(value) && lookup(static_cast<ComparableTargetField>(value));
                 }
                 else {
                     // Comparable types need not share a key representation or a lossless conversion.
@@ -66,7 +66,7 @@ PackedTable& foreignKey(PackedTable<TargetPrimaryKeyPtr>& target) {
                     while (scan.hasNext()) {
                         const auto entry = scan.next();
                         const auto& targetField = entry.value.*TargetFieldPtr;
-                        if (foreignKeyHasValue(targetField) && query::valueEq(value, foreignKeyComparable(targetField))) {
+                        if (foreignKeyHasValue(targetField) && detail::fieldValueEqual(value, foreignKeyComparable(targetField))) {
                             exists = true;
                             break;
                         }
@@ -119,7 +119,7 @@ private
 template <typename X>
 static decltype(auto) foreignKeyComparable(const X& value) {
     using Field = std::remove_cvref_t<X>;
-    if constexpr (query::isOptional<Field>) { return foreignKeyComparable(*value); }
+    if constexpr (detail::isOptionalField<Field>) { return foreignKeyComparable(*value); }
     else if constexpr (isImmutableField<Field>) { return foreignKeyComparable(value.get()); }
     else if constexpr (isRef<Field>) { return value.rowId(); }
     else { return (value); }
@@ -128,14 +128,14 @@ static decltype(auto) foreignKeyComparable(const X& value) {
 template <typename X>
 [[nodiscard]] static bool foreignKeyHasValue(const X& value) {
     using Field = std::remove_cvref_t<X>;
-    if constexpr (query::isOptional<Field>) { return value.has_value(); }
+    if constexpr (detail::isOptionalField<Field>) { return value.has_value(); }
     else { return true; }
 }
 
 template <typename X>
 static void setForeignKeyNull(X& value) {
     using Field = std::remove_cvref_t<X>;
-    static_assert(query::isOptional<Field>, "setForeignKeyNull requires std::optional foreign key fields");
+    static_assert(detail::isOptionalField<Field>, "setForeignKeyNull requires std::optional foreign key fields");
     value = std::nullopt;
 }
 

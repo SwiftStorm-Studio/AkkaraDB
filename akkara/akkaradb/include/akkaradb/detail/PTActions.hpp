@@ -154,7 +154,7 @@ PackedTable& setNullDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
         "set null fields must be comparable"
     );
 
-    if constexpr (!query::isOptional<Field>) {
+    if constexpr (!detail::isOptionalField<Field>) {
         throw std::invalid_argument("AkkaraDB foreign key: OnDelete::SetNull requires std::optional foreign key fields");
     }
     else {
@@ -247,12 +247,12 @@ PackedTable& cascadeUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
                 if (oldTargetValue == newTargetValue) { return; }
 
                 bool fitsSource = true;
-                if constexpr (mixedIntegers) { fitsSource = query::integerFits<ComparableField>(newTargetValue); }
+                if constexpr (mixedIntegers) { fitsSource = detail::integerFits<ComparableField>(newTargetValue); }
                 if (validateOnly && !movesPrimaryKey && fitsSource) { return; }
 
                 std::vector<typename SourceTable::PK> updateKeys;
                 if constexpr (movesPrimaryKey && integerKeys) {
-                    if (!query::integerFits<ComparableField>(oldTargetValue)) { return; }
+                    if (!detail::integerFits<ComparableField>(oldTargetValue)) { return; }
                     const auto key = static_cast<ComparableField>(oldTargetValue);
                     if (sourceTable->exists(key)) { updateKeys.push_back(key); }
                 }
@@ -261,7 +261,7 @@ PackedTable& cascadeUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
                     while (scan.hasNext()) {
                         auto entry = scan.next();
                         const auto& field = entry.value.*RefFieldPtr;
-                        if (foreignKeyHasValue(field) && query::valueEq(foreignKeyComparable(field), oldTargetValue)) {
+                        if (foreignKeyHasValue(field) && detail::fieldValueEqual(foreignKeyComparable(field), oldTargetValue)) {
                             updateKeys.push_back(std::move(entry.id));
                         }
                     }
@@ -368,7 +368,7 @@ PackedTable& setNullUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
         "set null update fields must be comparable"
     );
 
-    if constexpr (!query::isOptional<Field>) {
+    if constexpr (!detail::isOptionalField<Field>) {
         throw std::invalid_argument("AkkaraDB foreign key: OnUpdate::SetNull requires std::optional foreign key fields");
     }
     else {

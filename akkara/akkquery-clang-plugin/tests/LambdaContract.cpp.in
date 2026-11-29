@@ -1,7 +1,49 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <optional>
+#include <ranges>
+#include <vector>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 namespace akkaradb {
+    namespace query::detail {
+        struct IndexProbe {};
+        template <typename T>
+        inline constexpr bool isIndexProbe = std::is_same_v<std::remove_cvref_t<T>, IndexProbe>;
+        enum class IndexOp { equal, less, lessEqual, greater, greaterEqual, prefix };
+        template <auto Field, typename T>
+        int makeIndexBound(IndexOp, const T&) { return 0; }
+        template <typename... T> int makeIndexUnion(T...) { return 0; }
+
+        template <typename Row, typename Predicate>
+        auto makeIndexedAotPredicate(Predicate predicate, bool) {
+            (void)predicate(IndexProbe{});
+            (void)predicate(Row{});
+            return predicate;
+        }
+
+        template <typename Row, typename Predicate>
+        auto makeAotPredicate(Predicate predicate) {
+            (void)predicate(Row{});
+            return predicate;
+        }
+
+        template <unsigned Index, typename Row, typename Getter>
+        auto makeAotField(const Row& row, Getter get) {
+            struct Field {
+                const Row& row;
+                Getter accessor;
+                decltype(auto) get() { return accessor(row); }
+            };
+            return Field{row, get};
+        }
+    }
+
     template <typename Row>
     struct Ref {
         const Row* operator->() const;
@@ -10,8 +52,8 @@ namespace akkaradb {
     template <typename Row>
     struct PackedTable {
         struct QueryView {
-            QueryView scanMode(int) const { return {}; }
             QueryView limit(unsigned) const { return {}; }
+            int count() const { return 1; }
 
             template <typename Predicate>
             QueryView where(Predicate&&) const { return {}; }
@@ -25,21 +67,46 @@ namespace akkaradb {
 }
 
 struct Contact { std::string_view name; };
+struct UnverifiedComparison { bool operator>(int) const; };
 
 struct ContractRow {
     int id;
     std::string_view name;
     int age;
     akkaradb::Ref<Contact> contact;
+    std::string label;
+    std::vector<int> scores;
+    std::optional<int> level;
+    std::array<int, 2> limits;
+    std::array<UnverifiedComparison, 2> unverified;
 };
 
 bool updateState(int);
 
+int bounded(int value) { return std::clamp(value, 0, 100); }
+bool isHigh(int value) {
+    const auto score = bounded(value);
+    return score >= 90;
+}
+
+struct TextView : std::string_view {
+    using std::string_view::basic_string_view;
+    bool hasName() const { return starts_with("Alice"); }
+    virtual bool check() const { return empty(); }
+};
+
+bool touchesState(int value, int& state) {
+    if (value > 0) { ++state; }
+    return std::abs(value) > 0;
+}
+
+bool recursive(int value) { return value == 0 || recursive(std::abs(value - 1)); }
+
 void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) {
     table.query([key](const ContractRow& row) { return row.id == key; })
-        .scanMode(1).limit(10)
+        .limit(10)
+        .where([](const ContractRow& row) { return row.age >= 18; })
         .where([](const ContractRow& row) { return row.name.starts_with("a"); });
-    table.query([](auto row) { return row.name.startsWith("a"); });
 
 #if CONTRACT_CASE == 0
     const std::string title = "a";
@@ -73,15 +140,58 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
     });
 #elif CONTRACT_CASE == 8
     table.query([](const ContractRow& row) { return row.age >= 18 && row.contact->name == "a"; });
+    table.query([&key](const ContractRow& row) { return row.id == key; });
+    table.query([](const ContractRow& row) noexcept { return row.age >= 18; });
 #elif CONTRACT_CASE == 9
-    table.query([](const ContractRow& row) { return row.age >= 18 || row.contact->name == "a"; });
+    using Entity = ContractRow;
+    table.query([threshold = key + 1](Entity const& row) { return row.age >= threshold || !(row.id == 1); });
 #elif CONTRACT_CASE == 10
-    table.query([](const ContractRow& row) { return row.contact->name == "a" && row.age >= 18; });
+    table.query([threshold = table.query([](const ContractRow& row) { return row.id == 1; }).count()]
+                (const ContractRow& row) { return row.age >= threshold; });
 #elif CONTRACT_CASE == 11
-    table.query([](const ContractRow& row) { return row.age >= 18U && row.contact->name == "a"; });
+    table.query([](const ContractRow& row) {
+        return row.label.substr(0, 2).compare("ab") == 0 && row.label.rfind('x') != std::string::npos;
+    });
+    table.query([](const ContractRow& row) {
+        return std::isfinite(std::sqrt(row.age)) && std::clamp(row.age, 0, 100) == row.level.value_or(0);
+    });
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores | std::views::take(5) |
+            std::views::filter([](int score) { return score > 0; }), [](int score) { return score >= 90; }) &&
+            std::get<0>(row.limits) > 0 && std::ranges::find(row.scores, 5) != row.scores.end();
+    });
 #elif CONTRACT_CASE == 12
-    table.query([&key](const ContractRow& row) { return row.age >= key && row.contact->name == "a"; });
+    table.query([&](const ContractRow& row) {
+        return std::ranges::any_of(row.scores, [&](int score) { return ++touched == score; });
+    });
 #elif CONTRACT_CASE == 13
-    table.query([](const ContractRow& row) { return 18 <= row.age && row.id == 42 && row.contact->name == "a"; });
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores, [](int score) { return updateState(score); });
+    });
+#elif CONTRACT_CASE == 14
+    table.query([](const ContractRow& row) { return std::ranges::any_of(row.scores, updateState); });
+#elif CONTRACT_CASE == 15
+    table.query([](const ContractRow& row) {
+        return std::is_same_v<decltype(row.age), int> && row.age > 0;
+    });
+#elif CONTRACT_CASE == 16
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.unverified, [](auto element) { return element > 0; });
+    });
+#elif CONTRACT_CASE == 17
+    table.query([](const ContractRow& row) {
+        return std::ranges::count(row.scores | std::views::transform([](auto score) { return std::max(score, 0); }), 90) == 1;
+    });
+#elif CONTRACT_CASE == 18
+    table.query([](const ContractRow& row) { return isHigh(row.age) && std::ranges::any_of(row.scores, isHigh); });
+    const TextView derived{"Alice"};
+    table.query([derived](const ContractRow& row) { return derived.hasName() && bounded(row.age) == 20; });
+#elif CONTRACT_CASE == 19
+    table.query([&](const ContractRow& row) { return touchesState(row.age, touched); });
+#elif CONTRACT_CASE == 20
+    table.query([](const ContractRow& row) { return recursive(row.age); });
+#elif CONTRACT_CASE == 21
+    const TextView derived{"Alice"};
+    table.query([&](const ContractRow& row) { return derived.check() && bounded(row.age) == 20; });
 #endif
 }

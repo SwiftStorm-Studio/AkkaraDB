@@ -37,7 +37,7 @@
 
 namespace akkaradb::engine {
     namespace server::detail { struct ApiEngineAccess; }
-    namespace detail { struct BulkPutEntry; class ProtocolBulkWriter; }
+    namespace detail { struct BulkPutEntry; class ProtocolBulkWriter; class QueryIndexReader; }
     using VersionEntry = vlog::VersionEntry;
 
     enum class TransactionIsolation : uint8_t { SERIALIZABLE, SNAPSHOT_ISOLATION };
@@ -400,6 +400,7 @@ namespace akkaradb::engine {
                     [[nodiscard]] std::optional<cluster::ClusterTransactionId> clusterId() const noexcept;
                 private:
                     friend class AkkEngine;
+                    friend class detail::QueryIndexReader;
                     class Impl;
                     explicit Transaction(std::shared_ptr<Impl> impl);
                     std::shared_ptr<Impl> impl_;
@@ -522,6 +523,7 @@ namespace akkaradb::engine {
 
         private:
             friend class detail::ProtocolBulkWriter;
+            friend class detail::QueryIndexReader;
             friend struct server::detail::ApiEngineAccess;
             void applyProtocolBulk(std::span<const detail::BulkPutEntry> entries);
             [[nodiscard]] bool supportsAtomicPut() const noexcept;
