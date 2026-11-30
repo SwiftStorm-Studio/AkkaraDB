@@ -13,6 +13,7 @@
 #include <charconv>
 #include <chrono>
 #include <iostream>
+#include <ranges>
 #include <string_view>
 #include <vector>
 
@@ -22,6 +23,17 @@ namespace {
         unsigned score;
         std::string name;
         std::vector<unsigned> values;
+    };
+    struct NestedRow {
+        struct Profile { std::string name; std::vector<unsigned> unused; };
+        uint64_t id;
+        Profile profile;
+    };
+    struct IndexedRow {
+        uint64_t id;
+        unsigned left;
+        unsigned right;
+        std::string payload;
     };
 
     template <typename Run>
@@ -42,7 +54,9 @@ namespace {
         std::cout << name << ',' << rows << ',' << expected << ',' << samples << ',' << p50 << ','
             << percentile(95) << ',' << percentile(99) << ',' << 1e9 / p50 << ',';
         if (fullScan) { std::cout << p50 / static_cast<double>(rows); }
-        std::cout << ',' << p50 / static_cast<double>(expected) << '\n';
+        std::cout << ',';
+        if (expected != 0) { std::cout << p50 / static_cast<double>(expected); }
+        std::cout << '\n';
     }
 
     void requirePlan(std::string_view name, std::string_view plan,
@@ -55,6 +69,44 @@ namespace {
         if (!hasLine("access", access) || !hasLine("predicate", predicate) || !hasLine("execution", execution)) {
             throw std::runtime_error(std::string{name} + " used an unexpected query plan:\n" + std::string{plan});
         }
+    }
+
+    void measureNested(size_t rows, size_t samples, const std::string& name, const std::vector<unsigned>& values) {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&NestedRow::id>("aot_benchmark_nested");
+        for (uint64_t id = 1; id <= rows; ++id) { table.put({id, {name, values}}); }
+        const auto predicate = [](const NestedRow& row) { return row.profile.name.starts_with("xx"); };
+        const auto decoded = table.query(predicate);
+        const auto raw = table.query(akkaradb::query::detail::makeAotPredicate<NestedRow>([](const auto& row) {
+            return akkaradb::query::detail::makeAotField<1, 0>(row,
+                [](const NestedRow& entity) -> const std::string& { return entity.profile.name; }).stringView().starts_with("xx");
+        }));
+        requirePlan("nested_decoded", decoded.explain(), "table_scan", "aot_decoded", "typed");
+        requirePlan("nested_raw", raw.explain(), "table_scan", "aot_raw", "typed");
+        measure("nested_decoded", rows, samples, rows, true, [&] { return decoded.count(); });
+        measure("nested_raw", rows, samples, rows, true, [&] { return raw.count(); });
+    }
+
+    void measureIntersection(size_t rows, size_t samples, const std::string& payload) {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&IndexedRow::id>("aot_benchmark_intersection");
+        table.indexed<&IndexedRow::left>().indexed<&IndexedRow::right>();
+        for (uint64_t id = 1; id <= rows; ++id) {
+            table.put({id, id % 4 == 0 ? 1U : 0U, id % 5 == 0 ? 1U : 0U, payload});
+        }
+        const auto query = table.query(akkaradb::query::detail::makeIndexedAotPredicate<IndexedRow>([](const auto& row) {
+            using namespace akkaradb::query::detail;
+            if constexpr (isIndexProbe<decltype(row)>) {
+                return std::tuple{makeIndexBound<&IndexedRow::left>(IndexOp::equal, 1U),
+                    makeIndexBound<&IndexedRow::right>(IndexOp::equal, 1U)};
+            }
+            else { return row.template field<1>() == 1U && row.template field<2>() == 1U; }
+        }, true));
+        requirePlan("intersection_fixed", query.explain(), "secondary_index", "aot_raw", "typed");
+        measure("intersection_fixed", rows, samples, rows / 20, false, [&] { return query.count(); });
+        table.analyzeQueryStatistics();
+        requirePlan("intersection_sampled", query.explain(), "index_intersection", "aot_raw", "typed");
+        measure("intersection_sampled", rows, samples, rows / 20, false, [&] { return query.count(); });
     }
 
     template <typename Run, typename Validate>
@@ -96,20 +148,25 @@ int main(int argc, char** argv) {
         const size_t samples = argc > 2 ? parse(argv[2], 1, 10'000) : 21;
         const size_t payload = argc > 3 ? parse(argv[3], 4, 1024) : 32;
         const unsigned threshold = argc > 4 ? static_cast<unsigned>(parse(argv[4], 0, 99)) : 42;
+        const std::string name(payload, 'x');
+        const std::vector<unsigned> values(payload / 4, 17);
+        std::cout << "path,rows,matches,samples,p50_ns,p95_ns,p99_ns,queries_per_second,ns_per_candidate,ns_per_match\n";
+        measureNested(rows, samples, name, values);
+        measureIntersection(rows, samples, name);
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Row::id>("aot_benchmark");
         table.indexed<&Row::score>();
         size_t expected = 0;
         size_t exactMatches = 0;
+        uint64_t totalScore = 0;
         size_t unionMatches = 0;
         std::vector<unsigned> scores;
         scores.reserve(rows);
         const auto nextScore = (threshold + 1) % 100;
         const uint64_t repeatedId = threshold == 0 ? 100 : threshold;
-        const std::string name(payload, 'x');
-        const std::vector<unsigned> values(payload / 4, 17);
         for (uint64_t id = 1; id <= rows; ++id) {
             const auto score = static_cast<unsigned>(id % 100);
+            totalScore += score;
             scores.push_back(score);
             table.put({id, score, name, values});
             if (score >= threshold) { ++expected; }
@@ -193,7 +250,6 @@ int main(int argc, char** argv) {
         check("secondary", secondary, "secondary_index", "typed");
         check("index_union", indexUnion, "index_union", "typed");
 
-        std::cout << "path,rows,matches,samples,p50_ns,p95_ns,p99_ns,queries_per_second,ns_per_candidate,ns_per_match\n";
         measure("decoded", rows, samples, expected, true, [&] { return decoded.count(); });
         measure(inlineRaw ? "inline_raw" : "inline_decoded", rows, samples, expected, true, [&] { return inlineQuery.count(); });
         measure("raw_uncached_fused", rows, samples, expected, true, [&] { return uncached.count(); });
@@ -213,6 +269,57 @@ int main(int argc, char** argv) {
             throw std::runtime_error("statistics-based planning is unavailable for the benchmark");
         }
         measure("cost_based_secondary", rows, samples, exactMatches, false, [&] { return secondary.count(); });
+        const auto rangeCondition = [](const auto& scores) {
+            return std::ranges::any_of(scores | std::views::filter([](unsigned value) { return value > 0; }) |
+                std::views::transform([](unsigned value) { return value * 2; }) | std::views::take(3),
+                [](unsigned value) { return value == 34; });
+        };
+        const auto rangeMaterialized = table.query(akkaradb::query::detail::makeAotPredicate<Row>([rangeCondition](const auto& row) {
+            return rangeCondition(row.template field<3>());
+        }));
+        const auto rangeLazy = table.query(akkaradb::query::detail::makeAotPredicate<Row>([rangeCondition](const auto& row) {
+            return rangeCondition(akkaradb::query::detail::LazyField<3, Row>{row}.range());
+        }));
+        const auto rangeInline = table.query([](const Row& row) {
+            return std::ranges::any_of(row.values | std::views::filter([](unsigned value) { return value > 0; }) |
+                std::views::transform([](unsigned value) { return value * 2; }) | std::views::take(3),
+                [](unsigned value) { return value == 34; });
+        });
+        const bool inlineRangeRaw = rangeInline.explain().find("predicate=aot_raw") != std::string::npos;
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        if (!inlineRangeRaw) { throw std::runtime_error("inline range was not rewritten"); }
+#endif
+        check("range_materialized", rangeMaterialized, "table_scan", "typed");
+        check("range_lazy", rangeLazy, "table_scan", "typed");
+        check("range_inline", rangeInline, "table_scan", "typed", inlineRangeRaw ? "aot_raw" : "aot_decoded");
+        measure("range_materialized", rows, samples, rows, true, [&] { return rangeMaterialized.count(); });
+        measure("range_lazy", rows, samples, rows, true, [&] { return rangeLazy.count(); });
+        measure(inlineRangeRaw ? "range_inline_raw" : "range_inline_decoded", rows, samples, rows, true,
+            [&] { return rangeInline.count(); });
+
+        const auto decodedFields = [](const Row& row) { return std::pair{row.id, row.score}; };
+        const auto decodedProjection = table.query().select(decodedFields);
+        const auto projected = table.query().select([](const Row& row) { return std::pair{row.id, row.score}; });
+        measure("projection_decoded", rows, samples, rows, true, [&] { return decodedProjection.count(); });
+        measure("projection_inline", rows, samples, rows, true, [&] { return projected.count(); });
+        measureStage("streaming_sum", samples,
+            [&] { return table.query().sum([](const Row& row) { return static_cast<uint64_t>(row.score); }); },
+            [&](uint64_t sum) { if (sum != totalScore) { throw std::runtime_error("query sum changed"); } });
+        const auto key = [](const auto& item) { return item.second; };
+        const auto top = projected.topK(16, key, std::greater<>{});
+        measureStage("top_16", samples, [&] { return top.toVector(); }, [](const auto& entries) {
+            if (entries.size() != 16 || entries.front().first != 99 || entries.front().second != 99) {
+                throw std::runtime_error("query top-K changed");
+            }
+        });
+        const auto groups = projected.groupReduce([](const auto& item) { return item.second / 10; }, size_t{0},
+            [](size_t& count, const auto&) { ++count; });
+        measureStage("streaming_group_count", samples, [&] { return groups.toVector(); }, [&](const auto& entries) {
+            size_t total = 0;
+            for (const auto& entry : entries) { total += entry.second; }
+            if (entries.size() != 10 || total != rows) { throw std::runtime_error("query grouping changed"); }
+        });
+
         measureStage("decoded_construction", samples, makeDecoded, [&](const auto& query) {
             check("construction", query, "table_scan", "fused", "aot_decoded");
         });

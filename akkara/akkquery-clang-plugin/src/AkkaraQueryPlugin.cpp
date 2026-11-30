@@ -142,7 +142,7 @@ namespace akkara::query_plugin {
             const auto* scope = variable->getDeclContext();
             if (inNamespace(scope, "std::ranges")) {
                 return oneOf(name, {
-                    "find", "find_if", "count", "count_if", "contains",
+                    "find", "find_if", "find_if_not", "count", "count_if", "contains", "contains_subrange", "fold_left",
                     "any_of", "all_of", "none_of", "equal", "lexicographical_compare",
                     "min", "max", "min_element", "max_element", "distance",
                     "size", "empty", "begin", "end", "is_sorted",
@@ -152,7 +152,7 @@ namespace akkara::query_plugin {
                 return oneOf(name, {
                     "filter", "transform", "take", "drop", "reverse",
                     "join", "keys", "values", "elements", "all",
-                    "take_while", "drop_while",
+                    "take_while", "drop_while", "enumerate", "zip", "zip_transform", "chunk", "slide", "split", "adjacent",
                 });
             }
             return false;
@@ -181,7 +181,7 @@ namespace akkara::query_plugin {
                     std::any_of(op->arg_begin(), op->arg_end(), [](const auto* arg) { return isLibraryIterator(arg->getType()); });
                 if (method != nullptr && (!method->isConst() ||
                     (!isStandardRecord(method->getParent()) && !libraryIterator))) { return false; }
-                if (!callee->isInStdNamespace() && !libraryIterator) { return false; }
+                if (method == nullptr && !callee->isInStdNamespace() && !libraryIterator) { return false; }
                 switch (op->getOperator()) {
                     case clang::OO_EqualEqual: case clang::OO_ExclaimEqual: case clang::OO_Less: case clang::OO_LessEqual:
                     case clang::OO_Greater: case clang::OO_GreaterEqual: case clang::OO_Spaceship:
@@ -274,7 +274,10 @@ namespace akkara::query_plugin {
             });
             const bool iteratorStorage = withinNamespace(scope, "std") &&
                 oneOf(name, {"_Vector_val", "_Simple_types", "_Iter_types", "_String_val", "_String_const_iterator"});
-            if (!isStandardRecord(record) && !policy && !iteratorStorage && !isLibraryIterator(type)) { return false; }
+            const bool ordering = (inNamespace(scope, "std") &&
+                oneOf(name, {"strong_ordering", "weak_ordering", "partial_ordering", "_Compare_eq", "_Compare_ord"})) ||
+                (inNamespace(scope, "std::__cmp_cat") && oneOf(name, {"__unspec", "__literal_zero"}));
+            if (!isStandardRecord(record) && !policy && !iteratorStorage && !ordering && !isLibraryIterator(type)) { return false; }
             const auto* spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
             return spec == nullptr || std::ranges::all_of(spec->getTemplateArgs().asArray(), trustedTemplateArgument);
         }
@@ -292,6 +295,10 @@ namespace akkara::query_plugin {
         [[nodiscard]] bool trustedLibraryArgument(const clang::Expr* expr) {
             const auto* source = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
             if (llvm::isa<clang::LambdaExpr>(source) || namedFunction(source) != nullptr) { return true; }
+            if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(source);
+                ref != nullptr && isSystemDeclaration(ref->getDecl()) &&
+                withinNamespace(ref->getDecl()->getDeclContext(), "std::ranges::views") &&
+                oneOf(ref->getDecl()->getName(), {"reverse", "join", "keys", "values", "elements", "all", "enumerate"})) { return true; }
             if (const auto* call = llvm::dyn_cast<clang::CXXOperatorCallExpr>(source);
                 call != nullptr && call->getDirectCallee() != nullptr &&
                 isSystemDeclaration(call->getDirectCallee()) && isRangeOperation(call)) {
@@ -313,7 +320,7 @@ namespace akkara::query_plugin {
                 const auto* destructor = temporary->getTemporary()->getDestructor();
                 return destructor->isTrivial() || trustedLibraryType(temporary->getType());
             }
-            if (llvm::isa<clang::CastExpr, clang::ParenExpr, clang::MemberExpr, clang::AbstractConditionalOperator,
+            if (llvm::isa<clang::CastExpr, clang::ParenExpr, clang::ConstantExpr, clang::MemberExpr, clang::AbstractConditionalOperator,
                     clang::ArraySubscriptExpr, clang::CXXRewrittenBinaryOperator, clang::ExprWithCleanups,
                     clang::MaterializeTemporaryExpr, clang::InitListExpr, clang::CXXDefaultArgExpr,
                     clang::CXXDefaultInitExpr>(expr)) { return true; }
@@ -363,8 +370,8 @@ namespace akkara::query_plugin {
             public:
                 explicit PredicateValidation(const clang::ASTContext& ast) : ast_{ast} {}
 
-                [[nodiscard]] bool validate(const clang::LambdaExpr& lambda, clang::QualType entity) {
-                    if (!validateLambda(lambda, effects_, false)) { return false; }
+                [[nodiscard]] bool validate(const clang::LambdaExpr& lambda, clang::QualType entity, bool projection) {
+                    if (!validateLambda(lambda, effects_, false, projection)) { return false; }
                     if (entity.isNull() || lambda.isGenericLambda()) { return true; }
                     const auto* parameter = lambda.getCallOperator()->getParamDecl(0);
                     const auto target = parameter->getType().getNonReferenceType();
@@ -426,11 +433,8 @@ namespace akkara::query_plugin {
                     return safeValueTransfer(parameter->getType());
                 }
 
-                bool validateLambda(const clang::LambdaExpr& lambda, PredicateEffects& effects, bool callback) {
+                bool validateLambda(const clang::LambdaExpr& lambda, PredicateEffects& effects, bool callback, bool projection = false) {
                     if (lambda.isMutable()) { return fail(lambda.getBeginLoc(), "mutable lambdas are unsupported"); }
-                    if (returnedExpression(lambda.getBody()) == nullptr) {
-                        return fail(lambda.getBeginLoc(), "body must contain exactly one return expression");
-                    }
                     for (const auto& capture : lambda.captures()) {
                         effects.observesExternalState |= capture.getCaptureKind() == clang::LCK_ByRef || capture.capturesThis();
                         if (capture.capturesVariable()) {
@@ -456,16 +460,15 @@ namespace akkara::query_plugin {
                         if (!std::ranges::all_of(op.parameters(), safeParameter)) {
                             return fail(lambda.getBeginLoc(), "parameter copy or destruction cannot be verified");
                         }
-                        const auto* result = returnedExpression(op.getBody());
-                        if (result == nullptr) { return fail(lambda.getBeginLoc(), "body must contain exactly one return expression"); }
                         const auto type = op.getReturnType().getNonReferenceType();
-                        if (!callback && !type->isScalarType()) {
-                            return fail(result->getExprLoc(), "use an explicit bool conversion to validate the predicate result");
+                        if (!callback && !projection && !type->isScalarType()) {
+                            return fail(lambda.getBeginLoc(), "use an explicit bool conversion to validate the predicate result");
                         }
                         if (callback && !trustedLibraryType(type)) {
-                            return fail(result->getExprLoc(), "callback result may invoke an unverified operation");
+                            return fail(lambda.getBeginLoc(), "callback result may invoke an unverified operation");
                         }
-                        return validateExpr(result, effects);
+                        if (projection && !trustedLibraryType(type)) { effects.requiresDecodedEntity = true; }
+                        return op.getBody() != nullptr && validateStmt(op.getBody(), effects);
                     };
 
                     if (const auto* fn = lambda.getCallOperator()->getDescribedFunctionTemplate()) {
@@ -531,6 +534,13 @@ namespace akkara::query_plugin {
                                 }
                             }
                             if (!validateExpr(variable->getInit(), effects)) { return false; }
+                            if (const auto* decomposition = llvm::dyn_cast<clang::DecompositionDecl>(variable)) {
+                                for (const auto* binding : decomposition->bindings()) {
+                                    const auto* holding = binding->getHoldingVar();
+                                    const auto* initializer = holding == nullptr ? binding->getBinding() : holding->getInit();
+                                    if (initializer == nullptr || !validateExpr(initializer, effects)) { return false; }
+                                }
+                            }
                         }
                         return true;
                     }
@@ -546,6 +556,97 @@ namespace akkara::query_plugin {
                     }
                     if (const auto* expression = llvm::dyn_cast<clang::Expr>(stmt)) { return validateExpr(expression, effects); }
                     return fail(stmt->getBeginLoc(), "helper statement cannot be verified");
+                }
+
+                bool validateCallback(const clang::Expr* arg, PredicateEffects& effects) {
+                    const auto where = arg->getExprLoc();
+                    const auto validateTarget = [&](const clang::FunctionDecl* function) {
+                        if (!validateFunction(function, where, effects)) { return false; }
+                        return trustedLibraryType(function->getReturnType()) ||
+                            fail(where, "callback result may invoke an unverified operation");
+                    };
+                    if (const auto* function = namedFunction(arg)) { return validateTarget(function); }
+                    const auto type = arg->getType().getNonReferenceType();
+                    const auto* record = type->getAsCXXRecordDecl();
+                    if (record == nullptr) { return fail(where, "indirect call cannot be verified"); }
+                    if (!safeValueTransfer(type) || record->getNumBases() != 0) {
+                        return fail(where, "callback object transfer or dispatch cannot be verified");
+                    }
+                    bool checked = false;
+                    for (const auto* declaration : record->lookup(ast_.DeclarationNames.getCXXOperatorName(clang::OO_Call))) {
+                        if (const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(declaration)) {
+                            if (!validateTarget(method)) { return false; }
+                            checked = true;
+                        }
+                        else if (const auto* function = llvm::dyn_cast<clang::FunctionTemplateDecl>(declaration)) {
+                            if (!llvm::cast<clang::CXXMethodDecl>(function->getTemplatedDecl())->isConst()) {
+                                return fail(where, "mutable callback template cannot be verified");
+                            }
+                            for (const auto* specialization : function->specializations()) {
+                                if (specialization->getBody() == nullptr) { continue; }
+                                if (!validateTarget(specialization)) { return false; }
+                                checked = true;
+                            }
+                        }
+                        else { return fail(where, "callback dispatch cannot be verified"); }
+                    }
+                    return checked || fail(where, "callback has no instantiated body to verify");
+                }
+
+                [[nodiscard]] static bool callbackSlot(const clang::CallExpr& call,
+                    llvm::ArrayRef<const clang::Expr*> args, size_t index) {
+                    const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(&call);
+                    if (op != nullptr) {
+                        if (op->getOperator() != clang::OO_Call || !isRangeOperation(op)) { return false; }
+                        const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(op->getArg(0)->IgnoreParenImpCasts());
+                        if (ref == nullptr) { return false; }
+                        const auto name = ref->getDecl()->getName();
+                        if (withinNamespace(ref->getDecl()->getDeclContext(), "std::ranges::views")) {
+                            return (name == "zip_transform" && index == 0) ||
+                                (oneOf(name, {"filter", "transform", "take_while", "drop_while"}) && index + 1 == args.size());
+                        }
+                        if (args.empty() || !trustedLibraryArgument(args.front())) { return false; }
+                        const auto first = args.front()->getType();
+                        const size_t input = (first->isPointerType() || isLibraryIterator(first)) ? 2 : 1;
+                        if (oneOf(name, {"any_of", "all_of", "none_of", "find_if", "find_if_not", "count_if",
+                            "min", "max", "min_element", "max_element", "is_sorted"})) { return index >= input; }
+                        if (oneOf(name, {"count", "find", "contains", "fold_left"})) { return index > input; }
+                        return name == "equal" && index >= 2 * input;
+                    }
+                    const auto name = call.getDirectCallee()->getNameAsString();
+                    if (oneOf(name, {"apply", "visit"})) { return index == 0; }
+                    if (oneOf(name, {"min", "max", "minmax", "all_of", "any_of", "none_of", "find_if", "count_if"})) { return index >= 2; }
+                    return oneOf(name, {"accumulate", "reduce", "clamp"}) && index >= 3;
+                }
+
+                [[nodiscard]] static bool containsEnum(clang::QualType type) {
+                    type = type.getNonReferenceType();
+                    if (type->isEnumeralType()) { return true; }
+                    if (type->isPointerType()) { return containsEnum(type->getPointeeType()); }
+                    if (const auto* array = llvm::dyn_cast<clang::ArrayType>(type.getCanonicalType().getTypePtr())) {
+                        return containsEnum(array->getElementType());
+                    }
+                    const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+                    if (spec == nullptr) { return false; }
+                    const auto check = [](const auto& self, const clang::TemplateArgument& argument) -> bool {
+                        if (argument.getKind() == clang::TemplateArgument::Type) { return containsEnum(argument.getAsType()); }
+                        return argument.getKind() == clang::TemplateArgument::Pack &&
+                            std::any_of(argument.pack_begin(), argument.pack_end(), [&](const auto& element) { return self(self, element); });
+                    };
+                    return std::ranges::any_of(spec->getTemplateArgs().asArray(), [&](const auto& argument) { return check(check, argument); });
+                }
+
+                [[nodiscard]] static bool usesImplicitComparison(const clang::CallExpr& call) {
+                    auto name = call.getDirectCallee()->getNameAsString();
+                    if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(&call);
+                        op != nullptr && op->getOperator() == clang::OO_Call) {
+                        if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(op->getArg(0)->IgnoreParenImpCasts())) {
+                            name = ref->getDecl()->getNameAsString();
+                        }
+                    }
+                    return oneOf(name, {"operator==", "operator!=", "operator<", "operator<=", "operator>", "operator>=", "operator<=>",
+                        "find", "count", "contains", "contains_subrange", "min", "max", "minmax", "min_element", "max_element",
+                        "clamp", "equal", "lexicographical_compare", "is_sorted", "lower_bound", "upper_bound", "equal_range", "split"});
                 }
 
                 bool validateCall(const clang::CallExpr& call, PredicateEffects& effects) {
@@ -567,9 +668,22 @@ namespace akkara::query_plugin {
                         if (receiver != nullptr && !(op != nullptr && isRangeOperation(op)) && !trustedLibraryArgument(receiver)) {
                             return fail(call.getExprLoc(), "standard-library receiver has unverified element types or policies");
                         }
-                        for (const auto* arg : args) {
-                            if (!trustedLibraryArgument(arg)) {
+                        for (size_t index = 0; index < args.size(); ++index) {
+                            const auto* arg = args[index];
+                            if (!trustedLibraryArgument(arg) &&
+                                !(unknownCallable(arg, ast_) && callbackSlot(call, args, index))) {
                                 return fail(arg->getExprLoc(), "standard-library argument has unverified element types or policies");
+                            }
+                        }
+                        if ((receiver != nullptr && containsEnum(receiver->getType())) ||
+                            std::ranges::any_of(args, [](const auto* arg) { return containsEnum(arg->getType()); })) {
+                            if (usesImplicitComparison(call)) {
+                                return fail(call.getExprLoc(), "implicit standard comparison of enum elements cannot be verified; use a checked callback");
+                            }
+                            if (oneOf(callee->getNameAsString(), {"accumulate", "reduce"}) &&
+                                (args.size() < 4 || (!unknownCallable(args.back(), ast_) &&
+                                    !llvm::isa<clang::LambdaExpr>(args.back()->IgnoreUnlessSpelledInSource())))) {
+                                return fail(call.getExprLoc(), "implicit standard accumulation of enum elements cannot be verified; use a checked callback");
                             }
                         }
                         const auto* type = callee->getType()->getAs<clang::FunctionProtoType>();
@@ -584,11 +698,7 @@ namespace akkara::query_plugin {
 
                     for (const auto* arg : args) {
                         if (!unknownCallable(arg, ast_)) { continue; }
-                        const auto* target = namedFunction(arg);
-                        if (!validateFunction(target, arg->getExprLoc(), effects)) { return false; }
-                        if (!trustedLibraryType(target->getReturnType())) {
-                            return fail(arg->getExprLoc(), "callback result may invoke an unverified operation");
-                        }
+                        if (!validateCallback(arg, effects)) { return false; }
                     }
                     return true;
                 }
@@ -664,13 +774,13 @@ namespace akkara::query_plugin {
                 RawLambda(const clang::ASTContext& ast, const clang::LambdaExpr& lambda)
                     : ast_{ast}, lambda_{lambda}, parameter_{lambda.getCallOperator()->getParamDecl(0)} {}
 
-                [[nodiscard]] bool analyze(const clang::Expr* predicate, const PredicateEffects& effects) {
+                [[nodiscard]] bool analyze(const PredicateEffects& effects, bool projection) {
                     if (lambda_.isGenericLambda()) { return fallback("generic lambda keeps its original instantiated entity type"); }
                     if (effects.requiresDecodedEntity) { return fallback("predicate requires the original entity or callable lifetime"); }
                     const auto* op = lambda_.getCallOperator();
                     const auto* qualifiedType = op->getType()->getAs<clang::FunctionProtoType>();
                     if (op->isConsteval() || qualifiedType->hasExceptionSpec() || qualifiedType->hasTrailingReturn() ||
-                        (!op->getReturnType()->isArithmeticType() && !op->getReturnType()->isEnumeralType())) {
+                        (!projection && !op->getReturnType()->isArithmeticType() && !op->getReturnType()->isEnumeralType())) {
                         return fallback("predicate signature must be preserved");
                     }
                     if (parameter_->getIdentifier() == nullptr || !parameter_->getType()->isLValueReferenceType()) {
@@ -694,9 +804,9 @@ namespace akkara::query_plugin {
                         lambda_.getBody()->getBeginLoc().isMacroID()) { return fallback("predicate source cannot be rewritten"); }
                     range_ = range;
                     if (!addEdit(parameterRange, "const auto& " + parameter_->getNameAsString()) ||
-                        !collect(predicate) || fields_.empty()) { return fallback("predicate has no rewritable field access"); }
+                        !collectBody(lambda_.getBody()) || fields_.empty()) { return fallback("predicate has no rewritable field access"); }
                     RemainingRowUses rowUses{*parameter_, rewrittenUses_};
-                    if (!rowUses.TraverseStmt(const_cast<clang::Expr*>(predicate))) {
+                    if (!rowUses.TraverseStmt(lambda_.getBody())) {
                         return fallback("predicate uses the entity or a field in a type-sensitive context");
                     }
 
@@ -709,10 +819,12 @@ namespace akkara::query_plugin {
                     const auto entityText = clang::Lexer::getSourceText(typeRange, ast_.getSourceManager(), ast_.getLangOpts());
                     if (entityText.empty()) { return fallback("entity type cannot be recovered from source"); }
                     const std::string entityType = "::std::remove_cv_t<" + entityText.str() + ">";
-                    guardsOnly_ = !hasReferenceCapture_ && collectIndexGuards(predicate);
+                    const auto* predicate = returnedExpression(lambda_.getBody());
+                    guardsOnly_ = !projection && predicate != nullptr && !hasReferenceCapture_ && collectIndexGuards(predicate);
                     prefix_ = "::akkaradb::query::detail::";
-                    prefix_ += indexBounds_.empty() ? "makeAotPredicate<" : "makeIndexedAotPredicate<";
-                    prefix_ += entityType + ">(";
+                    prefix_ += projection ? "makeAotSelector<" :
+                        (indexBounds_.empty() ? "makeAotPredicate<" : "makeIndexedAotPredicate<");
+                    prefix_ += entityType + (projection ? ">(" : ", true>(");
                     if (!indexBounds_.empty()) {
                         indexCode_ = " if constexpr (::akkaradb::query::detail::isIndexProbe<decltype(" +
                             parameter_->getNameAsString() + ")>) { return ::std::tuple{";
@@ -742,10 +854,17 @@ namespace akkara::query_plugin {
                         if (rewriter.ReplaceText(edit.range, edit.text)) { return false; }
                     }
                     std::string declarations = indexCode_;
-                    for (const auto* field : fields_) {
-                        declarations += " auto " + slotName(*field) + " = ::akkaradb::query::detail::makeAotField<" +
-                            std::to_string(field->getFieldIndex()) + ">(" + parameter_->getNameAsString() +
-                            ", [](const auto& entity) -> decltype(auto) { return (entity." + field->getNameAsString() + "); }); ";
+                    for (const auto& fields : fields_) {
+                        std::string indices;
+                        std::string access = "entity";
+                        for (const auto* field : fields) {
+                            if (!indices.empty()) { indices += ", "; }
+                            indices += std::to_string(field->getFieldIndex());
+                            access += "." + field->getNameAsString();
+                        }
+                        declarations += " auto " + slotName(fields) + " = ::akkaradb::query::detail::makeAotField<" +
+                            indices + ">(" + parameter_->getNameAsString() +
+                            ", [](const auto& entity) -> decltype(auto) { return (" + access + "); }); ";
                     }
                     if (!indexCode_.empty() && rewriter.InsertTextBefore(lambda_.getBody()->getEndLoc(), " } ")) { return false; }
                     const char* suffix = indexCode_.empty() ? ")" : guardsOnly_ ? ", true)" : ", false)";
@@ -758,6 +877,21 @@ namespace akkara::query_plugin {
                 bool fallback(llvm::StringRef reason) {
                     if (fallbackReason_.empty()) { fallbackReason_ = reason; }
                     return false;
+                }
+
+                bool collectBody(const clang::Stmt* statement) {
+                    if (const auto* expr = llvm::dyn_cast<clang::Expr>(statement)) { return collect(expr); }
+                    if (const auto* decl = llvm::dyn_cast<clang::DeclStmt>(statement)) {
+                        for (const auto* node : decl->decls()) {
+                            const auto* variable = llvm::dyn_cast<clang::VarDecl>(node);
+                            if (variable == nullptr || variable->getInit() == nullptr || !collect(variable->getInit())) { return false; }
+                        }
+                        return true;
+                    }
+                    for (const auto* child : statement->children()) {
+                        if (child != nullptr && !collectBody(child)) { return false; }
+                    }
+                    return true;
                 }
 
                 class RemainingRowUses final : public clang::RecursiveASTVisitor<RemainingRowUses> {
@@ -946,8 +1080,17 @@ namespace akkara::query_plugin {
                     return false;
                 }
 
-                [[nodiscard]] static std::string slotName(const clang::FieldDecl& field) {
-                    return "__akkara_aot_field_" + std::to_string(field.getFieldIndex());
+                using Fields = std::vector<const clang::FieldDecl*>;
+
+                struct FieldPath {
+                    Fields fields;
+                    const clang::DeclRefExpr* root;
+                };
+
+                [[nodiscard]] static std::string slotName(const Fields& fields) {
+                    std::string name = "__akkara_aot_field";
+                    for (const auto* field : fields) { name += "_" + std::to_string(field->getFieldIndex()); }
+                    return name;
                 }
 
                 [[nodiscard]] bool referencesParameter(const clang::Stmt* stmt) const {
@@ -963,43 +1106,202 @@ namespace akkara::query_plugin {
                     return false;
                 }
 
-                bool rewriteField(const clang::MemberExpr& member, std::string_view suffix) {
-                    const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(member.getBase()->IgnoreParenImpCasts());
-                    const auto* field = llvm::dyn_cast<clang::FieldDecl>(member.getMemberDecl());
-                    if (member.isArrow() || base == nullptr || base->getDecl() != parameter_ ||
-                        field == nullptr || field->isBitField() || field->isMutable() ||
-                        field->getType()->isReferenceType() || field->getType().isVolatileQualified() ||
-                        field->getParent()->getCanonicalDecl() != entity_->getCanonicalDecl() ||
-                        !canReadField(field->getType())) { return fallback("field type or layout requires decoded access"); }
-                    if (std::find(fields_.begin(), fields_.end(), field) == fields_.end()) { fields_.push_back(field); }
-                    rewrittenUses_.insert(base->getLocation().getRawEncoding());
-                    return addEdit(fileRange(member.getSourceRange()), slotName(*field) + std::string{suffix});
+                [[nodiscard]] std::optional<FieldPath> memberPath(const clang::Expr* expr) const {
+                    Fields path;
+                    for (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr->IgnoreParenImpCasts()); member != nullptr;
+                        member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
+                        const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+                        if (member->isArrow() || field == nullptr || field->getIdentifier() == nullptr ||
+                            field->isBitField() || field->isMutable() ||
+                            field->getType()->isReferenceType() || field->getType().isVolatileQualified()) { return std::nullopt; }
+                        expr = member->getBase()->IgnoreParenImpCasts();
+                        const auto* parent = expr->getType()->getAsCXXRecordDecl();
+                        if (parent == nullptr || !parent->isAggregate() || parent->isUnion() || parent->getNumBases() != 0 ||
+                            parent->getCanonicalDecl() != field->getParent()->getCanonicalDecl()) { return std::nullopt; }
+                        path.push_back(field);
+                    }
+                    const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+                    if (path.empty() || base == nullptr || base->getDecl() != parameter_ || !canReadField(path.front()->getType())) {
+                        return std::nullopt;
+                    }
+                    std::ranges::reverse(path);
+                    return FieldPath{std::move(path), base};
                 }
 
-                [[nodiscard]] std::optional<std::string_view> fieldOperation(const clang::CXXMemberCallExpr& call) const {
-                    const auto* method = call.getMethodDecl();
-                    const auto* object = call.getImplicitObjectArgument();
-                    if (method == nullptr || object == nullptr || directField(object) == nullptr) { return std::nullopt; }
-                    const auto name = method->getNameAsString();
-                    const auto type = object->getType();
-                    if (narrowString(type) &&
-                        oneOf(name, {"size", "length", "empty", "starts_with", "ends_with", "find", "rfind"})) {
-                        for (const auto* argument : call.arguments()) {
-                            if (llvm::isa<clang::CXXDefaultArgExpr>(argument)) { continue; }
-                            const auto input = argument->IgnoreUnlessSpelledInSource()->getType();
-                            if (!input->isIntegerType() && !input->isPointerType() && !input->isConstantArrayType() &&
-                                !isStandardString(input->getAsCXXRecordDecl())) { return std::nullopt; }
-                        }
-                        return ".stringView()";
+                bool rewriteField(const clang::Expr& source, const FieldPath& field, std::string_view suffix) {
+                    if (std::ranges::find(fields_, field.fields) == fields_.end()) { fields_.push_back(field.fields); }
+                    rewrittenUses_.insert(field.root->getLocation().getRawEncoding());
+                    return addEdit(fileRange(source.getSourceRange()), slotName(field.fields) + std::string{suffix});
+                }
+
+                [[nodiscard]] static bool plainStringArgument(const clang::Expr* argument) {
+                    if (llvm::isa<clang::CXXDefaultArgExpr>(argument)) { return true; }
+                    const auto input = argument->IgnoreUnlessSpelledInSource()->getType();
+                    if (input->isIntegerType()) { return true; }
+                    if (input->isPointerType()) { return input->getPointeeType()->isCharType(); }
+                    if (const auto* array = llvm::dyn_cast<clang::ConstantArrayType>(input.getCanonicalType().getTypePtr())) {
+                        return array->getElementType()->isCharType();
                     }
-                    if (call.getNumArgs() == 0 && isStandardRecord(method->getParent())) {
-                        if (method->getParent()->getName() == "vector" && oneOf(name, {"size", "empty"})) { return ""; }
-                        if (method->getParent()->getName() == "optional" && name == "has_value") { return ""; }
+                    const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(input->getAsCXXRecordDecl());
+                    return isStandardString(spec) && spec->getTemplateArgs().get(0).getAsType()->isCharType();
+                }
+
+                [[nodiscard]] static bool equivalentStringObserver(const clang::CXXMemberCallExpr& call, bool signOnly) {
+                    const auto* method = call.getMethodDecl();
+                    if (method == nullptr || !isSystemDeclaration(method) || !narrowString(call.getImplicitObjectArgument()->getType())) {
+                        return false;
+                    }
+                    const auto name = method->getNameAsString();
+                    return ((name == "compare" && signOnly) ||
+                        oneOf(name, {"size", "length", "empty", "starts_with", "ends_with", "contains",
+                            "find", "rfind", "find_first_of", "find_first_not_of", "find_last_of", "find_last_not_of"})) &&
+                        std::all_of(call.arg_begin(), call.arg_end(), plainStringArgument);
+                }
+
+                [[nodiscard]] static clang::QualType collectionElement(clang::QualType type) {
+                    const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+                    if (spec == nullptr || !isSystemDeclaration(spec) || !isStandardRecord(spec) ||
+                        !oneOf(spec->getName(), {"vector", "array"})) { return {}; }
+                    const auto element = spec->getTemplateArgs().get(0).getAsType();
+                    return element->isArithmeticType() || element->isEnumeralType() ? element : clang::QualType{};
+                }
+
+                [[nodiscard]] static llvm::StringRef rangeName(const clang::Expr* expr) {
+                    expr = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                    const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+                    const auto* var = ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
+                    return var != nullptr && isSystemDeclaration(var) ? var->getName() : llvm::StringRef{};
+                }
+
+                [[nodiscard]] static size_t suppliedArgs(const clang::CallExpr& call) {
+                    return static_cast<size_t>(std::count_if(call.arg_begin(), call.arg_end(),
+                        [](const auto* arg) { return !llvm::isa<clang::CXXDefaultArgExpr>(arg); }));
+                }
+
+                // Replacing a const container iterator's reference with a scalar value
+                // is safe only where the callback receives the same scalar by value.
+                [[nodiscard]] clang::QualType scalarCallbackResult(const clang::Expr* expr, clang::QualType input) const {
+                    expr = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                    const auto result = [&](const clang::FunctionDecl* function) -> clang::QualType {
+                        if (function == nullptr || function->getNumParams() != 1 ||
+                            !ast_.hasSameUnqualifiedType(function->getParamDecl(0)->getType(), input)) { return {}; }
+                        const auto type = function->getReturnType();
+                        return type->isArithmeticType() || type->isEnumeralType() ? type : clang::QualType{};
+                    };
+                    if (const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(expr)) {
+                        if (!std::all_of(lambda->getLambdaClass()->field_begin(), lambda->getLambdaClass()->field_end(), [&](const auto* field) {
+                            return field->getType()->isReferenceType() || field->getType().isTriviallyCopyableType(ast_);
+                        })) { return {}; }
+                        if (const auto* pattern = lambda->getCallOperator()->getDescribedFunctionTemplate()) {
+                            if (pattern->getTemplatedDecl()->getParamDecl(0)->getType()->isReferenceType()) { return {}; }
+                            clang::QualType output;
+                            for (const auto* op : pattern->specializations()) {
+                                const auto current = result(op);
+                                if (current.isNull() || (!output.isNull() && !ast_.hasSameType(current, output))) { return {}; }
+                                output = current;
+                            }
+                            return output;
+                        }
+                        return result(lambda->getCallOperator());
+                    }
+                    return result(namedFunction(expr));
+                }
+
+                struct ScalarRange {
+                    const clang::Expr* source;
+                    FieldPath path;
+                    clang::QualType element;
+                };
+
+                [[nodiscard]] std::optional<ScalarRange> scalarRange(const clang::Expr* expr) const {
+                    expr = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                    if (auto path = memberPath(expr)) {
+                        const auto element = collectionElement(expr->getType());
+                        if (!element.isNull()) { return ScalarRange{expr, std::move(*path), element}; }
+                    }
+                    const auto* pipe = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expr);
+                    if (pipe == nullptr || pipe->getOperator() != clang::OO_Pipe || pipe->getDirectCallee() == nullptr ||
+                        !isSystemDeclaration(pipe->getDirectCallee()) || !isRangeOperation(pipe)) { return std::nullopt; }
+                    auto range = scalarRange(pipe->getArg(0));
+                    if (!range) { return std::nullopt; }
+                    const auto* adaptorExpr = pipe->getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                    if (rangeName(adaptorExpr) == "reverse") { return range; }
+                    const auto* adaptor = llvm::dyn_cast<clang::CXXOperatorCallExpr>(adaptorExpr);
+                    if (adaptor == nullptr || adaptor->getDirectCallee() == nullptr || !isSystemDeclaration(adaptor->getDirectCallee()) ||
+                        adaptor->getOperator() != clang::OO_Call || !isRangeOperation(adaptor) ||
+                        suppliedArgs(*adaptor) != 2) { return std::nullopt; }
+                    const auto name = rangeName(adaptor->getArg(0));
+                    if (oneOf(name, {"take", "drop"})) {
+                        return adaptor->getArg(1)->getType()->isIntegerType() ? range : std::nullopt;
+                    }
+                    if (oneOf(name, {"filter", "transform"})) {
+                        const auto result = scalarCallbackResult(adaptor->getArg(1), range->element);
+                        if (result.isNull()) { return std::nullopt; }
+                        if (name == "transform") { range->element = result; }
+                        return range;
                     }
                     return std::nullopt;
                 }
 
-                bool collect(const clang::Expr* expr) {
+                [[nodiscard]] std::optional<ScalarRange> consumedRange(const clang::CXXOperatorCallExpr& call) const {
+                    if (call.getOperator() != clang::OO_Call || call.getDirectCallee() == nullptr ||
+                        !isSystemDeclaration(call.getDirectCallee()) || !isRangeOperation(&call) || suppliedArgs(call) != 3) {
+                        return std::nullopt;
+                    }
+                    const auto name = rangeName(call.getArg(0));
+                    if (!oneOf(name, {"all_of", "any_of", "none_of", "count", "count_if"})) { return std::nullopt; }
+                    auto range = scalarRange(call.getArg(1));
+                    if (!range) { return std::nullopt; }
+                    const auto* arg = call.getArg(2);
+                    if (name == "count") {
+                        if (!range->element->isArithmeticType() || !arg->getType()->isArithmeticType()) { return std::nullopt; }
+                    }
+                    else if (scalarCallbackResult(arg, range->element).isNull()) { return std::nullopt; }
+                    return range;
+                }
+
+                [[nodiscard]] std::optional<FieldPath> subscriptedField(const clang::CXXOperatorCallExpr& call) const {
+                    if (call.getOperator() != clang::OO_Subscript || call.getNumArgs() != 2 || call.getDirectCallee() == nullptr ||
+                        !isSystemDeclaration(call.getDirectCallee()) || collectionElement(call.getArg(0)->getType()).isNull() ||
+                        !call.getArg(1)->getType()->isIntegerType()) { return std::nullopt; }
+                    return memberPath(call.getArg(0));
+                }
+
+                // The result iterator is observable only through comparison with
+                // the end of the same field, so neither iterator can escape.
+                [[nodiscard]] std::optional<bool> rewriteConsumedFind(const clang::CXXOperatorCallExpr& comparison) {
+                    if (comparison.getNumArgs() != 2 || comparison.getDirectCallee() == nullptr ||
+                        !isSystemDeclaration(comparison.getDirectCallee()) ||
+                        (comparison.getOperator() != clang::OO_EqualEqual && comparison.getOperator() != clang::OO_ExclaimEqual)) {
+                        return std::nullopt;
+                    }
+                    for (unsigned side = 0; side != 2; ++side) {
+                        const auto* find = llvm::dyn_cast<clang::CXXOperatorCallExpr>(comparison.getArg(side)->IgnoreUnlessSpelledInSource());
+                        const auto* end = llvm::dyn_cast<clang::CXXMemberCallExpr>(comparison.getArg(1 - side)->IgnoreUnlessSpelledInSource());
+                        if (find == nullptr || end == nullptr || find->getOperator() != clang::OO_Call ||
+                            find->getDirectCallee() == nullptr || !isSystemDeclaration(find->getDirectCallee()) ||
+                            !isRangeOperation(find) || suppliedArgs(*find) != 3 || rangeName(find->getArg(0)) != "find" ||
+                            end->getMethodDecl() == nullptr || !isSystemDeclaration(end->getMethodDecl()) ||
+                            !oneOf(end->getMethodDecl()->getNameAsString(), {"end", "cend"}) || end->getNumArgs() != 0) { continue; }
+                        const auto* source = find->getArg(1)->IgnoreUnlessSpelledInSource();
+                        const auto* last = end->getImplicitObjectArgument()->IgnoreUnlessSpelledInSource();
+                        const auto type = collectionElement(source->getType());
+                        if (type.isNull() || !type->isArithmeticType() || !find->getArg(2)->getType()->isArithmeticType()) { continue; }
+                        const auto field = memberPath(source);
+                        const auto endField = memberPath(last);
+                        if (!field || !endField || field->fields != endField->fields) { continue; }
+                        // The temporary view supplies end() but not member cend()
+                        // on all supported standard library implementations.
+                        const bool cend = end->getMethodDecl()->getName() == "cend";
+                        return rewriteField(*source, *field, ".range()") &&
+                            (cend ? rewriteField(*end->getCallee()->IgnoreParenImpCasts(), *endField, ".range().end") :
+                                rewriteField(*last, *endField, ".range()")) && collect(find->getArg(2));
+                    }
+                    return std::nullopt;
+                }
+
+                bool collect(const clang::Expr* expr, const clang::Expr* rangeSource = nullptr, bool signOnly = false,
+                    bool builtinScalarOperand = false) {
                     if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
                         return ref->getDecl() != parameter_ || fallback("predicate uses the whole entity");
                     }
@@ -1010,21 +1312,90 @@ namespace akkara::query_plugin {
                     if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
                         if (unary->getOpcode() == clang::UO_AddrOf) { return !referencesParameter(expr); }
                     }
-                    if (const auto* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr)) {
-                        if (const auto operation = fieldOperation(*call)) {
-                            const auto* member = llvm::cast<clang::MemberExpr>(call->getImplicitObjectArgument()->IgnoreParenImpCasts());
-                            return rewriteField(*member, *operation) &&
-                                std::all_of(call->arg_begin(), call->arg_end(), [&](const auto* arg) { return collect(arg); });
+                    if (const auto* comparison = llvm::dyn_cast<clang::BinaryOperator>(expr);
+                        comparison != nullptr && comparison->isComparisonOp()) {
+                        // String compare() guarantees the sign of its result. Keep
+                        // the original string implementation when magnitude matters.
+                        const auto compareWithZero = [&](const clang::Expr* operand, const clang::Expr* other) -> std::optional<bool> {
+                            const auto* zero = llvm::dyn_cast<clang::IntegerLiteral>(other->IgnoreParenImpCasts());
+                            const auto* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(operand->IgnoreParenImpCasts());
+                            if (zero == nullptr || !zero->getValue().isZero() || call == nullptr || call->getMethodDecl() == nullptr ||
+                                call->getMethodDecl()->getNameAsString() != "compare") { return std::nullopt; }
+                            return collect(call, rangeSource, true);
+                        };
+                        if (const auto handled = compareWithZero(comparison->getLHS(), comparison->getRHS())) { return *handled; }
+                        if (const auto handled = compareWithZero(comparison->getRHS(), comparison->getLHS())) { return *handled; }
+                    }
+                    if (const auto* cast = llvm::dyn_cast<clang::ImplicitCastExpr>(expr);
+                        builtinScalarOperand && cast != nullptr && cast->getCastKind() == clang::CK_LValueToRValue &&
+                            cast->getType()->isArithmeticType()) {
+                        if (const auto* slot = llvm::dyn_cast<clang::CXXOperatorCallExpr>(cast->getSubExpr()->IgnoreParens())) {
+                            if (auto path = subscriptedField(*slot)) {
+                                return rewriteField(*slot->getArg(0)->IgnoreUnlessSpelledInSource(), *path, ".range()") &&
+                                    collect(slot->getArg(1));
+                            }
                         }
                     }
+                    if (const auto* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr)) {
+                        const auto* object = call->getImplicitObjectArgument();
+                        if (const auto* method = call->getMethodDecl(); method != nullptr && object != nullptr && isSystemDeclaration(method)) {
+                            if (equivalentStringObserver(*call, signOnly)) {
+                                if (auto path = memberPath(object)) {
+                                    return rewriteField(*object->IgnoreUnlessSpelledInSource(), *path, ".stringView()") &&
+                                        std::all_of(call->arg_begin(), call->arg_end(), [&](const auto* arg) { return collect(arg); });
+                                }
+                                const auto* substr = llvm::dyn_cast<clang::CXXMemberCallExpr>(object->IgnoreUnlessSpelledInSource());
+                                if (substr != nullptr && substr->getMethodDecl() != nullptr &&
+                                    substr->getMethodDecl()->getNameAsString() == "substr" && isSystemDeclaration(substr->getMethodDecl()) &&
+                                    narrowString(substr->getImplicitObjectArgument()->getType()) &&
+                                    std::all_of(substr->arg_begin(), substr->arg_end(), plainStringArgument)) {
+                                    if (auto path = memberPath(substr->getImplicitObjectArgument())) {
+                                        return rewriteField(*substr->getCallee()->IgnoreParenImpCasts(), *path, ".slice") &&
+                                            std::all_of(substr->arg_begin(), substr->arg_end(), [&](const auto* arg) { return collect(arg); }) &&
+                                            std::all_of(call->arg_begin(), call->arg_end(), [&](const auto* arg) { return collect(arg); });
+                                    }
+                                }
+                            }
+                            if (call->getNumArgs() == 0 && isStandardRecord(method->getParent()) &&
+                                ((oneOf(method->getParent()->getName(), {"vector", "array"}) &&
+                                    oneOf(method->getNameAsString(), {"size", "empty"})) ||
+                                    (method->getParent()->getName() == "optional" && method->getNameAsString() == "has_value"))) {
+                                if (auto path = memberPath(object)) { return rewriteField(*object->IgnoreUnlessSpelledInSource(), *path, ""); }
+                            }
+                        }
+                    }
+                    if (const auto* call = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expr)) {
+                        if (const auto search = rewriteConsumedFind(*call)) { return *search; }
+                        if (const auto optimized = consumedRange(*call)) {
+                            return collect(call->getArg(1), optimized->source) && collect(call->getArg(2));
+                        }
+                        if (call->isPRValue()) {
+                            if (auto path = subscriptedField(*call)) {
+                                return rewriteField(*call->getArg(0)->IgnoreUnlessSpelledInSource(), *path, ".range()") &&
+                                    collect(call->getArg(1));
+                            }
+                        }
+                        // Keep the original string operands in operator expressions so lookup
+                        // cannot select an overload that accepts string_view instead.
+                    }
                     if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
-                        const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(member->getBase()->IgnoreParenImpCasts());
-                        if (base != nullptr && base->getDecl() == parameter_) { return rewriteField(*member, ".get()"); }
+                        if (auto path = memberPath(member)) {
+                            return rewriteField(*member, *path, member == rangeSource ? ".range()" : ".get()");
+                        }
+                    }
+                    // An lvalue-to-rvalue conversion alone does not rule out overload
+                    // resolution at the use site. Only propagate through built-in scalar
+                    // operators and their implicit conversions or parentheses.
+                    bool scalarChildren = builtinScalarOperand && llvm::isa<clang::ImplicitCastExpr, clang::ParenExpr>(expr);
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
+                        scalarChildren = binary->getOpcode() != clang::BO_Comma &&
+                            binary->getLHS()->IgnoreParenImpCasts()->getType()->isArithmeticType() &&
+                            binary->getRHS()->IgnoreParenImpCasts()->getType()->isArithmeticType();
                     }
                     for (const auto* child : expr->children()) {
                         if (child == nullptr) { continue; }
                         const auto* subExpr = llvm::dyn_cast<clang::Expr>(child);
-                        if (subExpr == nullptr || !collect(subExpr)) { return false; }
+                        if (subExpr == nullptr || !collect(subExpr, rangeSource, false, scalarChildren)) { return false; }
                     }
                     return true;
                 }
@@ -1034,7 +1405,7 @@ namespace akkara::query_plugin {
                 const clang::ParmVarDecl* parameter_;
                 const clang::CXXRecordDecl* entity_ = nullptr;
                 clang::CharSourceRange range_;
-                std::vector<const clang::FieldDecl*> fields_;
+                std::vector<Fields> fields_;
                 std::unordered_set<unsigned> rewrittenUses_;
                 std::vector<Edit> edits_;
                 std::string prefix_;
@@ -1055,8 +1426,9 @@ namespace akkara::query_plugin {
                     if ((!rewriter_ && !dump_) || method == nullptr || call->getNumArgs() != 1) { return true; }
                     const auto name = method->getNameAsString();
                     const auto* owner = method->getParent();
+                    const bool projection = oneOf(name, {"select", "sum", "average", "min", "max"});
                     const auto* table = name == "query" ? owner :
-                        (name == "where" && oneOf(owner->getName(), {"QueryView", "BasicQueryView"}) ?
+                        ((name == "where" || projection) && oneOf(owner->getName(), {"QueryView", "BasicQueryView"}) ?
                             llvm::dyn_cast<clang::CXXRecordDecl>(owner->getDeclContext()) : nullptr);
                     if (table == nullptr || table->getName() != "PackedTable") { return true; }
                     const auto* ns = llvm::dyn_cast<clang::NamespaceDecl>(table->getDeclContext());
@@ -1072,7 +1444,7 @@ namespace akkara::query_plugin {
                             if (const auto* alias = llvm::dyn_cast<clang::TypedefNameDecl>(member)) { entity = alias->getUnderlyingType(); }
                         }
                     }
-                    if (!validation.validate(*lambda, entity)) {
+                    if (!validation.validate(*lambda, entity, projection)) {
                         auto& diagnostics = context_.getDiagnostics();
                         const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error,
                             "AkkaraDB query predicate must be read-only: %0");
@@ -1082,7 +1454,7 @@ namespace akkara::query_plugin {
 
                     RawLambda lowering{context_, *lambda};
                     const auto& effects = validation.effects();
-                    const bool generated = lowering.analyze(returnedExpression(lambda->getBody()), effects);
+                    const bool generated = lowering.analyze(effects, projection);
                     if (dump_) {
                         auto& diagnostics = context_.getDiagnostics();
                         const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Remark,

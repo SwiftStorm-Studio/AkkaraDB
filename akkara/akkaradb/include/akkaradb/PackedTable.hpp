@@ -15,6 +15,7 @@
 #include "binpack/detail/MemberPtrTraits.hpp"
 #include "detail/Hash.hpp"
 #include "detail/FieldValue.hpp"
+#include "detail/query/QueryPipeline.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akk/engine/detail/QueryIndexReader.hpp"
@@ -25,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <concepts>
 #include <cmath>
 #include <cstddef>

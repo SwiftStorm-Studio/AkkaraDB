@@ -56,6 +56,7 @@ namespace akkaradb::binpack {
 
     template <typename T>
     struct TypeAdapter {
+        static constexpr bool hasQueryEnumEncoding = std::is_enum_v<T>;
         static constexpr bool usesAggregateOffsets =
             std::is_aggregate_v<T> && !std::is_array_v<T> && !detail::aggregateMemcpyFastPath<T>;
 
@@ -414,6 +415,8 @@ namespace akkaradb::binpack {
 
     template <typename T, size_t N>
     struct TypeAdapter<std::array<T, N>> {
+        static constexpr bool hasQueryArrayEncoding = true;
+
         template <typename Out>
         static void write(const std::array<T, N>& v, Out& out) { for (const auto& e : v) { TypeAdapter<T>::write(e, out); } }
 

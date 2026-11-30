@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <vector>
@@ -23,18 +24,21 @@ namespace akkaradb {
         int makeIndexBound(IndexOp, const T&) { return 0; }
         template <typename... T> int makeIndexUnion(T...) { return 0; }
 
-        template <typename Row, typename Predicate>
+        template <typename Row, bool ReuseDecoded = false, typename Predicate>
         auto makeIndexedAotPredicate(Predicate predicate, bool) {
             (void)predicate(IndexProbe{});
             (void)predicate(Row{});
             return predicate;
         }
 
-        template <typename Row, typename Predicate>
+        template <typename Row, bool ReuseDecoded = false, typename Predicate>
         auto makeAotPredicate(Predicate predicate) {
             (void)predicate(Row{});
             return predicate;
         }
+
+        template <typename Row, typename Function>
+        auto makeAotSelector(Function function) { return function; }
 
         template <typename Row, typename Getter>
         struct Field {
@@ -43,12 +47,14 @@ namespace akkaradb {
 
             decltype(auto) get() const { return accessor(row); }
             std::string_view stringView() const { return get(); }
+            std::string_view slice(size_t pos = 0, size_t count = std::string_view::npos) const { return stringView().substr(pos, count); }
+            decltype(auto) range() const { return get(); }
             auto size() const { return get().size(); }
             bool empty() const { return get().empty(); }
             bool has_value() const { return get().has_value(); }
         };
 
-        template <unsigned Index, typename Row, typename Getter>
+        template <unsigned Index, unsigned... Rest, typename Row, typename Getter>
         auto makeAotField(const Row& row, Getter get) { return Field<Row, Getter>{row, get}; }
     }
 
@@ -66,6 +72,8 @@ namespace akkaradb {
 
             template <typename Predicate>
             QueryView where(Predicate&& predicate) const { const Row row{}; (void)predicate(row); return {}; }
+            template <typename Function>
+            auto select(Function&& function) const { const Row row{}; return function(row); }
         };
 
         QueryView query() const { return {}; }
@@ -164,6 +172,16 @@ struct HiddenInteger {
     operator int() const { ++globalState; return 1; }
 };
 struct CustomTarget { int value; };
+struct NestedContractRow {
+    struct Contact { std::string city; };
+    Contact contact;
+    std::vector<int> scores;
+    std::array<int, 2> fixed;
+};
+enum class ObservedEnum { a, b };
+inline bool operator==(ObservedEnum, ObservedEnum) { ++globalState; return true; }
+inline ObservedEnum operator+(ObservedEnum lhs, ObservedEnum) { ++globalState; return lhs; }
+struct EnumRow { std::vector<ObservedEnum> values; };
 template <>
 struct akkaradb::Ref<CustomTarget> {
     int id() const { return ++globalState; }
@@ -188,7 +206,7 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
     table.query([&](const ContractRow& row) { return row.id == ++touched; });
 #elif CONTRACT_CASE == 3
     table.query().where([](auto row) {
-        auto id = row.id;
+        const auto id = row.id;
         return id == 1;
     });
 #elif CONTRACT_CASE == 4
@@ -313,5 +331,51 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
     table.query([link = akkaradb::Ref<CustomTarget>{}](const ContractRow& row) { return row.age == link.id(); });
 #elif CONTRACT_CASE == 42
     table.query([capture = CaptureMove{}](const ContractRow& row) { return capture.value == row.age; });
+#elif CONTRACT_CASE == 43
+    akkaradb::PackedTable<NestedContractRow> nested;
+    nested.query([](const NestedContractRow& row) {
+        return row.contact.city.substr(1).starts_with("a") && row.fixed[0] == 0 &&
+            std::ranges::any_of(row.scores | std::views::drop(1) | std::views::filter([](int score) { return score > 0; }) |
+                std::views::transform([](int score) { return score * 2; }) | std::views::take(3),
+                [](int score) { return score > 90; });
+    });
+    nested.query([](const NestedContractRow& row) {
+        return std::ranges::any_of(row.scores, [](const int& score) { return score > 90; });
+    });
+#elif CONTRACT_CASE == 44
+    table.query([](const ContractRow& row) { return std::ranges::find(row.scores, 20) != row.scores.end(); });
+#elif CONTRACT_CASE == 45
+    table.query([](const ContractRow& row) { return row.label.compare("a") == 4; });
+#elif CONTRACT_CASE == 46
+    table.query([](const ContractRow& row) {
+        const auto [id, age] = std::pair{row.id, row.age};
+        if (id < 0) { return false; }
+        return age > 4;
+    });
+    (void)table.query().select([](const ContractRow& row) { return std::pair{row.id, row.label}; });
+#elif CONTRACT_CASE == 47
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
+        return std::ranges::find(row.values, ObservedEnum::a) != row.values.end();
+    });
+#elif CONTRACT_CASE == 48
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
+        return static_cast<int>(std::accumulate(row.values.data(), row.values.data() + row.values.size(),
+            ObservedEnum::a)) == 0;
+    });
+#elif CONTRACT_CASE == 49
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
+        return static_cast<int>(std::reduce(row.values.data(), row.values.data() + row.values.size(),
+            ObservedEnum::a)) == 0;
+    });
+#elif CONTRACT_CASE == 50
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
+        return static_cast<int>(std::accumulate(row.values.data(), row.values.data() + row.values.size(),
+            ObservedEnum::a, [](ObservedEnum, ObservedEnum item) { return item; })) == 0;
+    });
+#elif CONTRACT_CASE == 51
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
+        return static_cast<int>(std::accumulate(row.values.data(), row.values.data() + row.values.size(),
+            ObservedEnum::a, std::plus<>{})) == 0;
+    });
 #endif
 }

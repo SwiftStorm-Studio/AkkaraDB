@@ -44,6 +44,8 @@ struct akkaradb::binpack::TypeAdapter<Payload> {
 
 template <>
 struct akkaradb::binpack::TypeAdapter<std::vector<uint16_t>> {
+    static inline size_t reads = 0;
+
     template <typename Out>
     static void write(const std::vector<uint16_t>& values, Out& out) {
         TypeAdapter<uint8_t>::write(static_cast<uint8_t>(values.size()), out);
@@ -51,6 +53,7 @@ struct akkaradb::binpack::TypeAdapter<std::vector<uint16_t>> {
     }
 
     static std::vector<uint16_t> read(std::span<const uint8_t>& bytes) {
+        ++reads;
         const auto size = TypeAdapter<uint8_t>::read(bytes);
         std::vector<uint16_t> result;
         for (size_t i = 0; i < size; ++i) { result.push_back(TypeAdapter<uint16_t>::read(bytes)); }
@@ -73,6 +76,16 @@ struct akkaradb::binpack::TypeAdapter<std::optional<uint16_t>> {
     }
 
     static size_t estimateSize(const std::optional<uint16_t>&) { return 2; }
+};
+
+struct CustomAddress { std::string city; };
+
+template <>
+struct akkaradb::binpack::TypeAdapter<CustomAddress> {
+    template <typename Out>
+    static void write(const CustomAddress& value, Out& out) { TypeAdapter<std::string>::write(value.city, out); }
+    static CustomAddress read(std::span<const uint8_t>& bytes) { return {TypeAdapter<std::string>::read(bytes)}; }
+    static size_t estimateSize(const CustomAddress& value) { return TypeAdapter<std::string>::estimateSize(value.city); }
 };
 
 namespace {
@@ -633,12 +646,115 @@ namespace {
         table.put({1, {1, 2}, 0});
         table.put({2, {1, 2}, {}});
         table.put({3, {}, 0});
-        const auto query = table.query([](const Row& row) { return row.values.size() == 2 && row.level.has_value(); });
+        const auto query = table.query([](const Row& row) {
+            return row.values.size() == 2 && row.values[1] == 2 && row.level.has_value() &&
+                std::ranges::any_of(row.values, [](uint16_t value) { return value > 1; });
+        });
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(query.explain().find("predicate=aot_raw") != std::string::npos);
 #endif
         const auto hit = query.first();
         AKK_TEST_CHECK(hit && hit->id == 1 && query.count() == 1);
+
+        const auto mixed = table.query([](const Row& row) noexcept { return row.id > 0; })
+            .where([](const Row& row) { return row.values.size() == 2; });
+        using Adapter = akkaradb::binpack::TypeAdapter<std::vector<uint16_t>>;
+        Adapter::reads = 0;
+        AKK_TEST_CHECK(mixed.count() == 2 && Adapter::reads == 3);
+
+        struct AddressRow { uint64_t id; CustomAddress address; };
+        auto addresses = db->table<&AddressRow::id>("query_custom_nested");
+        addresses.put({1, {"Kyoto"}});
+        addresses.put({2, {"Tokyo"}});
+        const auto customNested = addresses.query([](const AddressRow& row) { return row.address.city.starts_with("T"); });
+        AKK_TEST_CHECK(customNested.count() == 1 && customNested.first()->id == 2);
+    }
+
+    enum class Rating : int16_t { low = -3, high = 8 };
+    struct Location { std::string town; Payload extra; };
+    struct Profile { Location location; bool enabled; };
+    struct RangeRow {
+        uint64_t id;
+        Profile profile;
+        std::vector<int> values;
+        std::array<unsigned, 3> fixed;
+        std::vector<Rating> ratings;
+    };
+
+    void checkStageTwoEvaluation() {
+        using akkaradb::query::detail::BinPackRangeView;
+        static_assert(std::ranges::view<BinPackRangeView<int>> && std::ranges::random_access_range<BinPackRangeView<int>>);
+        static_assert(std::ranges::sized_range<BinPackRangeView<int>> && std::ranges::common_range<BinPackRangeView<int>>);
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&RangeRow::id>("query_lazy_collection");
+        const std::array rows{
+            RangeRow{1, {{std::string{"a\0bc", 4}, {1}}, true}, {-4, 7, 3, 20}, {0, 5, 6}, {Rating::low, Rating::high}},
+            RangeRow{2, {{"abc", {2}}, true}, {}, {0, 5, 6}, {}},
+            RangeRow{3, {{std::string{"a\0bc", 4}, {3}}, false}, {8, 9}, {0, 5, 6}, {Rating::high}},
+            RangeRow{4, {{"alpha", {4}}, true}, {-1, 3}, {0, 5, 6}, {Rating::low}},
+        };
+        for (const auto& row : rows) { table.put(row); }
+        // Character-count overloads use an explicit string_view to compare embedded NULs.
+        const auto matches = [](const RangeRow& row) {
+            return row.profile.enabled && row.profile.location.town.substr(1, 2) == std::string_view{"\0b", 2} &&
+                !row.values.empty() && row.values[1] == 7 && row.fixed[1] == 5 &&
+                std::ranges::any_of(row.values | std::views::drop(1) | std::views::filter([](int value) { return value > 0; }) |
+                    std::views::transform([](int value) { return value * 2; }) | std::views::take(2),
+                    [](int value) { return value >= 14; }) &&
+                std::ranges::all_of(row.ratings | std::views::reverse | std::views::take(1),
+                    [](Rating rating) { return rating == Rating::high; });
+        };
+        const auto query = table.query([](const RangeRow& row) {
+            return row.profile.enabled && row.profile.location.town.substr(1, 2).compare(0, 2, "\0b", 2) == 0 &&
+                !row.values.empty() && row.values[1] == 7 && row.fixed[1] == 5 &&
+                std::ranges::any_of(row.values | std::views::drop(1) | std::views::filter([](int value) { return value > 0; }) |
+                    std::views::transform([](int value) { return value * 2; }) | std::views::take(2),
+                    [](int value) { return value >= 14; }) &&
+                std::ranges::all_of(row.ratings | std::views::reverse | std::views::take(1),
+                    [](Rating rating) { return rating == Rating::high; });
+        }).where([](const RangeRow& row) {
+            return row.profile.location.town != "unrelated" && row.profile.location.town > "a";
+        });
+        const auto expected = static_cast<size_t>(std::ranges::count_if(rows, matches));
+        Payload::reads = 0;
+        AKK_TEST_CHECK(expected == 1 && query.count() == expected);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(query.explain().find("predicate=aot_raw") != std::string::npos);
+        AKK_TEST_CHECK(Payload::reads == 0);
+#endif
+        AKK_TEST_CHECK(query.first()->id == 1);
+
+        const auto materialized = table.query([](const RangeRow& row) {
+            return std::ranges::any_of(row.values, [](const int& value) { return value == 20; });
+        });
+        AKK_TEST_CHECK(materialized.count() == 1);
+        const auto found = table.query([](const RangeRow& row) {
+            return std::ranges::find(row.values, 20) != row.values.cend();
+        });
+        AKK_TEST_CHECK(found.count() == 1 && found.first()->id == 1);
+        const auto shortCircuit = table.query([](const RangeRow& row) {
+            return std::ranges::any_of(row.values, [](int value) {
+                return value == 7 || (value == 20 ? throw 20 : false);
+            });
+        });
+        AKK_TEST_CHECK(shortCircuit.count() == 1);
+        const auto badSlice = table.query([](const RangeRow& row) {
+            return row.profile.location.town.substr(100).starts_with("a");
+        });
+        bool threw = false;
+        try { (void)badSlice.count(); }
+        catch (const std::out_of_range&) { threw = true; }
+        AKK_TEST_CHECK(threw);
+
+        auto bytes = akkaradb::binpack::BinPack::encode(rows.front());
+        const akkaradb::query::detail::RawRecord<RangeRow> raw{bytes};
+        const auto numbers = akkaradb::query::detail::LazyField<2, RangeRow>{raw}.range();
+        AKK_TEST_CHECK(numbers.size() == 4 && numbers[0] == -4 && numbers[3] == 20);
+        bytes[static_cast<size_t>(raw.fieldBytes<2>().data() - bytes.data())] = 8;
+        threw = false;
+        try { (void)akkaradb::query::detail::LazyField<2, RangeRow>{raw}.range(); }
+        catch (const std::runtime_error&) { threw = true; }
+        AKK_TEST_CHECK(threw);
     }
 
     void checkMalformedRawField() {
@@ -653,6 +769,169 @@ namespace {
     }
 }
 
+namespace {
+    namespace overloadRegression {
+        bool positive(long value) { return value > 0; }
+        [[maybe_unused]] bool positive(int&&) { return false; }
+        [[maybe_unused]] bool operator==(std::string_view, const char*) { return false; }
+
+        void check() {
+            struct Row { uint64_t id; std::vector<int> scores; std::string name; };
+            auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+            auto table = database->table<&Row::id>("query_overload_resolution");
+            table.indexed<&Row::name>();
+            table.put({1, {7}, "yes"});
+            table.put({2, {-7}, "no"});
+            const auto element = table.query([](const Row& row) { return positive(row.scores[0]); });
+            const auto string = table.query([](const Row& row) { return row.name == "yes"; });
+            bool enabled = true;
+            const auto scanned = table.query([&enabled](const Row& row) { return enabled && row.name == "yes"; });
+            AKK_TEST_CHECK(element.count() == 1 && element.first()->id == 1);
+            AKK_TEST_CHECK(string.count() == 1 && string.first()->id == 1);
+            AKK_TEST_CHECK(scanned.count() == 1 && scanned.first()->id == 1);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+            AKK_TEST_CHECK(element.explain().find("predicate=aot_raw") != std::string::npos);
+            AKK_TEST_CHECK(string.explain().starts_with("access=secondary_index"));
+            AKK_TEST_CHECK(scanned.explain().starts_with("access=table_scan"));
+#endif
+            enabled = false;
+            AKK_TEST_CHECK(scanned.count() == 0);
+        }
+    }
+
+    void checkImmutableOrdering() {
+        struct Row { uint64_t id; int score; akkaradb::Immutable<int> tag; };
+        auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = database->table<&Row::id>("query_immutable_ordering");
+        table.put({1, 2, akkaradb::Immutable<int>{10}});
+        table.put({2, 1, akkaradb::Immutable<int>{20}});
+        table.put({3, 1, akkaradb::Immutable<int>{30}});
+        const auto score = [](const Row& row) { return row.score; };
+        const auto ordered = table.query().orderBy(score).toVector();
+        AKK_TEST_CHECK(ordered.size() == 3);
+        AKK_TEST_CHECK(ordered[0].id == 2 && ordered[1].id == 3 && ordered[2].id == 1);
+        AKK_TEST_CHECK(ordered[0].tag.sealed() && ordered[0].tag.get() == 20);
+        const auto first = table.query().topK(1, score).rowBufferBudget(1).first();
+        AKK_TEST_CHECK(first && first->id == 2 && first->tag.sealed() && first->tag.get() == 20);
+    }
+
+    template <std::integral T>
+    constexpr T twice(T value) { return value * 2; }
+
+    struct ScoreThreshold {
+        int minimum;
+        template <typename T>
+        bool operator()(T value) const {
+            if constexpr (std::is_integral_v<T>) {
+                const auto doubled = twice(value);
+                return doubled >= minimum;
+            }
+            else { return false; }
+        }
+    };
+
+    void checkExtendedPredicatesAndRelationalQuery() {
+        static_assert(!akkaradb::query::detail::ownsQueryValue<std::optional<std::string_view>>);
+        static_assert(!akkaradb::query::detail::ownsQueryValue<std::string::const_iterator>);
+        auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = database->table<&LibraryRecord::id>("query_pipeline");
+        table.put({1, "alpha", {1, 2}, 3, 0., {1}});
+        table.put({2, "beta", {8, 2}, 7, 0., {2}});
+        table.put({3, "gamma", {9, 4}, 7, 0., {3}});
+        table.put({4, "delta", {}, 1, 0., {4}});
+
+        const auto eligible = table.query([](const LibraryRecord& row) {
+            const auto [level, length] = std::pair{row.level.value_or(0), row.scores.size()};
+            if (length < 2) { return false; }
+            return level >= 7 && std::ranges::any_of(row.scores, ScoreThreshold{16});
+        });
+        AKK_TEST_CHECK(eligible.count() == 2 && eligible.offset(1).first()->id == 3);
+        AKK_TEST_CHECK(eligible.limit(1).offset(1).count() == 0 && eligible.erase().offset(1).count() == 1);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(eligible.explain().find("predicate=aot_raw") != std::string::npos);
+#endif
+#if defined(__cpp_lib_ranges_enumerate)
+        const auto enumerated = table.query([](const LibraryRecord& row) {
+            return std::ranges::any_of(row.scores | std::views::enumerate, [](const auto& item) {
+                return std::get<0>(item) == 0 && std::get<1>(item) > 5;
+            });
+        });
+        AKK_TEST_CHECK(enumerated.count() == 2);
+#endif
+#if defined(__cpp_lib_ranges_fold)
+        const auto folded = table.query([](const LibraryRecord& row) {
+            return std::ranges::fold_left(row.scores, 0, [](int total, int value) { return total + value; }) > 5;
+        });
+        AKK_TEST_CHECK(folded.count() == 2);
+#endif
+
+        Payload::reads = 0;
+        const auto projected = table.query().select([](const LibraryRecord& row) { return std::pair{row.id, row.name}; });
+        const auto first = projected.first();
+        AKK_TEST_CHECK(first && first->first == 1 && first->second == "alpha");
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 0);
+#endif
+        AKK_TEST_CHECK(projected.limit(0).count() == 0 && !projected.limit(0).any());
+        AKK_TEST_CHECK(projected.offset(1).limit(1).first()->second == "beta");
+
+        const auto values = table.query().select([](const LibraryRecord& row) { return row.level.value_or(0); });
+        AKK_TEST_CHECK(values.sum() == 18 && values.average() == 4.5L && values.min() == 1 && values.max() == 7);
+        const auto aggregate = eligible.erase().sum([](const LibraryRecord& row) { return row.level.value_or(0); });
+        AKK_TEST_CHECK(aggregate == 14);
+        AKK_TEST_CHECK(!values.limit(0).average() && !values.limit(0).min());
+        AKK_TEST_CHECK(values.reduce(0, [](int total, int value) { return total + value; }) == 18);
+        const auto unique = values.distinct().toVector();
+        AKK_TEST_CHECK((unique == std::vector{3, 7, 1}));
+
+        const auto ordered = table.query().orderBy([](const LibraryRecord& row) { return row.level.value_or(0); }, std::greater<>{})
+            .thenBy([](const LibraryRecord& row) { return row.id; }, std::greater<>{})
+            .offset(1).limit(2).rowBufferBudget(3).toVector();
+        AKK_TEST_CHECK(ordered.size() == 2 && ordered[0].id == 2 && ordered[1].id == 1);
+        const auto top = table.query().topK(2, [](const LibraryRecord& row) { return row.level.value_or(0); },
+            std::greater<>{}).toVector();
+        AKK_TEST_CHECK(top.size() == 2 && top[0].id == 2 && top[1].id == 3);
+        const auto grouped = projected.groupBy([](const auto& item) { return item.first % 2; }).toVector();
+        AKK_TEST_CHECK(grouped.size() == 2 && grouped[0].first == 1 && grouped[0].second[1].second == "gamma");
+        const auto counts = values.groupReduce([](int value) { return value > 3; }, size_t{0},
+            [](size_t& count, int) { ++count; }).toVector();
+        AKK_TEST_CHECK(counts.size() == 2 && counts[0] == std::pair(false, size_t{2}) && counts[1] == std::pair(true, size_t{2}));
+        bool exhausted = false;
+        try { (void)values.orderBy(std::identity{}).rowBufferBudget(1).toVector(); }
+        catch (const std::length_error&) { exhausted = true; }
+        AKK_TEST_CHECK(exhausted);
+    }
+
+    void checkCostBasedIntersection() {
+        struct Row { uint64_t id; unsigned left; unsigned right; };
+        auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = database->table<&Row::id>("query_intersection");
+        table.indexed<&Row::left>().indexed<&Row::right>();
+        for (uint64_t id = 1; id <= 200; ++id) {
+            table.put({id, id % 4 == 0 ? 1U : 2U, id % 5 == 0 ? 1U : 2U});
+        }
+        table.analyzeQueryStatistics();
+        const auto query = table.query([](const Row& row) { return row.left == 1U && row.right == 1U; });
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(query.explain().starts_with("access=index_intersection"));
+#endif
+        const auto rows = query.toVector();
+        AKK_TEST_CHECK(rows.size() == 10 && query.erase().count() == 10);
+        for (size_t index = 0; index < rows.size(); ++index) { AKK_TEST_CHECK(rows[index].id == 20 * (index + 1)); }
+        table.put({201, 1, 1});
+        AKK_TEST_CHECK(query.count() == 11 && query.any());
+        const auto trace = query.explainAnalyze();
+        AKK_TEST_CHECK(trace.find("matched_rows=11") != std::string::npos);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(trace.find("actual_access=index_intersection") != std::string::npos &&
+            trace.find("actual_candidates=11") != std::string::npos);
+#endif
+        auto unindexed = database->table<&Row::id>("query_intersection");
+        unindexed.put({202, 1, 1});
+        AKK_TEST_CHECK(query.explain().starts_with("access=table_scan") && query.count() == 12);
+    }
+}
+
 int main() {
     checkQuery();
     checkStandardLibrary();
@@ -664,5 +943,10 @@ int main() {
     checkPredicateEffects();
     checkPartialOperations();
     checkCustomContainerAdapters();
+    checkStageTwoEvaluation();
+    overloadRegression::check();
+    checkImmutableOrdering();
+    checkExtendedPredicatesAndRelationalQuery();
+    checkCostBasedIntersection();
     checkMalformedRawField();
 }

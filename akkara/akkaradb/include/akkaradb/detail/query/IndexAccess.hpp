@@ -75,6 +75,7 @@ struct QueryKeySample {
     std::array<uint8_t, 8> prefix;
     size_t entries = 0;
     std::vector<std::vector<uint8_t>> keys;
+    double meanKeyBytes = 0;
 };
 
 struct QueryStatistics {
@@ -83,7 +84,7 @@ struct QueryStatistics {
     double meanRowBytes = 0;
 };
 
-enum class QueryAccessKind { table, primary, secondary, prefix, indexUnion };
+enum class QueryAccessKind { table, primary, secondary, prefix, indexUnion, indexIntersection };
 
 struct QueryAccess {
     QueryAccessKind kind = QueryAccessKind::table;
@@ -100,6 +101,10 @@ struct QueryAccess {
 
     [[nodiscard]] bool secondary() const {
         return kind == QueryAccessKind::secondary || kind == QueryAccessKind::prefix;
+    }
+
+    [[nodiscard]] bool combined() const {
+        return kind == QueryAccessKind::indexUnion || kind == QueryAccessKind::indexIntersection;
     }
 
     [[nodiscard]] bool empty() const { return !end.empty() && start >= end; }
@@ -213,7 +218,7 @@ void addQueryAccess(const query::detail::IndexUnion<Bounds...>& indexUnion, std:
             if (!count) { return std::nullopt; }
             candidates += *count;
         }
-        return candidates;
+        return std::min(candidates, static_cast<double>(stats.primary.entries));
     }
     const auto* sample = &stats.primary;
     if (access.secondary()) {
@@ -224,7 +229,7 @@ void addQueryAccess(const query::detail::IndexUnion<Bounds...>& indexUnion, std:
     if (sample->keys.empty()) { return 0; }
     const auto first = std::ranges::lower_bound(sample->keys, access.start);
     const auto last = access.end.empty() ? sample->keys.end() : std::ranges::lower_bound(sample->keys, access.end);
-    return static_cast<double>(last - first) * static_cast<double>(sample->entries) / static_cast<double>(sample->keys.size());
+    return std::max(1.0, static_cast<double>(last - first) * static_cast<double>(sample->entries) / static_cast<double>(sample->keys.size()));
 }
 
 public:
@@ -240,6 +245,7 @@ void analyzeQueryStatistics() {
     const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary) {
         QueryKeySample result{prefix, 0, {}};
         size_t stride = 1;
+        double keyBytes = 0;
         for (const auto& row : snapshot->scan(scratch, prefix, nextKeyPrefix(prefix))) {
             if (row.key.size() < prefix.size() ||
                 std::memcmp(row.key.data(), prefix.data(), prefix.size()) != 0) { break; }
@@ -250,10 +256,12 @@ void analyzeQueryStatistics() {
                 stride *= 2;
             }
             if (primary) { totalBytes += static_cast<double>(row.key.size()) + static_cast<double>(row.value.size()); }
+            keyBytes += static_cast<double>(row.key.size());
             ++result.entries;
             scratch.reset();
         }
         scratch.reset();
+        if (result.entries != 0) { result.meanKeyBytes = keyBytes / static_cast<double>(result.entries); }
         return result;
     };
     stats.primary = sample(pkPrefix_, true);

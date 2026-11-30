@@ -35,20 +35,40 @@ Supported field types include numeric types, `std::string`, and BinPack
 containers such as `std::vector`, `std::array`, `std::optional`, maps,
 pairs, and tuples of supported values. A selected string or vector is
 materialized using its BinPack adapter when the original value is needed.
-Direct `std::string` observers and matching search overloads can use checked
-BinPack byte views for the duration of the call. The rewriter also recognizes
-size and emptiness for fixed-width vectors and presence for fixed-width
-optionals. The shortcut requires the corresponding built-in BinPack
-layout. Custom adapters and other overloads use the normal field decode.
+Supported `std::string` observers and search overloads can use
+checked BinPack byte views. An immediate call such as
+`row.name.substr(1, 3).starts_with("ab")` can borrow the substring for the
+duration of the operation. `compare()` borrows only for comparisons
+against zero, where the sign of its result is sufficient. Comparisons written
+with operators use the original field type to preserve overload resolution.
+
+For a default BinPack `std::vector` or `std::array` of fixed-width arithmetic
+or enum elements, a subscript can decode one element when its result remains
+a value of the same type. This includes a scalar element read directly by a
+built-in arithmetic comparison. Calls that could resolve differently with
+a temporary use the original container. The rewriter
+can give `any_of`, `all_of`, `none_of`, `count`, and `count_if` a lazy
+range, including the supported standard view pipeline. It requires matching
+scalar value callbacks and the default algorithm projection. Numeric
+`ranges::find` also supports direct comparison with the end of the same
+field. Callbacks taking references, escaping iterators, variable-width
+elements, and custom container adapters use the normal field decode.
+
+Nested aggregate members can use the offset table for each level of the
+path. When an intermediate aggregate has a custom adapter, that subtree is
+decoded through the adapter. Rewritten predicates reuse an already decoded
+entity, including its reference bindings.
 Standard-library support does not
 add a storage codec. For example, `std::variant` can be a captured value,
 and an entity with a custom Variant codec can use decoded evaluation.
 
-A user-defined function, operator, or non-virtual const method can also be
-called if the plugin can verify its definition and transitive calls.
-Helpers can use return statements, read-only
-`if` branches, and initialized const locals. They can call other validated
-helpers or serve as a named callback for an algorithm.
+A user-defined function, function template, operator, or non-virtual const
+method can also be called if the plugin can verify its definition and
+transitive calls. This includes verified const function objects in known
+library callback positions. Helpers and inline lambdas can use multiple
+returns, initialized const locals, const structured bindings, and
+`if` or `if constexpr`. Multi-statement predicates can read raw fields.
+Bounds are still extracted from a single leading-guard return expression.
 
 ```cpp
 inline bool highScore(int score) {
@@ -65,11 +85,14 @@ A helper that takes the whole entity uses decoded evaluation. Recursive
 calls, virtual dispatch, and helpers whose definitions are unavailable
 are rejected during rewrite validation.
 
-The plugin requires a single return expression for inline predicates and
-inline callbacks. It rejects writes, mutable lambdas, volatile accesses,
+The plugin rejects writes, mutable lambdas, volatile accesses,
 atomic operations, I/O, `const_cast`, and unverified calls, conversions,
 and destructors. Supported standard-library calls also require known
-element operations, allocators, comparators, and callbacks. Generic lambda
+element operations, allocators, comparators, and callbacks. Standard
+operations that can implicitly compare enum values or sum them via
+`std::accumulate` or `std::reduce` are rejected. An explicit operation in a
+checked callback lets the plugin verify the resolved operator. Standard-library algorithms and
+views are available when the configured library supplies them. Generic lambda
 validation examines instantiated bodies. Named predicates passed directly
 to `query()` or `where()` execute as ordinary decoded C++ predicates.
 Capture initialization for an inline query follows normal C++ rules when
@@ -85,10 +108,16 @@ need the original entity run against decoded rows, including predicates that
 capture the row in a nested lambda. Eligible predicates with reference
 captures can use raw reads and keep ordinary C++ borrowing semantics. The
 rewriter omits index bounds for those predicates. Generic entry predicates
-and nested entity field access currently use the decoded path. The plugin
+currently use the decoded path. The plugin
 is optional, and typed predicate chains work with and without it.
 The runtime also uses decoded evaluation when the entity adapter lacks
 BinPack aggregate offsets. Use `explain()` to check the execution mode.
+
+Inline selectors for `select()`, `sum()`, `average()`, `min()`, and `max()`
+on a table query can use Raw field access. Projection outputs own their
+values. For example, `query().select([](const Row& row) { return
+std::pair{row.id, row.name}; }).limit(10).toVector()` materializes only the
+requested pairs.
 
 ## Automatic indexes
 
@@ -100,6 +129,8 @@ expression stay in the predicate. Signedness-changing comparisons that
 lose the field's ordering keep a scan. Later bounds can narrow candidates
 only when all earlier conditions are proven guards. The planner combines bounds
 on the same index and can union indexed equality alternatives from `||`.
+When sampled costs favor it, it can intersect two ordered, covered secondary
+equality streams from leading conjunctions.
 The original predicate still evaluates each candidate, including the
 remaining conditions. Use `explain()` to see the access path, predicate
 mode, selected bounds, snapshot mode, and available cost estimates.

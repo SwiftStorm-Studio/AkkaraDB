@@ -4591,17 +4591,28 @@ most once even when several filters use the entity. Iteration, `first()`, and
 scan and predicate evaluation path without opening a scan.
 
 The optional Clang plugin validates inline predicates and lowers supported
-top-level fields to lazy, typed BinPack reads. The generated C++ retains the
+fields and nested aggregate paths to lazy, typed BinPack reads. The generated C++ retains the
 original operators, capture initialization, and recognized standard-library
 calls, including read-only string, numeric, container, and range operations.
-Raw predicates share a typed field cache for the current candidate. A full
-decode uses the entity adapter and performs reference binding and immutable
-field setup. For recognized operations on direct string fields, the rewriter
-can use a checked view of the encoded bytes during the operation. The size and
-emptiness of fixed-width vectors and presence of fixed-width optionals can
-also be read directly with the built-in BinPack layouts. Custom container
-adapters use their normal field decode. Other accepted predicates execute
-against the decoded entity with their original callable and C++ types.
+Raw predicates share a typed field cache and lazily opened nested aggregate
+offset tables for the current candidate. A full decode uses the entity
+adapter and performs reference binding and immutable field setup. Later
+rewritten predicates can use that decoded entity.
+
+Fixed-width scalars are checked against their encoded width and read using
+BinPack's scalar adapters. Supported string observers and immediately observed
+substrings can borrow checked byte ranges. Operator comparisons use the
+original string type to preserve overload resolution. Native vector and array
+layouts can supply subscripts that preserve overload resolution and random-access
+ranges of fixed-width arithmetic and enum elements. Selected standard
+algorithms consume these ranges directly, including pipelines with
+`filter`, `transform`, `take`, `drop`, and `reverse`. The rewriter
+requires a matching scalar value parameter for each callback. A numeric
+`find()` can use a lazy range when its iterator is compared directly to the
+end of the same field. Other iterator uses keep the original container.
+Variable-width elements, custom container adapters, and reference-sensitive
+operations materialize the field through its adapter. A nested aggregate
+without the built-in offset layout materializes that subtree.
 Inline predicates are validated through their resolved calls and callbacks.
 The validator checks standard-library element types and policies, verifies
 visible helper bodies, and reports unverified operations at their source
@@ -4622,16 +4633,22 @@ earlier term keep that evaluation order. The full predicate evaluates every
 candidate.
 
 Call `table.analyzeQueryStatistics()` to collect key samples, row and index
-entry counts, and mean encoded row size at a local read cut. Run it between
+entry counts, and mean encoded row and key sizes at a local read cut. Run it between
 operations on that table handle. The samples belong to that handle and can
 be refreshed explicitly as the data distribution changes. They influence
-cost only. The planner uses fixed priorities when the needed samples are
+cost only. The estimated cost includes scan work, random row reads, sorting,
+and the requested row goal. The planner can merge-intersect two covered
+secondary equality streams ordered by primary key. It estimates their overlap
+from their sampled selectivities and still evaluates the entire predicate on
+each result. The planner uses fixed priorities when the needed samples are
 unavailable. `explain()` includes the execution mode, plan selection reason,
 estimates when available, selected index and encoded bounds, and snapshot
 mode. Snapshot availability and candidate-buffer usage are checked during
-execution.
+execution. `explainAnalyze()` executes the filters and reports the actual
+access path, candidates, emitted matches, encoded candidate bytes, elapsed
+time, and any runtime snapshot or key-buffer fallback.
 
-Automatic secondary and prefix access and multi-index union use a common
+Automatic secondary and prefix access, multi-index union, and intersection use a common
 local read snapshot for candidate and row reads. Registering an eligible
 secondary index checks coverage of existing table rows when needed. Missing
 coverage, incompatible writer registrations, an in-progress packed-table
@@ -4650,10 +4667,30 @@ on a view to adjust it. Exceeding the budget falls back to the table range
 at the same read cut. Automatic secondary selection currently requires a
 standalone engine with global sequence allocation.
 
-The current relational interface operates on one table. JOIN, projection,
-aggregation operators, and distributed query planning remain future work.
-Separate-index intersection, batched snapshot lookup, covering reads,
-streaming container evaluation, and per-execution analysis are pending.
+Single-table pipelines can select owning C++ values with `select()`.
+Supported inline selectors, including the selectors passed to `sum()`,
+`min()`, `max()`, and `average()`, can use the same raw field readers as
+predicates. Named selectors and builds without the plugin evaluate decoded
+entities. Projection, reduction, distinct, and downstream limits consume a
+single traversal. A limit can propagate a row goal through a one-to-one
+projection. Unfiltered and typed or erased predicate chains use the same
+operators.
+
+`orderBy()` and `thenBy()` evaluate keys once in source order and preserve
+source order among equal keys. Sorting keeps each row's persisted immutable
+fields intact. An ordered limit or `topK()` bounds retained
+rows to the requested offset plus limit. Comparators must define a strict
+weak ordering. `groupBy()` emits groups in first-seen key order and preserves
+each group's row order. `groupReduce()` retains one accumulator per group.
+Ordering, grouping, and distinct support row or key count budgets. Raw
+projection uses owning outputs, and user-defined output types must manage
+the lifetime of their members. A query with no matches returns zero for
+`count()` and numeric `sum()`, and an empty optional for `min()`, `max()`,
+and `average()`. Integral sums throw on overflow.
+
+JOIN, distributed query planning, compound and collection indexes, batched
+snapshot lookup, covering reads, and variable-width collection streaming
+remain future work.
 
 Relational operators can consume typed, filtered row sources. A multi-table
 execution must obtain one read cut for all inputs before choosing an index
@@ -4668,11 +4705,13 @@ MemTable workload. Its arguments are row count, sample count, payload bytes,
 and minimum score (0–99). It compares decoded, typed and erased Raw, cached
 and uncached field reads, string materialization and byte-view operations,
 primary and secondary lookups, ordered unions, and cost-based planning.
-The executable checks each path's plan and expected match count before
+The benchmark also compares materialized and lazy collection pipelines and
+decoded and raw nested-field access. The executable checks each path's plan and expected match count before
 timing. The named decoded baseline stays decoded in a rewrite build, and
 the inline comparison case identifies its actual mode. Separate stderr
 rows report construction, planning with explanation formatting, direct
-scalar predicate evaluation, and filtering with result collection. These
+scalar predicate evaluation, filtering with result collection, streaming
+aggregation, grouping, and Top-K. These
 measurements cover distinct workloads and cannot be added as a breakdown
 of execution time.
 Build the `akkaradb_aot_query_benchmark` target and run it with
