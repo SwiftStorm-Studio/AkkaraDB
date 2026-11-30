@@ -11,6 +11,7 @@
 
 #include "akkaradb/AkkaraDB.hpp"
 
+#include <array>
 #include <cmath>
 #include <future>
 #include <latch>
@@ -39,6 +40,39 @@ struct akkaradb::binpack::TypeAdapter<Payload> {
     }
 
     static size_t estimateSize(const Payload&) { return sizeof(uint32_t); }
+};
+
+template <>
+struct akkaradb::binpack::TypeAdapter<std::vector<uint16_t>> {
+    template <typename Out>
+    static void write(const std::vector<uint16_t>& values, Out& out) {
+        TypeAdapter<uint8_t>::write(static_cast<uint8_t>(values.size()), out);
+        for (const auto value : values) { TypeAdapter<uint16_t>::write(value, out); }
+    }
+
+    static std::vector<uint16_t> read(std::span<const uint8_t>& bytes) {
+        const auto size = TypeAdapter<uint8_t>::read(bytes);
+        std::vector<uint16_t> result;
+        for (size_t i = 0; i < size; ++i) { result.push_back(TypeAdapter<uint16_t>::read(bytes)); }
+        return result;
+    }
+
+    static size_t estimateSize(const std::vector<uint16_t>& values) { return 1 + 2 * values.size(); }
+};
+
+template <>
+struct akkaradb::binpack::TypeAdapter<std::optional<uint16_t>> {
+    template <typename Out>
+    static void write(const std::optional<uint16_t>& value, Out& out) {
+        TypeAdapter<uint16_t>::write(value.value_or(UINT16_MAX), out);
+    }
+
+    static std::optional<uint16_t> read(std::span<const uint8_t>& bytes) {
+        const auto value = TypeAdapter<uint16_t>::read(bytes);
+        return value == UINT16_MAX ? std::nullopt : std::optional{value};
+    }
+
+    static size_t estimateSize(const std::optional<uint16_t>&) { return 2; }
 };
 
 namespace {
@@ -123,6 +157,24 @@ namespace {
     }
 
     bool isHighScore(int score) { return std::clamp(score, 0, 100) >= 90; }
+
+    [[maybe_unused]] int scoreOverload(int&) { return -1; }
+    int scoreOverload(const int& score) { return score; }
+
+    struct ScoreFloor {
+        int value;
+        bool operator<=(int score) const { return value <= score; }
+    };
+
+    struct ObservedCapture {
+        int& transfers;
+        uint64_t id;
+
+        explicit ObservedCapture(int& count) : transfers{count}, id{2} {}
+        ObservedCapture(ObservedCapture&& other) noexcept : transfers{other.transfers}, id{other.id} { ++transfers; }
+    };
+
+    constexpr uint64_t chooseQueryId() { return std::is_constant_evaluated() ? 1 : 2; }
 
     void checkStandardLibrary() {
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
@@ -359,9 +411,11 @@ namespace {
         auto table = db->table<&Record::id>("query_differential");
         table.indexed<&Record::age>().prefixIndexed<&Record::name>();
         std::mt19937 random{0xA077U};
+        std::vector<Record> records;
         for (uint64_t id = 1; id <= 128; ++id) {
-            table.put({id, static_cast<unsigned>(random() % 37), id % 2 != 0,
+            records.push_back({id, static_cast<unsigned>(random() % 37), id % 2 != 0,
                 id % 3 == 0 ? std::string{"a\0b", 3} : "b", {1}});
+            table.put(records.back());
         }
         for (unsigned i = 0; i < 48; ++i) {
             const auto low = static_cast<unsigned>(random() % 37);
@@ -378,9 +432,14 @@ namespace {
             const auto baseline = table.query(reference).limit(limit).toVector();
             const auto raw = optimized.toVector();
             const auto erased = optimized.erase().toVector();
-            AKK_TEST_CHECK(raw.size() == baseline.size() && erased.size() == baseline.size());
-            for (size_t j = 0; j < baseline.size(); ++j) {
-                AKK_TEST_CHECK(raw[j].id == baseline[j].id && erased[j].id == baseline[j].id);
+            std::vector<uint64_t> expected;
+            for (const auto& row : records) {
+                if (expected.size() == limit) { break; }
+                if (reference(row)) { expected.push_back(row.id); }
+            }
+            AKK_TEST_CHECK(raw.size() == expected.size() && erased.size() == expected.size() && baseline.size() == expected.size());
+            for (size_t j = 0; j < expected.size(); ++j) {
+                AKK_TEST_CHECK(raw[j].id == expected[j] && erased[j].id == expected[j] && baseline[j].id == expected[j]);
             }
         }
 
@@ -402,10 +461,98 @@ namespace {
         AKK_TEST_CHECK(byReference.count() == 128 && byReference.explain().starts_with("access=table_scan"));
     }
 
+    void checkPredicateEffects() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&LibraryRecord::id>("query_effects");
+        const std::array records{
+            LibraryRecord{1, "", {}, {}, -0., {1}},
+            LibraryRecord{2, std::string{"a\0b", 3}, {2, 4}, 4, 2., {2}},
+            LibraryRecord{3, "a", {7}, {}, 3., {3}},
+        };
+        for (const auto& row : records) { table.put(row); }
+
+        const auto reference = [](const LibraryRecord& row) {
+            return row.level.has_value() && ScoreFloor{4} <= scoreOverload(row.level.value()) &&
+                std::ranges::any_of(row.scores, [](const auto& value) { return value >= 4; });
+        };
+        const auto typed = table.query([](const LibraryRecord& row) {
+            return row.level.has_value() && ScoreFloor{4} <= scoreOverload(row.level.value()) &&
+                std::ranges::any_of(row.scores, [](const auto& value) { return value >= 4; });
+        });
+        const auto generic = table.query([](const auto& row) {
+            return row.level.has_value() && ScoreFloor{4} <= scoreOverload(row.level.value()) &&
+                std::ranges::any_of(row.scores, [](const auto& value) { return value >= 4; });
+        });
+        const auto nested = table.query([](const LibraryRecord& row) {
+            return row.level.has_value() && std::ranges::any_of(row.scores, [&row](int value) {
+                return ScoreFloor{scoreOverload(row.level.value())} <= value;
+            });
+        });
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(typed.explain().find("predicate=aot_raw") != std::string::npos);
+        AKK_TEST_CHECK(generic.explain().find("predicate=aot_decoded") != std::string::npos);
+        AKK_TEST_CHECK(nested.explain().find("predicate=aot_decoded") != std::string::npos);
+#endif
+        const auto checkIds = [&](const auto& query) {
+            const auto hits = query.toVector();
+            size_t next = 0;
+            for (const auto& row : records) {
+                if (!reference(row)) { continue; }
+                AKK_TEST_CHECK(next < hits.size() && hits[next].id == row.id);
+                ++next;
+            }
+            AKK_TEST_CHECK(next == hits.size());
+        };
+        checkIds(table.query(reference));
+        checkIds(typed);
+        checkIds(typed.erase());
+        checkIds(generic);
+        checkIds(nested);
+
+        const auto lateGuard = table.query([](const LibraryRecord& row) { return row.level.value() >= 4; })
+            .where([](const LibraryRecord& row) { return row.id == 2; });
+        const auto earlyGuard = table.query([](const LibraryRecord& row) { return row.id == 2; })
+            .where([](const LibraryRecord& row) { return row.level.value() >= 4; });
+        AKK_TEST_CHECK(lateGuard.explain().starts_with("access=table_scan"));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(earlyGuard.explain().starts_with("access=primary_key_lookup"));
+#endif
+        AKK_TEST_CHECK(earlyGuard.count() == 1 && earlyGuard.erase().count() == 1);
+        const auto runtimeCall = table.query([](const LibraryRecord& row) { return row.id == chooseQueryId(); });
+        AKK_TEST_CHECK(runtimeCall.explain().starts_with("access=table_scan"));
+        AKK_TEST_CHECK(runtimeCall.first()->id == 2);
+        int inlineMoves = 0;
+        int nativeMoves = 0;
+        const auto captured = table.query([owned = ObservedCapture{inlineMoves}](const LibraryRecord& row) {
+            return row.id == owned.id;
+        });
+        auto nativeCapture = [owned = ObservedCapture{nativeMoves}](const LibraryRecord& row) { return row.id == owned.id; };
+        const auto native = table.query(std::move(nativeCapture));
+        AKK_TEST_CHECK(captured.explain().find("predicate=aot_decoded") != std::string::npos);
+        AKK_TEST_CHECK(captured.count() == native.count() && inlineMoves == nativeMoves);
+        const auto throws = [](const auto& run) {
+            try { run(); }
+            catch (const std::bad_optional_access&) { return true; }
+            return false;
+        };
+        AKK_TEST_CHECK(throws([&] { (void)records.front().level.value(); }));
+        AKK_TEST_CHECK(throws([&] { (void)lateGuard.count(); }));
+        AKK_TEST_CHECK(throws([&] { (void)lateGuard.erase().count(); }));
+
+        const auto explicitThrow = table.query([](const LibraryRecord& row) {
+            return row.id == 2 ? true : throw 9;
+        });
+        int code = 0;
+        try { (void)explicitThrow.count(); }
+        catch (int value) { code = value; }
+        AKK_TEST_CHECK(code == 9);
+    }
+
     void checkNumericSemantics() {
         struct NumericRow { uint64_t id; int64_t signedValue; uint64_t unsignedValue; uint8_t byte; double real; };
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&NumericRow::id>("query_numeric_semantics");
+        table.indexed<&NumericRow::signedValue>();
         table.put({1, -1, std::numeric_limits<uint64_t>::max(), 255, -0.0});
         table.put({2, std::numeric_limits<int64_t>::min(), 0, 0, std::numeric_limits<double>::quiet_NaN()});
         table.put({3, std::numeric_limits<int64_t>::max(), 128, 127, std::numeric_limits<double>::infinity()});
@@ -425,6 +572,37 @@ namespace {
         const auto baseline = table.query(floating).toVector();
         AKK_TEST_CHECK(optimized.size() == 3 && baseline.size() == 3);
         for (size_t i = 0; i < baseline.size(); ++i) { AKK_TEST_CHECK(optimized[i].id == baseline[i].id); }
+
+        // A signed field converted to unsigned no longer follows its stored index order.
+#if defined(__clang__)
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wsign-compare"
+#elif defined(__GNUC__)
+        #pragma GCC diagnostic push
+        #pragma GCC diagnostic ignored "-Wsign-compare"
+#elif defined(_MSC_VER)
+        #pragma warning(push)
+        #pragma warning(disable: 4018)
+#endif
+        const auto mixed = table.query([](const NumericRow& row) { return row.signedValue > uint64_t{1}; });
+#if defined(__clang__)
+        #pragma clang diagnostic pop
+#elif defined(__GNUC__)
+        #pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+        #pragma warning(pop)
+#endif
+        AKK_TEST_CHECK(mixed.explain().starts_with("access=table_scan"));
+        const auto mixedRows = mixed.toVector();
+        AKK_TEST_CHECK(mixedRows.size() == 3);
+        for (uint64_t i = 0; i < 3; ++i) { AKK_TEST_CHECK(mixedRows[i].id == i + 1); }
+        const auto max = table.query([target = std::numeric_limits<int64_t>::max()](const NumericRow& row) {
+            return row.signedValue == target;
+        });
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(max.explain().starts_with("access=secondary_index"));
+#endif
+        AKK_TEST_CHECK(max.count() == 1 && max.first()->id == 3);
     }
 
     void checkPartialOperations() {
@@ -448,6 +626,21 @@ namespace {
         AKK_TEST_CHECK(malformed);
     }
 
+    void checkCustomContainerAdapters() {
+        struct Row { uint64_t id; std::vector<uint16_t> values; std::optional<uint16_t> level; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_custom_wire");
+        table.put({1, {1, 2}, 0});
+        table.put({2, {1, 2}, {}});
+        table.put({3, {}, 0});
+        const auto query = table.query([](const Row& row) { return row.values.size() == 2 && row.level.has_value(); });
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(query.explain().find("predicate=aot_raw") != std::string::npos);
+#endif
+        const auto hit = query.first();
+        AKK_TEST_CHECK(hit && hit->id == 1 && query.count() == 1);
+    }
+
     void checkMalformedRawField() {
         auto bytes = akkaradb::binpack::BinPack::encode(Record{1, 2, true, "Name", {1}});
         // The next field starts at UINT32_MAX, outside the payload.
@@ -468,6 +661,8 @@ int main() {
     checkSharedFieldCache();
     checkDifferential();
     checkNumericSemantics();
+    checkPredicateEffects();
     checkPartialOperations();
+    checkCustomContainerAdapters();
     checkMalformedRawField();
 }

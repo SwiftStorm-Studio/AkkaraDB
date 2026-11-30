@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <vector>
@@ -56,18 +59,19 @@ namespace akkaradb {
 
     template <typename Row>
     struct PackedTable {
+        using Entity = Row;
         struct QueryView {
             QueryView limit(unsigned) const { return {}; }
             int count() const { return 1; }
 
             template <typename Predicate>
-            QueryView where(Predicate&&) const { return {}; }
+            QueryView where(Predicate&& predicate) const { const Row row{}; (void)predicate(row); return {}; }
         };
 
         QueryView query() const { return {}; }
 
         template <typename Predicate>
-        QueryView query(Predicate&&) const { return {}; }
+        QueryView query(Predicate&& predicate) const { const Row row{}; (void)predicate(row); return {}; }
     };
 }
 
@@ -106,6 +110,64 @@ bool touchesState(int value, int& state) {
 }
 
 bool recursive(int value) { return value == 0 || recursive(std::abs(value - 1)); }
+
+int globalState;
+volatile int volatileState;
+std::atomic<int> atomicState;
+
+struct SideEffects {
+    mutable int count = 0;
+    bool operator>(int) const { return ++count > 0; }
+    bool operator<(const SideEffects&) const { return ++count > 0; }
+};
+
+struct Conversion {
+    Conversion(int) { ++globalState; }
+};
+
+struct Destruction {
+    int value;
+    ~Destruction() { ++globalState; }
+};
+
+struct Compare {
+    bool operator()(int lhs, int rhs) const { ++globalState; return lhs < rhs; }
+};
+
+template <typename T>
+struct Allocator : std::allocator<T> {
+    template <typename U> struct rebind { using other = Allocator<U>; };
+    T* allocate(size_t size) { ++globalState; return std::allocator<T>::allocate(size); }
+};
+
+struct Pure {
+    int value;
+    bool operator>(int other) const { return value > other; }
+};
+
+struct Projected { int value; };
+struct ImplicitWrite {
+    int value;
+    operator Projected() const { ++globalState; return {value}; }
+};
+struct ImplicitConstructor {
+    ImplicitConstructor(const ContractRow& row) : value{row.id} { ++globalState; }
+    int value;
+};
+struct CaptureMove {
+    CaptureMove() = default;
+    CaptureMove(const CaptureMove&) = default;
+    CaptureMove(CaptureMove&& other) noexcept : value{other.value} { ++globalState; }
+    int value = 1;
+};
+struct HiddenInteger {
+    operator int() const { ++globalState; return 1; }
+};
+struct CustomTarget { int value; };
+template <>
+struct akkaradb::Ref<CustomTarget> {
+    int id() const { return ++globalState; }
+};
 
 void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) {
     table.query([key](const ContractRow& row) { return row.id == key; })
@@ -198,5 +260,58 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
 #elif CONTRACT_CASE == 21
     const TextView derived{"Alice"};
     table.query([&](const ContractRow& row) { return derived.check() && bounded(row.age) == 20; });
+#elif CONTRACT_CASE == 22
+    table.query([key](const ContractRow& row) mutable { return row.id == ++key; });
+#elif CONTRACT_CASE == 23
+    table.query([](const ContractRow& row) { return row.id == ++globalState; });
+#elif CONTRACT_CASE == 24
+    table.query([](const ContractRow& row) { return row.id == volatileState; });
+#elif CONTRACT_CASE == 25
+    table.query([](const ContractRow& row) { return const_cast<ContractRow&>(row).age == 0; });
+#elif CONTRACT_CASE == 26
+    table.query([](const ContractRow& row) { return row.id == atomicState.load(); });
+#elif CONTRACT_CASE == 27
+    bool (*call)(int) = isHigh;
+    table.query([call](const auto& row) { return call(row.age); });
+#elif CONTRACT_CASE == 28
+    table.query([effect = SideEffects{}](const ContractRow& row) { return effect > row.age; });
+#elif CONTRACT_CASE == 29
+    table.query([](const ContractRow& row) { return (Conversion{row.id}, true); });
+#elif CONTRACT_CASE == 30
+    table.query([](const ContractRow& row) { return Destruction{row.id}.value > 0; });
+#elif CONTRACT_CASE == 31
+    std::map<int, int, Compare> values;
+    table.query([&values](const ContractRow& row) { return values.contains(row.age); });
+#elif CONTRACT_CASE == 32
+    std::vector<int, Allocator<int>> values;
+    table.query([&values](const ContractRow& row) { return values.size() > static_cast<unsigned>(row.id); });
+#elif CONTRACT_CASE == 33
+    table.query([](const auto& row) { return row.age > 0; });
+    table.query([](auto row) { return row.age > 0; });
+    table.query([value = Pure{30}](const ContractRow& row) { return value > row.age; });
+    table.query([](const ContractRow& row) -> bool { return row.age > 0; });
+#elif CONTRACT_CASE == 34
+    table.query([](const ContractRow& row) { return row.level.value() > 0 && row.id == 1; });
+    table.query([&key](const ContractRow& row) { return row.id == key; });
+#elif CONTRACT_CASE == 35
+    table.query([](const ContractRow& row) { return std::min(SideEffects{}, SideEffects{}).count == row.age; });
+#elif CONTRACT_CASE == 36
+    akkaradb::PackedTable<ImplicitWrite>{}.query([](const Projected& row) { return row.value > 0; });
+#elif CONTRACT_CASE == 37
+    table.query([](const ImplicitConstructor& row) { return row.value > 0; });
+#elif CONTRACT_CASE == 38
+    table.query([](const ContractRow& row) { return std::putchar(row.id) == row.id; });
+#elif CONTRACT_CASE == 39
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores, [object = CaptureMove{}](int value) { return value == object.value; });
+    });
+#elif CONTRACT_CASE == 40
+    table.query([input = HiddenInteger{}](const ContractRow& row) {
+        return static_cast<const std::optional<int>&>(std::optional<int>{input}).value() == row.age;
+    });
+#elif CONTRACT_CASE == 41
+    table.query([link = akkaradb::Ref<CustomTarget>{}](const ContractRow& row) { return row.age == link.id(); });
+#elif CONTRACT_CASE == 42
+    table.query([capture = CaptureMove{}](const ContractRow& row) { return capture.value == row.age; });
 #endif
 }

@@ -45,6 +45,32 @@ namespace {
         std::cout << ',' << p50 / static_cast<double>(expected) << '\n';
     }
 
+    void requirePlan(std::string_view name, std::string_view plan,
+        std::string_view access, std::string_view predicate, std::string_view execution) {
+        const auto hasLine = [&](std::string_view key, std::string_view value) {
+            const auto line = std::string{key} + '=' + std::string{value};
+            return plan == line || plan.starts_with(line + '\n') || plan.ends_with('\n' + line) ||
+                plan.find('\n' + line + '\n') != std::string_view::npos;
+        };
+        if (!hasLine("access", access) || !hasLine("predicate", predicate) || !hasLine("execution", execution)) {
+            throw std::runtime_error(std::string{name} + " used an unexpected query plan:\n" + std::string{plan});
+        }
+    }
+
+    template <typename Run, typename Validate>
+    void measureStage(std::string_view name, size_t samples, const Run& run, const Validate& validate) {
+        std::vector<double> timings;
+        timings.reserve(samples);
+        for (size_t i = 0; i < samples; ++i) {
+            const auto started = std::chrono::steady_clock::now();
+            const auto result = run();
+            timings.push_back(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - started).count());
+            validate(result);
+        }
+        std::ranges::sort(timings);
+        std::cerr << "stage," << name << ",samples," << samples << ",p50_ns," << timings[(samples - 1) / 2] << '\n';
+    }
+
     [[nodiscard]] auto scoreAtLeast(unsigned threshold) {
         return akkaradb::query::detail::makeAotPredicate<Row>([threshold](const auto& row) {
             const auto field = akkaradb::query::detail::makeAotField<1>(row,
@@ -76,20 +102,27 @@ int main(int argc, char** argv) {
         size_t expected = 0;
         size_t exactMatches = 0;
         size_t unionMatches = 0;
+        std::vector<unsigned> scores;
+        scores.reserve(rows);
         const auto nextScore = (threshold + 1) % 100;
         const uint64_t repeatedId = threshold == 0 ? 100 : threshold;
         const std::string name(payload, 'x');
         const std::vector<unsigned> values(payload / 4, 17);
         for (uint64_t id = 1; id <= rows; ++id) {
             const auto score = static_cast<unsigned>(id % 100);
+            scores.push_back(score);
             table.put({id, score, name, values});
             if (score >= threshold) { ++expected; }
             if (score == threshold) { ++exactMatches; }
             if (score == threshold || score == nextScore) { ++unionMatches; }
         }
 
-        const auto decoded = table.query([threshold](const Row& row) { return row.score >= threshold; })
-            .where([](const Row& row) { return row.score < 100U; });
+        // Named predicates keep the comparison path decoded in a rewrite build.
+        const auto decodedLower = [threshold](const Row& row) { return row.score >= threshold; };
+        const auto decodedUpper = [](const Row& row) { return row.score < 100U; };
+        const auto makeDecoded = [&] { return table.query(decodedLower).where(decodedUpper); };
+        const auto decoded = makeDecoded();
+        const auto inlineQuery = table.query([threshold](const Row& row) { return row.score + 0U >= threshold; });
         const auto fused = table.query(scoreAtLeast(threshold)).where(
             akkaradb::query::detail::makeAotPredicate<Row>([](const auto& row) {
                 const auto field = akkaradb::query::detail::makeAotField<1>(row,
@@ -139,12 +172,30 @@ int main(int argc, char** argv) {
                     return score == threshold || score == nextScore || row.template field<0>() == repeatedId;
                 }
             }, true));
-        if (secondary.explain().find("secondary_index") == std::string::npos) {
-            throw std::runtime_error("secondary index access is unavailable for the benchmark");
-        }
+        const auto check = [&](std::string_view name, const auto& query, std::string_view access,
+            std::string_view execution, std::string_view predicate = "aot_raw") {
+            requirePlan(name, query.explain(), access, predicate, execution);
+        };
+        check("decoded", decoded, "table_scan", "fused", "aot_decoded");
+        const bool inlineRaw = inlineQuery.explain().find("predicate=aot_raw") != std::string::npos;
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        if (!inlineRaw) { throw std::runtime_error("inline lambda was not rewritten"); }
+#endif
+        check("inline_lambda", inlineQuery, "table_scan", "typed", inlineRaw ? "aot_raw" : "aot_decoded");
+        check("raw_uncached_fused", uncached, "table_scan", "fused");
+        check("raw_cached_fused", fused, "table_scan", "fused");
+        check("raw_cached_erased", erased, "table_scan", "erased");
+        check("string_materialized", materializedString, "table_scan", "typed");
+        check("string_zero_copy", borrowedString, "table_scan", "typed");
+        check("string_redecoded_fused", repeatedString, "table_scan", "fused");
+        check("string_cached_fused", cachedString, "table_scan", "fused");
+        check("primary", primary, "primary_key_lookup", "typed");
+        check("secondary", secondary, "secondary_index", "typed");
+        check("index_union", indexUnion, "index_union", "typed");
 
         std::cout << "path,rows,matches,samples,p50_ns,p95_ns,p99_ns,queries_per_second,ns_per_candidate,ns_per_match\n";
         measure("decoded", rows, samples, expected, true, [&] { return decoded.count(); });
+        measure(inlineRaw ? "inline_raw" : "inline_decoded", rows, samples, expected, true, [&] { return inlineQuery.count(); });
         measure("raw_uncached_fused", rows, samples, expected, true, [&] { return uncached.count(); });
         measure("raw_cached_fused", rows, samples, expected, true, [&] { return fused.count(); });
         measure("raw_cached_erased", rows, samples, expected, true, [&] { return erased.count(); });
@@ -156,7 +207,26 @@ int main(int argc, char** argv) {
         measure("secondary", rows, samples, exactMatches, false, [&] { return secondary.count(); });
         measure("index_union", rows, samples, unionMatches, false, [&] { return indexUnion.count(); });
         table.analyzeQueryStatistics();
+        check("cost_based_secondary", secondary, "secondary_index", "typed");
+        const auto costPlan = secondary.explain();
+        if (costPlan.find("\nreason=estimated_cost") == std::string::npos) {
+            throw std::runtime_error("statistics-based planning is unavailable for the benchmark");
+        }
         measure("cost_based_secondary", rows, samples, exactMatches, false, [&] { return secondary.count(); });
+        measureStage("decoded_construction", samples, makeDecoded, [&](const auto& query) {
+            check("construction", query, "table_scan", "fused", "aot_decoded");
+        });
+        measureStage("secondary_plan_and_explain", samples, [&] { return secondary.explain(); }, [&](const auto& plan) {
+            if (plan != costPlan) { throw std::runtime_error("benchmark plan changed"); }
+        });
+        measureStage("direct_scalar_predicate", samples, [&] {
+            return static_cast<size_t>(std::ranges::count_if(scores, [threshold](unsigned score) { return score >= threshold; }));
+        }, [&](size_t count) {
+            if (count != expected) { throw std::runtime_error("direct predicate result changed"); }
+        });
+        measureStage("raw_filter_and_collect", samples, [&] { return fused.toVector(); }, [&](const auto& entries) {
+            if (entries.size() != expected) { throw std::runtime_error("collection result changed"); }
+        });
     }
     catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

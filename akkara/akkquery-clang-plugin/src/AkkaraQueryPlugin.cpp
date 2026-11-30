@@ -34,6 +34,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -157,14 +158,23 @@ namespace akkara::query_plugin {
             return false;
         }
 
+        [[nodiscard]] bool isRefObserver(const clang::CXXMethodDecl* method) {
+            if (method == nullptr || !method->isConst() || method->isVirtual() ||
+                method->getTemplateSpecializationKind() == clang::TSK_ExplicitSpecialization ||
+                method->getParent()->getQualifiedNameAsString() != "akkaradb::Ref") { return false; }
+            if (const auto* specialization = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(method->getParent())) {
+                    if (specialization->isExplicitSpecialization() ||
+                        llvm::isa<clang::ClassTemplatePartialSpecializationDecl*>(specialization->getSpecializedTemplateOrPartial())) {
+                    return false;
+                }
+            }
+            return oneOf(method->getNameAsString(), {"operator->", "operator*", "value", "id", "rowId"});
+        }
+
         [[nodiscard]] bool isReadOnlyCall(const clang::CallExpr* call) {
             const auto* callee = call->getDirectCallee();
             if (callee == nullptr) { return false; }
             const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
-            if (method != nullptr && method->isConst() && method->getParent()->getQualifiedNameAsString() == "akkaradb::Ref") {
-                const auto name = method->getNameAsString();
-                return name == "operator->" || name == "operator*" || name == "value" || name == "id" || name == "rowId";
-            }
             if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call)) {
                 if (isRangeOperation(op)) { return true; }
                 const bool libraryIterator = callee->getASTContext().getSourceManager().isInSystemHeader(callee->getLocation()) &&
@@ -227,8 +237,68 @@ namespace akkara::query_plugin {
                 "cmp_equal", "cmp_not_equal", "cmp_less", "cmp_less_equal", "cmp_greater", "cmp_greater_equal",
                 "all_of", "any_of", "none_of", "find", "find_if",
                 "count", "count_if", "equal", "distance", "is_sorted",
-                "accumulate", "reduce", "gcd", "lcm", "in_range",
+                "accumulate", "reduce", "gcd", "lcm", "in_range", "is_constant_evaluated",
             });
+        }
+
+        [[nodiscard]] bool isSystemDeclaration(const clang::Decl* decl) {
+            return decl->getASTContext().getSourceManager().isInSystemHeader(decl->getLocation());
+        }
+
+        [[nodiscard]] bool trustedLibraryType(clang::QualType type);
+
+        [[nodiscard]] bool trustedTemplateArgument(const clang::TemplateArgument& arg) {
+            if (arg.getKind() == clang::TemplateArgument::Type) { return trustedLibraryType(arg.getAsType()); }
+            if (arg.getKind() == clang::TemplateArgument::Pack) {
+                return std::all_of(arg.pack_begin(), arg.pack_end(), trustedTemplateArgument);
+            }
+            return arg.getKind() == clang::TemplateArgument::Integral;
+        }
+
+        // A template's implementation can implicitly call element operations and policy objects.
+        [[nodiscard]] bool trustedLibraryType(clang::QualType type) {
+            type = type.getNonReferenceType();
+            if (type.isVolatileQualified()) { return false; }
+            if (type->isArithmeticType() || type->isEnumeralType() || type->isVoidType() || type->isNullPtrType()) { return true; }
+            if (type->isPointerType()) { return trustedLibraryType(type->getPointeeType()); }
+            if (const auto* array = llvm::dyn_cast<clang::ArrayType>(type.getCanonicalType().getTypePtr())) {
+                return trustedLibraryType(array->getElementType());
+            }
+            const auto* record = type->getAsCXXRecordDecl();
+            if (record == nullptr || !isSystemDeclaration(record) || record->getIdentifier() == nullptr) { return false; }
+            const auto name = record->getName();
+            const auto* scope = record->getDeclContext();
+            const bool policy = withinNamespace(scope, "std") && oneOf(name, {
+                "allocator", "char_traits", "less", "less_equal", "greater", "greater_equal",
+                "equal_to", "not_equal_to", "hash", "identity", "plus", "minus", "multiplies",
+            });
+            const bool iteratorStorage = withinNamespace(scope, "std") &&
+                oneOf(name, {"_Vector_val", "_Simple_types", "_Iter_types", "_String_val", "_String_const_iterator"});
+            if (!isStandardRecord(record) && !policy && !iteratorStorage && !isLibraryIterator(type)) { return false; }
+            const auto* spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+            return spec == nullptr || std::ranges::all_of(spec->getTemplateArgs().asArray(), trustedTemplateArgument);
+        }
+
+        [[nodiscard]] const clang::FunctionDecl* namedFunction(const clang::Expr* expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (const auto* address = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
+                if (address->getOpcode() != clang::UO_AddrOf) { return nullptr; }
+                expr = address->getSubExpr()->IgnoreParenImpCasts();
+            }
+            const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+            return ref == nullptr ? nullptr : llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl());
+        }
+
+        [[nodiscard]] bool trustedLibraryArgument(const clang::Expr* expr) {
+            const auto* source = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
+            if (llvm::isa<clang::LambdaExpr>(source) || namedFunction(source) != nullptr) { return true; }
+            if (const auto* call = llvm::dyn_cast<clang::CXXOperatorCallExpr>(source);
+                call != nullptr && call->getDirectCallee() != nullptr &&
+                isSystemDeclaration(call->getDirectCallee()) && isRangeOperation(call)) {
+                // The producing expression and its callbacks are visited separately.
+                return true;
+            }
+            return trustedLibraryType(expr->getType());
         }
 
         [[nodiscard]] bool isReadOnly(const clang::Expr* expr, const clang::ASTContext& ast) {
@@ -237,17 +307,16 @@ namespace akkara::query_plugin {
             if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) { return !unary->isIncrementDecrementOp(); }
             if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
                 const auto* constructor = ctor->getConstructor();
-                return constructor->isTrivial() || isStandardRecord(constructor->getParent()) ||
-                    isStandardCharacterAllocator(constructor->getParent());
+                return constructor->isTrivial() || trustedLibraryType(ctor->getType());
             }
             if (const auto* temporary = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(expr)) {
                 const auto* destructor = temporary->getTemporary()->getDestructor();
-                return destructor->isTrivial() || isStandardRecord(destructor->getParent()) ||
-                    isStandardCharacterAllocator(destructor->getParent());
+                return destructor->isTrivial() || trustedLibraryType(temporary->getType());
             }
             if (llvm::isa<clang::CastExpr, clang::ParenExpr, clang::MemberExpr, clang::AbstractConditionalOperator,
                     clang::ArraySubscriptExpr, clang::CXXRewrittenBinaryOperator, clang::ExprWithCleanups,
-                    clang::MaterializeTemporaryExpr, clang::InitListExpr, clang::CXXDefaultArgExpr>(expr)) { return true; }
+                    clang::MaterializeTemporaryExpr, clang::InitListExpr, clang::CXXDefaultArgExpr,
+                    clang::CXXDefaultInitExpr>(expr)) { return true; }
             return !expr->HasSideEffects(ast);
         }
 
@@ -278,136 +347,316 @@ namespace akkara::query_plugin {
             return !definition->lookup(ast.DeclarationNames.getCXXOperatorName(clang::OO_Call)).empty();
         }
 
+        struct PredicateEffects {
+            bool mayThrow = false;
+            bool observesExternalState = false;
+            bool requiresDecodedEntity = false;
+
+            void include(const PredicateEffects& other) {
+                mayThrow |= other.mayThrow;
+                observesExternalState |= other.observesExternalState;
+                requiresDecodedEntity |= other.requiresDecodedEntity;
+            }
+        };
+
         class PredicateValidation {
             public:
                 explicit PredicateValidation(const clang::ASTContext& ast) : ast_{ast} {}
 
-                [[nodiscard]] const clang::Expr* unsupportedEffect(const clang::Expr* expr) {
-                    bool reachesStd = false;
-                    return unsupportedEffect(expr, reachesStd);
+                [[nodiscard]] bool validate(const clang::LambdaExpr& lambda, clang::QualType entity) {
+                    if (!validateLambda(lambda, effects_, false)) { return false; }
+                    if (entity.isNull() || lambda.isGenericLambda()) { return true; }
+                    const auto* parameter = lambda.getCallOperator()->getParamDecl(0);
+                    const auto target = parameter->getType().getNonReferenceType();
+                    if (ast_.hasSameUnqualifiedType(entity, target)) { return true; }
+                    effects_.requiresDecodedEntity = true;
+                    const auto* source = entity->getAsCXXRecordDecl();
+                    const auto* converted = target->getAsCXXRecordDecl();
+                    if (source != nullptr && converted != nullptr && parameter->getType()->isReferenceType() &&
+                        source->isDerivedFrom(converted)) { return true; }
+                    const auto where = parameter->getBeginLoc();
+                    if (source == nullptr || (converted != nullptr && !converted->hasTrivialDestructor() &&
+                        !trustedLibraryType(target))) {
+                        return fail(where, "implicit entity conversion cannot be verified");
+                    }
+                    if (converted != nullptr && converted->hasUserDeclaredConstructor()) {
+                        return fail(where, "implicit entity constructor conversion cannot be verified");
+                    }
+                    bool found = false;
+                    for (const auto* decl : source->decls()) {
+                        const auto* conversion = llvm::dyn_cast<clang::CXXConversionDecl>(decl);
+                        if (conversion == nullptr || conversion->isExplicit() ||
+                            !ast_.hasSameUnqualifiedType(conversion->getConversionType().getNonReferenceType(), target)) { continue; }
+                        if (!validateFunction(conversion, where, effects_)) { return false; }
+                        found = true;
+                    }
+                    return found || fail(where, "implicit entity conversion cannot be verified");
                 }
+
+                [[nodiscard]] const PredicateEffects& effects() const { return effects_; }
+                [[nodiscard]] clang::SourceLocation failureLocation() const { return failureLocation_; }
+                [[nodiscard]] llvm::StringRef failureReason() const { return failureReason_; }
 
             private:
-                [[nodiscard]] static const clang::FunctionDecl* namedFunction(const clang::Expr* argument) {
-                    argument = argument->IgnoreParenImpCasts();
-                    if (const auto* address = llvm::dyn_cast<clang::UnaryOperator>(argument)) {
-                        if (address->getOpcode() != clang::UO_AddrOf) { return nullptr; }
-                        argument = address->getSubExpr()->IgnoreParenImpCasts();
-                    }
-                    const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(argument);
-                    return ref == nullptr ? nullptr : llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl());
-                }
-
-                [[nodiscard]] bool standardDerived(const clang::FunctionDecl* function) {
-                    if (function == nullptr || function->isVariadic()) { return false; }
-                    if (const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(function)) {
-                        if (method->isVirtual() || (!method->isStatic() && !method->isConst())) { return false; }
-                    }
-
-                    const clang::FunctionDecl* definition = nullptr;
-                    const auto* body = function->getBody(definition);
-                    if (body == nullptr || ast_.getSourceManager().isInSystemHeader(definition->getLocation())) { return false; }
-
-                    if (verified_.contains(definition)) { return true; }
-                    if (!active_.insert(definition).second) { return false; }
-                    bool reachesStd = false;
-                    const bool accepted = readOnlyStmt(body, reachesStd) && reachesStd;
-                    active_.erase(definition);
-                    if (accepted) { verified_.insert(definition); }
-                    return accepted;
-                }
-
-                [[nodiscard]] bool readOnlyStmt(const clang::Stmt* stmt, bool& reachesStd) {
-                    if (const auto* block = llvm::dyn_cast<clang::CompoundStmt>(stmt)) {
-                        return std::all_of(block->body_begin(), block->body_end(), [&](const auto* child) {
-                            return readOnlyStmt(child, reachesStd);
-                        });
-                    }
-                    if (const auto* result = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
-                        return result->getRetValue() != nullptr && unsupportedEffect(result->getRetValue(), reachesStd) == nullptr;
-                    }
-                    if (const auto* declaration = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
-                        for (const auto* decl : declaration->decls()) {
-                            const auto* variable = llvm::dyn_cast<clang::VarDecl>(decl);
-                            if (variable == nullptr || !variable->hasLocalStorage() || !variable->hasInit()) { return false; }
-                            const auto type = variable->getType();
-                            const auto valueType = type.getNonReferenceType();
-                            if (!valueType.isConstQualified() || unsupportedEffect(variable->getInit(), reachesStd) != nullptr) { return false; }
-                            if (const auto* record = type->getAsCXXRecordDecl()) {
-                                if (!record->hasTrivialDestructor() && !isStandardRecord(record)) { return false; }
-                            }
-                        }
-                        return true;
-                    }
-                    if (const auto* branch = llvm::dyn_cast<clang::IfStmt>(stmt)) {
-                        return branch->getInit() == nullptr && branch->getConditionVariable() == nullptr &&
-                            unsupportedEffect(branch->getCond(), reachesStd) == nullptr &&
-                            readOnlyStmt(branch->getThen(), reachesStd) &&
-                            (branch->getElse() == nullptr || readOnlyStmt(branch->getElse(), reachesStd));
+                bool fail(clang::SourceLocation location, llvm::StringRef reason) {
+                    if (failureReason_.empty()) {
+                        failureLocation_ = location;
+                        failureReason_ = reason;
                     }
                     return false;
                 }
 
-                [[nodiscard]] const clang::Expr* unsupportedEffect(const clang::Expr* expr, bool& reachesStd) {
-                    if (const auto* callback = llvm::dyn_cast<clang::LambdaExpr>(expr)) {
-                        if (callback->isMutable()) { return expr; }
-                        // A generic callback's instantiated body exposes overloaded operators and dependent calls.
-                        bool checkedSpecialization = false;
-                        const auto* function = callback->getCallOperator()->getDescribedFunctionTemplate();
-                        if (function != nullptr) {
-                            for (const auto* specialization : function->specializations()) {
-                                const auto* result = returnedExpression(specialization->getBody());
-                                if (result == nullptr || unsupportedEffect(result, reachesStd) != nullptr) { return expr; }
-                                checkedSpecialization = true;
-                            }
-                        }
-                        if (!checkedSpecialization) {
-                            const auto* result = returnedExpression(callback->getBody());
-                            if (result == nullptr || unsupportedEffect(result, reachesStd) != nullptr) { return expr; }
-                        }
-                        for (const auto* init : callback->capture_inits()) {
-                            if (init != nullptr && unsupportedEffect(init, reachesStd) != nullptr) { return expr; }
-                        }
-                        return nullptr;
+                [[nodiscard]] static bool safeValueTransfer(clang::QualType type) {
+                    if (type.getNonReferenceType().isVolatileQualified()) { return false; }
+                    if (type->isReferenceType() || type->isPointerType() || trustedLibraryType(type)) { return true; }
+                    if (const auto* array = llvm::dyn_cast<clang::ArrayType>(type.getCanonicalType().getTypePtr())) {
+                        return safeValueTransfer(array->getElementType());
                     }
-                    if (expr->containsErrors() || expr->getType().isVolatileQualified()) { return expr; }
-                    if (const auto* call = llvm::dyn_cast<clang::CallExpr>(expr)) {
-                        const auto* callee = call->getDirectCallee();
-                        if (isReadOnlyCall(call)) {
-                            reachesStd |= ast_.getSourceManager().isInSystemHeader(callee->getLocation());
-                        }
-                        else if (standardDerived(callee)) { reachesStd = true; }
-                        else { return expr; }
+                    const auto* record = type->getAsCXXRecordDecl();
+                    if (record == nullptr || !record->hasDefinition()) { return false; }
+                    if (record->isTriviallyCopyable()) { return true; }
+                    if (!record->isAggregate() || record->getNumBases() != 0 || record->hasUserDeclaredCopyConstructor() ||
+                        record->hasUserDeclaredMoveConstructor() || record->hasUserDeclaredDestructor()) { return false; }
+                    return std::all_of(record->field_begin(), record->field_end(), [](const auto* field) {
+                        return safeValueTransfer(field->getType());
+                    });
+                }
 
-                        auto args = llvm::ArrayRef(call->getArgs(), call->getNumArgs());
-                        if (llvm::isa<clang::CXXOperatorCallExpr>(call)) {
-                            if (const auto* method = llvm::dyn_cast_or_null<clang::CXXMethodDecl>(callee); method != nullptr && !method->isStatic()) {
-                                args = args.drop_front();
+                [[nodiscard]] static bool safeParameter(const clang::ParmVarDecl* parameter) {
+                    return safeValueTransfer(parameter->getType());
+                }
+
+                bool validateLambda(const clang::LambdaExpr& lambda, PredicateEffects& effects, bool callback) {
+                    if (lambda.isMutable()) { return fail(lambda.getBeginLoc(), "mutable lambdas are unsupported"); }
+                    if (returnedExpression(lambda.getBody()) == nullptr) {
+                        return fail(lambda.getBeginLoc(), "body must contain exactly one return expression");
+                    }
+                    for (const auto& capture : lambda.captures()) {
+                        effects.observesExternalState |= capture.getCaptureKind() == clang::LCK_ByRef || capture.capturesThis();
+                        if (capture.capturesVariable()) {
+                            effects.observesExternalState |= capture.getCapturedVar()->getType().getNonReferenceType()->isPointerType();
+                        }
+                    }
+                    for (const auto* field : lambda.getLambdaClass()->fields()) {
+                        if (!safeValueTransfer(field->getType())) {
+                            if (callback) {
+                                return fail(lambda.getBeginLoc(), "callback capture copy, move, or destruction cannot be verified");
                             }
+                            // Lowering wraps and transfers the callable. Preserve the native
+                            // construction path when those extra transfers could be observable.
+                            effects.requiresDecodedEntity = true;
+                        }
+                    }
+                    if (callback) {
+                        for (const auto* init : lambda.capture_inits()) {
+                            if (init != nullptr && !validateExpr(init, effects)) { return false; }
+                        }
+                    }
+                    const auto validateBody = [&](const clang::CXXMethodDecl& op) {
+                        if (!std::ranges::all_of(op.parameters(), safeParameter)) {
+                            return fail(lambda.getBeginLoc(), "parameter copy or destruction cannot be verified");
+                        }
+                        const auto* result = returnedExpression(op.getBody());
+                        if (result == nullptr) { return fail(lambda.getBeginLoc(), "body must contain exactly one return expression"); }
+                        const auto type = op.getReturnType().getNonReferenceType();
+                        if (!callback && !type->isScalarType()) {
+                            return fail(result->getExprLoc(), "use an explicit bool conversion to validate the predicate result");
+                        }
+                        if (callback && !trustedLibraryType(type)) {
+                            return fail(result->getExprLoc(), "callback result may invoke an unverified operation");
+                        }
+                        return validateExpr(result, effects);
+                    };
+
+                    if (const auto* fn = lambda.getCallOperator()->getDescribedFunctionTemplate()) {
+                        bool checked = false;
+                        for (const auto* specialization : fn->specializations()) {
+                            if (specialization->getBody() == nullptr) { continue; }
+                            if (!validateBody(*llvm::cast<clang::CXXMethodDecl>(specialization))) { return false; }
+                            checked = true;
+                        }
+                        return checked || fail(lambda.getBeginLoc(), "generic lambda has no instantiated body to verify");
+                    }
+                    return validateBody(*lambda.getCallOperator());
+                }
+
+                bool validateFunction(const clang::FunctionDecl* function, clang::SourceLocation location, PredicateEffects& effects) {
+                    if (function == nullptr) { return fail(location, "indirect call cannot be verified"); }
+                    if (function->isVariadic()) { return fail(location, "variadic call cannot be verified"); }
+                    if (!std::ranges::all_of(function->parameters(), safeParameter)) {
+                        return fail(location, "parameter copy or destruction cannot be verified");
+                    }
+                    if (const auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(function)) {
+                        if (method->isVirtual()) { return fail(location, "virtual dispatch cannot be verified"); }
+                        if (!method->isStatic() && !method->isConst()) { return fail(location, "non-const member call cannot be verified"); }
+                    }
+
+                    const clang::FunctionDecl* definition = nullptr;
+                    const auto* body = function->getBody(definition);
+                    if (body == nullptr || isSystemDeclaration(definition)) { return fail(location, "call target has no supported definition"); }
+                    if (const auto found = verified_.find(definition); found != verified_.end()) {
+                        effects.include(found->second);
+                        return true;
+                    }
+                    if (!active_.insert(definition).second) { return fail(location, "recursive call cannot be verified"); }
+                    PredicateEffects summary;
+                    const bool accepted = validateStmt(body, summary);
+                    active_.erase(definition);
+                    if (accepted) {
+                        verified_.emplace(definition, summary);
+                        effects.include(summary);
+                    }
+                    return accepted;
+                }
+
+                bool validateStmt(const clang::Stmt* stmt, PredicateEffects& effects) {
+                    if (const auto* block = llvm::dyn_cast<clang::CompoundStmt>(stmt)) {
+                        return std::all_of(block->body_begin(), block->body_end(), [&](const auto* child) {
+                            return validateStmt(child, effects);
+                        });
+                    }
+                    if (const auto* result = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
+                        return result->getRetValue() == nullptr || validateExpr(result->getRetValue(), effects);
+                    }
+                    if (const auto* declaration = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
+                        for (const auto* decl : declaration->decls()) {
+                            const auto* variable = llvm::dyn_cast<clang::VarDecl>(decl);
+                            if (variable == nullptr || !variable->hasLocalStorage() || !variable->hasInit() ||
+                                !variable->getType().getNonReferenceType().isConstQualified()) {
+                                return fail(decl->getLocation(), "helper locals must be initialized const variables");
+                            }
+                            if (const auto* record = variable->getType()->getAsCXXRecordDecl()) {
+                                if (!record->hasTrivialDestructor() && !trustedLibraryType(variable->getType())) {
+                                    return fail(decl->getLocation(), "local destructor cannot be verified");
+                                }
+                            }
+                            if (!validateExpr(variable->getInit(), effects)) { return false; }
+                        }
+                        return true;
+                    }
+                    if (const auto* branch = llvm::dyn_cast<clang::IfStmt>(stmt);
+                        branch != nullptr && branch->getCond() != nullptr &&
+                        branch->getInit() == nullptr && branch->getConditionVariable() == nullptr) {
+                        if (branch->isConstexpr()) {
+                            const auto selected = branch->getNondiscardedCase(ast_);
+                            if (selected) { return *selected == nullptr || validateStmt(*selected, effects); }
+                        }
+                        return validateExpr(branch->getCond(), effects) && validateStmt(branch->getThen(), effects) &&
+                            (branch->getElse() == nullptr || validateStmt(branch->getElse(), effects));
+                    }
+                    if (const auto* expression = llvm::dyn_cast<clang::Expr>(stmt)) { return validateExpr(expression, effects); }
+                    return fail(stmt->getBeginLoc(), "helper statement cannot be verified");
+                }
+
+                bool validateCall(const clang::CallExpr& call, PredicateEffects& effects) {
+                    const auto* callee = call.getDirectCallee();
+                    auto args = llvm::ArrayRef(call.getArgs(), call.getNumArgs());
+                    const auto* method = llvm::dyn_cast_or_null<clang::CXXMethodDecl>(callee);
+                    const clang::Expr* receiver = nullptr;
+                    if (const auto* memberCall = llvm::dyn_cast<clang::CXXMemberCallExpr>(&call)) {
+                        receiver = memberCall->getImplicitObjectArgument();
+                    }
+                    else if (llvm::isa<clang::CXXOperatorCallExpr>(&call) && method != nullptr && !method->isStatic()) {
+                        receiver = args.front();
+                        args = args.drop_front();
+                    }
+
+                    const bool known = isReadOnlyCall(&call);
+                    if (known && isSystemDeclaration(callee)) {
+                        const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(&call);
+                        if (receiver != nullptr && !(op != nullptr && isRangeOperation(op)) && !trustedLibraryArgument(receiver)) {
+                            return fail(call.getExprLoc(), "standard-library receiver has unverified element types or policies");
                         }
                         for (const auto* arg : args) {
-                            if (!unknownCallable(arg, ast_)) { continue; }
-                            if (!standardDerived(namedFunction(arg))) { return arg; }
-                            reachesStd = true;
+                            if (!trustedLibraryArgument(arg)) {
+                                return fail(arg->getExprLoc(), "standard-library argument has unverified element types or policies");
+                            }
+                        }
+                        const auto* type = callee->getType()->getAs<clang::FunctionProtoType>();
+                        effects.mayThrow |= type == nullptr || !type->isNothrow();
+                        // Math calls can depend on the floating-point environment and update errno or FP flags.
+                        effects.observesExternalState |= callee->getReturnType()->isRealFloatingType();
+                    }
+                    else if (isRefObserver(method)) {
+                        effects.include({true, true, true});
+                    }
+                    else if (!validateFunction(callee, call.getExprLoc(), effects)) { return false; }
+
+                    for (const auto* arg : args) {
+                        if (!unknownCallable(arg, ast_)) { continue; }
+                        const auto* target = namedFunction(arg);
+                        if (!validateFunction(target, arg->getExprLoc(), effects)) { return false; }
+                        if (!trustedLibraryType(target->getReturnType())) {
+                            return fail(arg->getExprLoc(), "callback result may invoke an unverified operation");
                         }
                     }
-                    else if (!isReadOnly(expr, ast_)) { return expr; }
-                    if (llvm::isa<clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr>(expr)) { return nullptr; }
-                    if (const auto* arg = llvm::dyn_cast<clang::CXXDefaultArgExpr>(expr)) {
-                        return unsupportedEffect(arg->getExpr(), reachesStd) ? arg : nullptr;
+                    return true;
+                }
+
+                bool validateExpr(const clang::Expr* expr, PredicateEffects& effects) {
+                    const auto where = expr->getExprLoc();
+                    if (expr->containsErrors()) { return fail(where, "invalid expression"); }
+                    if (expr->getType().isVolatileQualified()) { return fail(where, "volatile access is unsupported"); }
+                    if (llvm::isa<clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr>(expr)) { return true; }
+                    if (llvm::isa<clang::CXXConstCastExpr>(expr)) { return fail(where, "const_cast is unsupported"); }
+                    if (llvm::isa<clang::AtomicExpr>(expr)) { return fail(where, "atomic operation is unsupported"); }
+                    if (const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(expr)) { return validateLambda(*lambda, effects, true); }
+                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
+                        if (const auto* variable = llvm::dyn_cast<clang::VarDecl>(ref->getDecl())) {
+                            effects.observesExternalState |= variable->hasGlobalStorage() && !variable->isConstexpr();
+                        }
                     }
+                    if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
+                        if (const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+                            field != nullptr && (field->isMutable() || field->getType()->isReferenceType())) {
+                            effects.include({false, true, true});
+                        }
+                        effects.observesExternalState |= member->isArrow();
+                    }
+                    if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
+                        effects.requiresDecodedEntity |= unary->getOpcode() == clang::UO_AddrOf && namedFunction(unary) == nullptr;
+                        effects.observesExternalState |= unary->getOpcode() == clang::UO_Deref;
+                    }
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
+                        effects.observesExternalState |= binary->getLHS()->getType()->isRealFloatingType() ||
+                            binary->getRHS()->getType()->isRealFloatingType();
+                    }
+                    if (const auto* subscript = llvm::dyn_cast<clang::ArraySubscriptExpr>(expr)) {
+                        effects.observesExternalState |= subscript->getBase()->getType()->isPointerType();
+                    }
+                    if (const auto* call = llvm::dyn_cast<clang::CallExpr>(expr)) {
+                        if (!validateCall(*call, effects)) { return false; }
+                    }
+                    else if (llvm::isa<clang::CXXThrowExpr>(expr)) { effects.mayThrow = true; }
+                    else if (!isReadOnly(expr, ast_)) {
+                        if (llvm::isa<clang::CXXConstructExpr>(expr)) { return fail(where, "constructor cannot be verified"); }
+                        if (llvm::isa<clang::CXXBindTemporaryExpr>(expr)) { return fail(where, "destructor cannot be verified"); }
+                        return fail(where, "expression may modify state or cannot be verified");
+                    }
+                    if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
+                        if (!ctor->getConstructor()->isTrivial() &&
+                            !std::all_of(ctor->arg_begin(), ctor->arg_end(), trustedLibraryArgument)) {
+                            return fail(where, "standard-library constructor has unverified arguments");
+                        }
+                        effects.mayThrow |= !ctor->getConstructor()->isTrivial();
+                    }
+                    if (const auto* arg = llvm::dyn_cast<clang::CXXDefaultArgExpr>(expr)) { return validateExpr(arg->getExpr(), effects); }
+                    if (const auto* init = llvm::dyn_cast<clang::CXXDefaultInitExpr>(expr)) { return validateExpr(init->getExpr(), effects); }
                     for (const auto* child : expr->children()) {
                         if (child == nullptr) { continue; }
                         const auto* subExpr = llvm::dyn_cast<clang::Expr>(child);
-                        if (subExpr == nullptr) { return expr; }
-                        if (const auto* effect = unsupportedEffect(subExpr, reachesStd)) { return effect; }
+                        if (subExpr == nullptr) { return fail(where, "expression contains an unsupported statement"); }
+                        if (!validateExpr(subExpr, effects)) { return false; }
                     }
-                    return nullptr;
+                    return true;
                 }
 
                 const clang::ASTContext& ast_;
+                PredicateEffects effects_;
+                clang::SourceLocation failureLocation_;
+                llvm::StringRef failureReason_;
                 std::unordered_set<const clang::FunctionDecl*> active_;
-                std::unordered_set<const clang::FunctionDecl*> verified_;
+                std::unordered_map<const clang::FunctionDecl*, PredicateEffects> verified_;
         };
 
         class RawLambda {
@@ -415,42 +664,50 @@ namespace akkara::query_plugin {
                 RawLambda(const clang::ASTContext& ast, const clang::LambdaExpr& lambda)
                     : ast_{ast}, lambda_{lambda}, parameter_{lambda.getCallOperator()->getParamDecl(0)} {}
 
-                [[nodiscard]] bool analyze(const clang::Expr* predicate) {
+                [[nodiscard]] bool analyze(const clang::Expr* predicate, const PredicateEffects& effects) {
+                    if (lambda_.isGenericLambda()) { return fallback("generic lambda keeps its original instantiated entity type"); }
+                    if (effects.requiresDecodedEntity) { return fallback("predicate requires the original entity or callable lifetime"); }
                     const auto* op = lambda_.getCallOperator();
                     const auto* qualifiedType = op->getType()->getAs<clang::FunctionProtoType>();
-                    if (op->isConsteval() || (!op->getReturnType()->isArithmeticType() && !op->getReturnType()->isEnumeralType())) { return false; }
-                    if (qualifiedType->hasExceptionSpec() || lambda_.isGenericLambda() || parameter_->getIdentifier() == nullptr ||
-                        !parameter_->getType()->isLValueReferenceType()) { return false; }
+                    if (op->isConsteval() || qualifiedType->hasExceptionSpec() || qualifiedType->hasTrailingReturn() ||
+                        (!op->getReturnType()->isArithmeticType() && !op->getReturnType()->isEnumeralType())) {
+                        return fallback("predicate signature must be preserved");
+                    }
+                    if (parameter_->getIdentifier() == nullptr || !parameter_->getType()->isLValueReferenceType()) {
+                        return fallback("raw evaluation requires a named const entity reference");
+                    }
 
                     const auto type = parameter_->getType()->getPointeeType();
                     entity_ = type->getAsCXXRecordDecl();
                     if (!type.isConstQualified() || type.isVolatileQualified() || entity_ == nullptr ||
                         !entity_->isAggregate() || entity_->isUnion() || entity_->getNumBases() != 0 ||
-                        entity_->getIdentifier() == nullptr) { return false; }
+                        entity_->getIdentifier() == nullptr) { return fallback("entity does not expose a supported aggregate layout"); }
 
                     for (const auto& capture : lambda_.captures()) {
-                        if (!capture.capturesVariable()) { return false; }
+                        if (!capture.capturesVariable()) { return fallback("predicate captures this"); }
                         if (capture.getCaptureKind() == clang::LCK_ByRef) { hasReferenceCapture_ = true; }
                     }
 
                     const auto range = fileRange(lambda_.getSourceRange());
                     const auto parameterRange = fileRange(parameter_->getSourceRange());
                     if (range.isInvalid() || parameterRange.isInvalid() ||
-                        lambda_.getBody()->getBeginLoc().isMacroID()) { return false; }
+                        lambda_.getBody()->getBeginLoc().isMacroID()) { return fallback("predicate source cannot be rewritten"); }
                     range_ = range;
                     if (!addEdit(parameterRange, "const auto& " + parameter_->getNameAsString()) ||
-                        !collect(predicate) || fields_.empty()) { return false; }
+                        !collect(predicate) || fields_.empty()) { return fallback("predicate has no rewritable field access"); }
                     RemainingRowUses rowUses{*parameter_, rewrittenUses_};
-                    if (!rowUses.TraverseStmt(const_cast<clang::Expr*>(predicate))) { return false; }
+                    if (!rowUses.TraverseStmt(const_cast<clang::Expr*>(predicate))) {
+                        return fallback("predicate uses the entity or a field in a type-sensitive context");
+                    }
 
                     // Recover the type as spelled so local types and aliases stay in scope.
                     const auto* typeInfo = parameter_->getTypeSourceInfo();
                     const auto refLoc = typeInfo->getTypeLoc().getAs<clang::LValueReferenceTypeLoc>();
-                    if (!refLoc) { return false; }
+                    if (!refLoc) { return fallback("entity type cannot be recovered from source"); }
                     const auto typeRange = fileRange(refLoc.getPointeeLoc().getSourceRange());
-                    if (typeRange.isInvalid()) { return false; }
+                    if (typeRange.isInvalid()) { return fallback("entity type cannot be recovered from source"); }
                     const auto entityText = clang::Lexer::getSourceText(typeRange, ast_.getSourceManager(), ast_.getLangOpts());
-                    if (entityText.empty()) { return false; }
+                    if (entityText.empty()) { return fallback("entity type cannot be recovered from source"); }
                     const std::string entityType = "::std::remove_cv_t<" + entityText.str() + ">";
                     guardsOnly_ = !hasReferenceCapture_ && collectIndexGuards(predicate);
                     prefix_ = "::akkaradb::query::detail::";
@@ -475,6 +732,10 @@ namespace akkara::query_plugin {
                     return true;
                 }
 
+                [[nodiscard]] llvm::StringRef fallbackReason() const { return fallbackReason_; }
+                [[nodiscard]] bool hasIndexBounds() const { return !indexBounds_.empty(); }
+                [[nodiscard]] bool hasReferenceCapture() const { return hasReferenceCapture_; }
+
                 bool apply(clang::Rewriter& rewriter) const {
                     // Keep capture initializers intact. They may contain their own queries.
                     for (const auto& edit : edits_) {
@@ -494,6 +755,11 @@ namespace akkara::query_plugin {
                 }
 
             private:
+                bool fallback(llvm::StringRef reason) {
+                    if (fallbackReason_.empty()) { fallbackReason_ = reason; }
+                    return false;
+                }
+
                 class RemainingRowUses final : public clang::RecursiveASTVisitor<RemainingRowUses> {
                     public:
                         RemainingRowUses(const clang::ParmVarDecl& parameter, const std::unordered_set<unsigned>& rewritten)
@@ -564,12 +830,31 @@ namespace akkara::query_plugin {
                     });
                 }
 
+                [[nodiscard]] bool stableIntegerExpression(const clang::Expr* expr) const {
+                    expr = expr->IgnoreParens();
+                    if (!expr->getType()->isIntegerType() || expr->getType().isVolatileQualified()) { return false; }
+                    if (llvm::isa<clang::IntegerLiteral, clang::CharacterLiteral, clang::CXXBoolLiteralExpr>(expr)) { return true; }
+                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
+                        const auto* variable = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
+                        return variable != nullptr && variable->isUsableInConstantExpressions(ast_);
+                    }
+                    if (!llvm::isa<clang::CastExpr, clang::UnaryOperator, clang::BinaryOperator,
+                        clang::ConditionalOperator, clang::InitListExpr>(expr)) { return false; }
+                    const auto children = expr->children();
+                    return std::all_of(children.begin(), children.end(), [&](const clang::Stmt* child) {
+                        const auto* sub = llvm::dyn_cast_or_null<clang::Expr>(child);
+                        return sub != nullptr && stableIntegerExpression(sub);
+                    });
+                }
+
                 bool addIndexBound(const clang::FieldDecl& field, llvm::StringRef op, const clang::Expr* limit) {
+                    if (field.isMutable() || field.isBitField() || field.getType().isVolatileQualified()) { return false; }
                     limit = limit->IgnoreUnlessSpelledInSource()->IgnoreParens();
                     const auto fieldType = field.getType();
                     if (fieldType->isIntegerType()) {
                         if (!limit->getType()->isIntegerType() ||
-                            (!ownedCapture(limit) && !limit->getIntegerConstantExpr(ast_))) { return false; }
+                            (!ownedCapture(limit) &&
+                                (!stableIntegerExpression(limit) || !limit->getIntegerConstantExpr(ast_)))) { return false; }
                     }
                     else {
                         if (!narrowString(fieldType)) { return false; }
@@ -685,7 +970,7 @@ namespace akkara::query_plugin {
                         field == nullptr || field->isBitField() || field->isMutable() ||
                         field->getType()->isReferenceType() || field->getType().isVolatileQualified() ||
                         field->getParent()->getCanonicalDecl() != entity_->getCanonicalDecl() ||
-                        !canReadField(field->getType())) { return false; }
+                        !canReadField(field->getType())) { return fallback("field type or layout requires decoded access"); }
                     if (std::find(fields_.begin(), fields_.end(), field) == fields_.end()) { fields_.push_back(field); }
                     rewrittenUses_.insert(base->getLocation().getRawEncoding());
                     return addEdit(fileRange(member.getSourceRange()), slotName(*field) + std::string{suffix});
@@ -715,9 +1000,13 @@ namespace akkara::query_plugin {
                 }
 
                 bool collect(const clang::Expr* expr) {
-                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) { return ref->getDecl() != parameter_; }
+                    if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
+                        return ref->getDecl() != parameter_ || fallback("predicate uses the whole entity");
+                    }
                     if (llvm::isa<clang::LambdaExpr, clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr,
-                            clang::CXXTypeidExpr>(expr)) { return !referencesParameter(expr); }
+                            clang::CXXTypeidExpr>(expr)) {
+                        return !referencesParameter(expr) || fallback("nested callback or type expression needs the original entity");
+                    }
                     if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
                         if (unary->getOpcode() == clang::UO_AddrOf) { return !referencesParameter(expr); }
                     }
@@ -753,6 +1042,7 @@ namespace akkara::query_plugin {
                 std::vector<IndexBoundSource> indexBounds_;
                 bool guardsOnly_ = false;
                 bool hasReferenceCapture_ = false;
+                llvm::StringRef fallbackReason_;
         };
 
         class QueryCallVisitor final : public clang::RecursiveASTVisitor<QueryCallVisitor> {
@@ -775,19 +1065,34 @@ namespace akkara::query_plugin {
                     const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(call->getArg(0)->IgnoreUnlessSpelledInSource()->IgnoreParens());
                     if (lambda == nullptr || lambda->getCallOperator()->getNumParams() != 1 ||
                         !visited_.insert(lambda->getBeginLoc().getRawEncoding()).second) { return true; }
-                    const auto* ret = returnedExpression(lambda->getBody());
-                    if (ret == nullptr) {
-                        diagnose(lambda->getBeginLoc(), "body must contain exactly one return expression");
-                        return true;
+                    PredicateValidation validation{context_};
+                    clang::QualType entity;
+                    if (const auto* definition = table->getDefinition()) {
+                        for (const auto* member : definition->lookup(&context_.Idents.get("Entity"))) {
+                            if (const auto* alias = llvm::dyn_cast<clang::TypedefNameDecl>(member)) { entity = alias->getUnderlyingType(); }
+                        }
                     }
-                    if (const auto* effect = PredicateValidation{context_}.unsupportedEffect(ret)) {
-                        diagnose(effect->getExprLoc(), "predicate must be read-only; mutation and unrecognized calls are unsupported");
+                    if (!validation.validate(*lambda, entity)) {
+                        auto& diagnostics = context_.getDiagnostics();
+                        const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error,
+                            "AkkaraDB query predicate must be read-only: %0");
+                        diagnostics.Report(validation.failureLocation(), id) << validation.failureReason();
                         return true;
                     }
 
                     RawLambda lowering{context_, *lambda};
-                    const bool generated = lowering.analyze(ret);
-                    if (dump_) { llvm::errs() << "[akkara-query] " << (generated ? "aot_raw" : "aot_decoded") << '\n'; }
+                    const auto& effects = validation.effects();
+                    const bool generated = lowering.analyze(returnedExpression(lambda->getBody()), effects);
+                    if (dump_) {
+                        auto& diagnostics = context_.getDiagnostics();
+                        const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Remark,
+                            "AkkaraDB query accepted: %0, read_only=yes, may_throw=%1, observes_external_state=%2, %3");
+                        const auto detail = !generated ? lowering.fallbackReason() :
+                            lowering.hasIndexBounds() ? "leading index bounds extracted" :
+                            lowering.hasReferenceCapture() ? "reference capture disables index bounds" : "no safe leading index bounds";
+                        diagnostics.Report(lambda->getBeginLoc(), id) << (generated ? "aot_raw" : "aot_decoded")
+                            << (effects.mayThrow ? "yes" : "no") << (effects.observesExternalState ? "yes" : "no") << detail;
+                    }
                     if (rewriter_ != nullptr && generated) {
                         if (!lowering.apply(*rewriter_)) {
                             diagnose(lambda->getBeginLoc(), "could not rewrite Raw predicate");

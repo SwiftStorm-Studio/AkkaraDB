@@ -4599,11 +4599,22 @@ decode uses the entity adapter and performs reference binding and immutable
 field setup. For recognized operations on direct string fields, the rewriter
 can use a checked view of the encoded bytes during the operation. The size and
 emptiness of fixed-width vectors and presence of fixed-width optionals can
-also be read directly. Other operations use the field's normal adapter and
-C++ type. Other accepted predicates execute against the decoded entity.
+also be read directly with the built-in BinPack layouts. Custom container
+adapters use their normal field decode. Other accepted predicates execute
+against the decoded entity with their original callable and C++ types.
+Inline predicates are validated through their resolved calls and callbacks.
+The validator checks standard-library element types and policies, verifies
+visible helper bodies, and reports unverified operations at their source
+locations. Read-only validation tracks possible exceptions and observation
+of external state separately. A `dump` remark explains Raw eligibility and
+index bound extraction. Passing a named predicate uses the ordinary decoded
+entry point.
+
 The rewriter extracts leading index conditions for direct integral
 comparisons, string equality, and `std::string::starts_with`. Operands can be
-literals, integral constant expressions, or owned scalar/string captures.
+literals, integral constant expressions without calls, or owned scalar/string
+captures. Integral comparisons must preserve the stored field order under
+C++ promotions.
 The planner can intersect bounds on the same index and union up to 32
 individually indexed equality terms. Reference-capturing predicates use live
 values and omit extracted bounds. Expressions with a potentially throwing
@@ -4657,7 +4668,13 @@ MemTable workload. Its arguments are row count, sample count, payload bytes,
 and minimum score (0–99). It compares decoded, typed and erased Raw, cached
 and uncached field reads, string materialization and byte-view operations,
 primary and secondary lookups, ordered unions, and cost-based planning.
-The executable checks the expected match count for each path before timing.
+The executable checks each path's plan and expected match count before
+timing. The named decoded baseline stays decoded in a rewrite build, and
+the inline comparison case identifies its actual mode. Separate stderr
+rows report construction, planning with explanation formatting, direct
+scalar predicate evaluation, and filtering with result collection. These
+measurements cover distinct workloads and cannot be added as a breakdown
+of execution time.
 Build the `akkaradb_aot_query_benchmark` target and run it with
 `100000 21 256 95` to time 100,000 rows over 21 runs with a 5% match rate
 for the scan predicates.

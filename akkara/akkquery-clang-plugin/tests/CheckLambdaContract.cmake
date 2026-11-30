@@ -3,6 +3,7 @@ function(check_lambda case expected raw_count)
     execute_process(
             COMMAND "${CLANGXX}" -x c++ -std=c++23 -fsyntax-only "-DCONTRACT_CASE=${case}"
                 -Xclang -load -Xclang "${PLUGIN}" -Xclang -add-plugin -Xclang akkara-query
+                -Xclang -plugin-arg-akkara-query -Xclang dump
                 -Xclang -plugin-arg-akkara-query -Xclang rewrite
                 -Xclang -plugin-arg-akkara-query -Xclang "rewrite-output=${OUTPUT}"
                 "${CMAKE_CURRENT_LIST_DIR}/LambdaContract.cpp.in"
@@ -16,6 +17,13 @@ function(check_lambda case expected raw_count)
         list(LENGTH evaluators actual_raw_count)
         if(NOT actual_raw_count EQUAL raw_count)
             message(FATAL_ERROR "Case ${case} generated ${actual_raw_count} Raw evaluators, expected ${raw_count}")
+        endif()
+        if(case EQUAL 33 AND NOT diagnostic MATCHES "generic lambda keeps its original instantiated entity type")
+            message(FATAL_ERROR "Generic fallback reason missing: ${diagnostic}")
+        endif()
+        if(case EQUAL 34 AND (NOT diagnostic MATCHES "may_throw=yes" OR
+                NOT diagnostic MATCHES "reference capture disables index bounds"))
+            message(FATAL_ERROR "Effect and bound decisions missing: ${diagnostic}")
         endif()
         execute_process(
                 COMMAND "${CLANGXX}" -std=c++23 -fsyntax-only "-DCONTRACT_CASE=${case}" "${OUTPUT}"
@@ -46,7 +54,28 @@ check_lambda(14 "predicate must be read-only" 0)
 check_lambda(15 "" 2)
 check_lambda(16 "predicate must be read-only" 0)
 check_lambda(17 "" 3)
-check_lambda(18 "" 4)
+check_lambda(18 "" 3)
 check_lambda(19 "predicate must be read-only" 0)
 check_lambda(20 "predicate must be read-only" 0)
 check_lambda(21 "predicate must be read-only" 0)
+check_lambda(22 "mutable lambdas" 0)
+check_lambda(23 "expression may modify state" 0)
+check_lambda(24 "volatile access" 0)
+check_lambda(25 "const_cast is unsupported" 0)
+check_lambda(26 "non-const member call|call target has no supported definition" 0)
+check_lambda(27 "indirect call cannot be verified" 0)
+check_lambda(28 "expression may modify state" 0)
+check_lambda(29 "constructor cannot be verified" 0)
+check_lambda(30 "destructor cannot be verified" 0)
+check_lambda(31 "unverified element types or policies" 0)
+check_lambda(32 "unverified element types or policies" 0)
+check_lambda(33 "" 3)
+check_lambda(34 "" 4)
+check_lambda(35 "unverified element types or policies" 0)
+check_lambda(36 "expression may modify state" 0)
+check_lambda(37 "implicit entity constructor conversion cannot be verified" 0)
+check_lambda(38 "call target has no supported definition" 0)
+check_lambda(39 "callback capture copy, move, or destruction cannot be verified" 0)
+check_lambda(40 "standard-library constructor has unverified arguments" 0)
+check_lambda(41 "expression may modify state" 0)
+check_lambda(42 "" 2)

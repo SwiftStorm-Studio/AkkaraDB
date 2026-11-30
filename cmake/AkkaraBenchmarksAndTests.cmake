@@ -220,6 +220,9 @@ if (AKKARADB_BUILD_TESTS)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/smoke/akkengine_latency_benchmark_smoke.cmake
     )
     set_tests_properties(akkaradb_akkengine_latency_benchmark_smoke PROPERTIES TIMEOUT 120 LABELS "benchmark;cli")
+    add_test(NAME akkaradb_aot_query_benchmark_smoke
+            COMMAND akkaradb_aot_query_benchmark 100 1 32 95)
+    set_tests_properties(akkaradb_aot_query_benchmark_smoke PROPERTIES TIMEOUT 30 LABELS "benchmark;query")
 endif ()
 
 # Exercise the internal record factories without adding shared-library exports.
@@ -342,7 +345,7 @@ list(APPEND AKKARADB_SMOKE_TEST_TARGETS ${AKKARADB_API_SMOKE_TEST_TARGETS})
 
 if (AKKARADB_BUILD_TESTS)
     add_custom_target(akkaradb_tests DEPENDS ${AKKARADB_SMOKE_TEST_TARGETS}
-            akkaradb_akkengine_latency_benchmark akkaradb_memtable_scaling_benchmark)
+            akkaradb_akkengine_latency_benchmark akkaradb_memtable_scaling_benchmark akkaradb_aot_query_benchmark)
     if (WIN32 AND BUILD_SHARED_LIBS)
         add_custom_command(TARGET akkaradb POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E make_directory "${AKKARADB_TEST_OUTPUT_DIR}"

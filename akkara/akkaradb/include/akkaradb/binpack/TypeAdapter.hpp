@@ -333,6 +333,8 @@ namespace akkaradb::binpack {
 
     template <>
     struct TypeAdapter<std::vector<uint8_t>> {
+        static constexpr bool hasQueryCountPrefix = true;
+
         template <typename Out>
         static void write(const std::vector<uint8_t>& v, Out& out) {
             detail::writeU32(static_cast<uint32_t>(v.size()), out);
@@ -357,6 +359,8 @@ namespace akkaradb::binpack {
 
     template <typename T>
     struct TypeAdapter<std::optional<T>> {
+        static constexpr bool hasQueryPresenceFlag = true;
+
         template <typename Out>
         static void write(const std::optional<T>& v, Out& out) {
             out.push_back(v.has_value() ? 1u : 0u);
@@ -380,6 +384,8 @@ namespace akkaradb::binpack {
 
     template <typename T>
     struct TypeAdapter<std::vector<T>> {
+        static constexpr bool hasQueryCountPrefix = true;
+
         template <typename Out>
         static void write(const std::vector<T>& v, Out& out) {
             detail::writeU32(static_cast<uint32_t>(v.size()), out);

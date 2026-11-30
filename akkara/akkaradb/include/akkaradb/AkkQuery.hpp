@@ -176,7 +176,7 @@ namespace akkaradb::query::detail {
         [[nodiscard]] auto size() const {
             using Container = std::remove_cvref_t<decltype(get())>;
             using Value = typename Container::value_type;
-            if constexpr (fixedQueryWireType<Value> && std::is_same_v<Container, std::vector<Value>>) {
+            if constexpr (fixedQueryWireType<Value> && requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
                 constexpr auto width = std::is_same_v<Value, bool> ? 1 : sizeof(Value);
                 auto bytes = row.template fieldBytes<Index>();
                 const auto count = binpack::detail::readU32(bytes);
@@ -191,19 +191,22 @@ namespace akkaradb::query::detail {
         [[nodiscard]] bool empty() const { return size() == 0; }
 
         [[nodiscard]] bool has_value() const {
-            using Value = typename std::remove_cvref_t<decltype(get())>::value_type;
-            auto bytes = row.template fieldBytes<Index>();
-            const bool present = binpack::detail::readU8(bytes) != 0;
-            if (!present) {
-                if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing bytes in empty optional"); }
-                return false;
+            using Optional = std::remove_cvref_t<decltype(get())>;
+            if constexpr (requires { requires binpack::TypeAdapter<Optional>::hasQueryPresenceFlag; }) {
+                auto bytes = row.template fieldBytes<Index>();
+                const bool present = binpack::detail::readU8(bytes) != 0;
+                if (!present) {
+                    if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing bytes in empty optional"); }
+                    return false;
+                }
+                using Value = typename Optional::value_type;
+                if constexpr (fixedQueryWireType<Value>) {
+                    constexpr auto width = std::is_same_v<Value, bool> ? 1 : sizeof(Value);
+                    if (bytes.size() != width) { throw std::runtime_error("AkkaraDB query: invalid BinPack optional size"); }
+                    return true;
+                }
             }
-            if constexpr (fixedQueryWireType<Value>) {
-                constexpr auto width = std::is_same_v<Value, bool> ? 1 : sizeof(Value);
-                if (bytes.size() != width) { throw std::runtime_error("AkkaraDB query: invalid BinPack optional size"); }
-                return true;
-            }
-            else { return get().has_value(); }
+            return get().has_value();
         }
     };
 
