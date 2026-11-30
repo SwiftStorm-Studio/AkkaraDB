@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -428,7 +429,8 @@ namespace akkara::query_plugin {
                         entity_->getIdentifier() == nullptr) { return false; }
 
                     for (const auto& capture : lambda_.captures()) {
-                        if (capture.getCaptureKind() != clang::LCK_ByCopy || !capture.capturesVariable()) { return false; }
+                        if (!capture.capturesVariable()) { return false; }
+                        if (capture.getCaptureKind() == clang::LCK_ByRef) { hasReferenceCapture_ = true; }
                     }
 
                     const auto range = fileRange(lambda_.getSourceRange());
@@ -450,7 +452,7 @@ namespace akkara::query_plugin {
                     const auto entityText = clang::Lexer::getSourceText(typeRange, ast_.getSourceManager(), ast_.getLangOpts());
                     if (entityText.empty()) { return false; }
                     const std::string entityType = "::std::remove_cv_t<" + entityText.str() + ">";
-                    guardsOnly_ = collectIndexGuards(predicate);
+                    guardsOnly_ = !hasReferenceCapture_ && collectIndexGuards(predicate);
                     prefix_ = "::akkaradb::query::detail::";
                     prefix_ += indexBounds_.empty() ? "makeAotPredicate<" : "makeIndexedAotPredicate<";
                     prefix_ += entityType + ">(";
@@ -676,6 +678,42 @@ namespace akkara::query_plugin {
                     return false;
                 }
 
+                bool rewriteField(const clang::MemberExpr& member, std::string_view suffix) {
+                    const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(member.getBase()->IgnoreParenImpCasts());
+                    const auto* field = llvm::dyn_cast<clang::FieldDecl>(member.getMemberDecl());
+                    if (member.isArrow() || base == nullptr || base->getDecl() != parameter_ ||
+                        field == nullptr || field->isBitField() || field->isMutable() ||
+                        field->getType()->isReferenceType() || field->getType().isVolatileQualified() ||
+                        field->getParent()->getCanonicalDecl() != entity_->getCanonicalDecl() ||
+                        !canReadField(field->getType())) { return false; }
+                    if (std::find(fields_.begin(), fields_.end(), field) == fields_.end()) { fields_.push_back(field); }
+                    rewrittenUses_.insert(base->getLocation().getRawEncoding());
+                    return addEdit(fileRange(member.getSourceRange()), slotName(*field) + std::string{suffix});
+                }
+
+                [[nodiscard]] std::optional<std::string_view> fieldOperation(const clang::CXXMemberCallExpr& call) const {
+                    const auto* method = call.getMethodDecl();
+                    const auto* object = call.getImplicitObjectArgument();
+                    if (method == nullptr || object == nullptr || directField(object) == nullptr) { return std::nullopt; }
+                    const auto name = method->getNameAsString();
+                    const auto type = object->getType();
+                    if (narrowString(type) &&
+                        oneOf(name, {"size", "length", "empty", "starts_with", "ends_with", "find", "rfind"})) {
+                        for (const auto* argument : call.arguments()) {
+                            if (llvm::isa<clang::CXXDefaultArgExpr>(argument)) { continue; }
+                            const auto input = argument->IgnoreUnlessSpelledInSource()->getType();
+                            if (!input->isIntegerType() && !input->isPointerType() && !input->isConstantArrayType() &&
+                                !isStandardString(input->getAsCXXRecordDecl())) { return std::nullopt; }
+                        }
+                        return ".stringView()";
+                    }
+                    if (call.getNumArgs() == 0 && isStandardRecord(method->getParent())) {
+                        if (method->getParent()->getName() == "vector" && oneOf(name, {"size", "empty"})) { return ""; }
+                        if (method->getParent()->getName() == "optional" && name == "has_value") { return ""; }
+                    }
+                    return std::nullopt;
+                }
+
                 bool collect(const clang::Expr* expr) {
                     if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) { return ref->getDecl() != parameter_; }
                     if (llvm::isa<clang::LambdaExpr, clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr,
@@ -683,18 +721,16 @@ namespace akkara::query_plugin {
                     if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
                         if (unary->getOpcode() == clang::UO_AddrOf) { return !referencesParameter(expr); }
                     }
+                    if (const auto* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr)) {
+                        if (const auto operation = fieldOperation(*call)) {
+                            const auto* member = llvm::cast<clang::MemberExpr>(call->getImplicitObjectArgument()->IgnoreParenImpCasts());
+                            return rewriteField(*member, *operation) &&
+                                std::all_of(call->arg_begin(), call->arg_end(), [&](const auto* arg) { return collect(arg); });
+                        }
+                    }
                     if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
                         const auto* base = llvm::dyn_cast<clang::DeclRefExpr>(member->getBase()->IgnoreParenImpCasts());
-                        if (base != nullptr && base->getDecl() == parameter_) {
-                            const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
-                            if (member->isArrow() || field == nullptr || field->isBitField() || field->isMutable() ||
-                                field->getType()->isReferenceType() || field->getType().isVolatileQualified() ||
-                                field->getParent()->getCanonicalDecl() != entity_->getCanonicalDecl() ||
-                                !canReadField(field->getType())) { return false; }
-                            if (std::find(fields_.begin(), fields_.end(), field) == fields_.end()) { fields_.push_back(field); }
-                            rewrittenUses_.insert(base->getLocation().getRawEncoding());
-                            return addEdit(fileRange(member->getSourceRange()), slotName(*field) + ".get()");
-                        }
+                        if (base != nullptr && base->getDecl() == parameter_) { return rewriteField(*member, ".get()"); }
                     }
                     for (const auto* child : expr->children()) {
                         if (child == nullptr) { continue; }
@@ -716,6 +752,7 @@ namespace akkara::query_plugin {
                 std::string indexCode_;
                 std::vector<IndexBoundSource> indexBounds_;
                 bool guardsOnly_ = false;
+                bool hasReferenceCapture_ = false;
         };
 
         class QueryCallVisitor final : public clang::RecursiveASTVisitor<QueryCallVisitor> {
@@ -729,7 +766,7 @@ namespace akkara::query_plugin {
                     const auto name = method->getNameAsString();
                     const auto* owner = method->getParent();
                     const auto* table = name == "query" ? owner :
-                        (name == "where" && owner->getName() == "QueryView" ?
+                        (name == "where" && oneOf(owner->getName(), {"QueryView", "BasicQueryView"}) ?
                             llvm::dyn_cast<clang::CXXRecordDecl>(owner->getDeclContext()) : nullptr);
                     if (table == nullptr || table->getName() != "PackedTable") { return true; }
                     const auto* ns = llvm::dyn_cast<clang::NamespaceDecl>(table->getDeclContext());

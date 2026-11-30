@@ -23,12 +23,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <concepts>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <forward_list>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -53,10 +56,51 @@ namespace akkaradb {
             std::array<std::mutex, stripeCount> stripes;
             std::mutex rowIdMutex;
             RowId nextUnreserved = 0;
-            std::mutex queryIndexMutex;
-            size_t activeTableWrites = 0;
-            uint64_t tableWriteEpoch = 0;
-            std::vector<std::array<uint8_t, 8>> coveredIndexes;
+            struct IndexCoverage {
+                const std::array<uint8_t, 8> prefix;
+                IndexCoverage* const next;
+                std::atomic<uint64_t> invalidations{1};
+                std::atomic<uint64_t> verified{0};
+
+                [[nodiscard]] bool covered() const noexcept { return invalidations.load() == verified.load(); }
+
+                void publish(uint64_t generation) noexcept {
+                    auto previous = verified.load();
+                    while (previous < generation && !verified.compare_exchange_weak(previous, generation)) {}
+                }
+            };
+
+            // Each mutation increments one counter on entry and the other on exit.
+            // Matching samples before and after capture certify a write-free interval.
+            std::atomic<uint64_t> writesStarted{0};
+            std::atomic<uint64_t> writesFinished{0};
+
+            [[nodiscard]] std::optional<uint64_t> idleWriteStamp() const noexcept {
+                const auto started = writesStarted.load();
+                if (writesFinished.load() != started) { return std::nullopt; }
+                return started;
+            }
+
+            // Published nodes remain valid for the lifetime shared by the table handles.
+            std::mutex queryIndexRegistrationMutex;
+            std::forward_list<IndexCoverage> queryIndexes;
+            std::atomic<IndexCoverage*> firstQueryIndex{nullptr};
+
+            [[nodiscard]] IndexCoverage* findQueryIndex(const std::array<uint8_t, 8>& prefix) const noexcept {
+                for (auto* index = firstQueryIndex.load(); index != nullptr; index = index->next) {
+                    if (index->prefix == prefix) { return index; }
+                }
+                return nullptr;
+            }
+
+            [[nodiscard]] IndexCoverage& registerQueryIndex(const std::array<uint8_t, 8>& prefix) {
+                if (auto* index = findQueryIndex(prefix)) { return *index; }
+                std::lock_guard lock{queryIndexRegistrationMutex};
+                if (auto* index = findQueryIndex(prefix)) { return *index; }
+                auto& index = queryIndexes.emplace_front(prefix, firstQueryIndex.load());
+                firstQueryIndex.store(&index);
+                return index;
+            }
         };
     }
 
@@ -327,6 +371,7 @@ namespace akkaradb {
     std::shared_ptr<detail::PackedTableWriters> writers_;
     bool atomicPutSupported_ = false;
     std::vector<IndexDef> indexes_;
+    std::optional<QueryStatistics> queryStatistics_;
     std::vector<PrefixIndexDef> prefixIndexes_;
     std::vector<RefFieldDef> refFields_;
     std::vector<ForeignKeyDef> foreignKeys_;

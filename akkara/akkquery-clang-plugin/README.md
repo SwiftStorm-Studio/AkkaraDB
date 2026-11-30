@@ -13,8 +13,8 @@ auto count = activeAdults.count();
 ```
 
 The rewriter keeps standard-library calls in the generated C++ and reads
-supported fields in their original types. It decodes each referenced
-field at most once per predicate evaluation, at first use. For example,
+supported fields in their original types. Raw predicates share the cache for
+each candidate, including across chained `where()` calls. For example,
 both iterators in `std::accumulate(row.scores.begin(), row.scores.end(), 0)`
 refer to the same vector, and a short-circuit guard can skip a field read.
 
@@ -34,7 +34,12 @@ The plugin recognizes these read-only operations:
 Supported field types include numeric types, `std::string`, and BinPack
 containers such as `std::vector`, `std::array`, `std::optional`, maps,
 pairs, and tuples of supported values. A selected string or vector is
-materialized using its BinPack adapter. Standard-library support does not
+materialized using its BinPack adapter when the original value is needed.
+Direct `std::string` observers and matching search overloads can use checked
+BinPack byte views for the duration of the call. The rewriter also recognizes
+size and emptiness for fixed-width vectors and presence for fixed-width
+optionals. Other overloads and variable-width element operations use the
+normal adapter. Standard-library support does not
 add a storage codec. For example, `std::variant` can be a captured value,
 and an entity with a custom Variant codec can use decoded evaluation.
 
@@ -63,8 +68,11 @@ The plugin requires a single return expression for inline predicates and
 inline callbacks. It diagnoses mutation and unrecognized calls, and checks
 callbacks supplied to the supported algorithms. Accepted predicates that
 need the original entity run against decoded rows, including predicates that
-capture the row in a nested lambda. Reference captures keep ordinary C++
-borrowing semantics. The plugin is optional.
+capture the row in a nested lambda. Eligible predicates with reference
+captures can use raw reads and keep ordinary C++ borrowing semantics. The
+rewriter omits index bounds for those predicates. Generic entry predicates
+and nested entity field access currently use the decoded path. The plugin
+is optional, and typed predicate chains work with and without it.
 
 ## Automatic indexes
 
@@ -73,11 +81,16 @@ index, or a prefix index. Leading integral comparisons, string equality,
 and `std::string::starts_with` provide bounds. The planner combines bounds
 on the same index and can union indexed equality alternatives from `||`.
 The original predicate still evaluates each candidate, including the
-remaining conditions. Use `explain()` to see the access path.
+remaining conditions. Use `explain()` to see the access path, predicate
+mode, selected bounds, snapshot mode, and available cost estimates.
+`analyzeQueryStatistics()` enables sample-based estimates on one local table
+handle. Planning uses fixed priorities when the relevant statistics are
+unavailable.
 
 Secondary and prefix access uses a common local snapshot for index and row
 reads. An incomplete index or an unavailable snapshot causes another safe
-access path to be selected. Results remain in primary-key order.
+access path to be selected. Results remain in primary-key order. Equality
+unions merge ordered candidate streams and remove duplicate primary keys.
 
 ## Build and rewrite
 

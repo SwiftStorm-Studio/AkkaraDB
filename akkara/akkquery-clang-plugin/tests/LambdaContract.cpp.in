@@ -33,15 +33,20 @@ namespace akkaradb {
             return predicate;
         }
 
+        template <typename Row, typename Getter>
+        struct Field {
+            const Row& row;
+            Getter accessor;
+
+            decltype(auto) get() const { return accessor(row); }
+            std::string_view stringView() const { return get(); }
+            auto size() const { return get().size(); }
+            bool empty() const { return get().empty(); }
+            bool has_value() const { return get().has_value(); }
+        };
+
         template <unsigned Index, typename Row, typename Getter>
-        auto makeAotField(const Row& row, Getter get) {
-            struct Field {
-                const Row& row;
-                Getter accessor;
-                decltype(auto) get() { return accessor(row); }
-            };
-            return Field{row, get};
-        }
+        auto makeAotField(const Row& row, Getter get) { return Field<Row, Getter>{row, get}; }
     }
 
     template <typename Row>

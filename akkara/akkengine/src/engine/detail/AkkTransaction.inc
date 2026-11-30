@@ -144,20 +144,27 @@ class AkkEngine::Transaction::Impl {
                 }
             }
         }
-        static std::optional<std::vector<uint8_t>> snapshotGet(
-            const Engine::TransactionReadSnapshot& snapshot, std::span<const uint8_t> key) {
+        static bool snapshotGetInto(const Engine::TransactionReadSnapshot& snapshot,
+            std::span<const uint8_t> key, std::vector<uint8_t>& value) {
             const auto& source = snapshot.source;
             auto mt = source.memtable.get(key);
             auto st = source.sst.get(key);
+            const auto materialize = [&](uint8_t flags, std::span<const uint8_t> bytes) {
+                if ((flags & MemHdr16::FLAG_BLOB) == 0) { value.assign(bytes.begin(), bytes.end()); }
+                else { value = Engine::materializeQueryValue(flags, bytes, source.storage->blobManager.get()); }
+                return true;
+            };
             if (mt && (!st || mt->seq() >= st->seq)) {
-                if (mt->isTombstone()) { return {}; }
-                return Engine::materializeQueryValue(mt->flags(), mt->value(), source.storage->blobManager.get());
+                return !mt->isTombstone() && materialize(mt->flags(), mt->value());
             }
-            if (st) {
-                if (st->isTombstone()) { return {}; }
-                return Engine::materializeQueryValue(st->flags, st->value, source.storage->blobManager.get());
-            }
-            return {};
+            return st && !st->isTombstone() && materialize(st->flags, st->value);
+        }
+
+        static std::optional<std::vector<uint8_t>> snapshotGet(
+            const Engine::TransactionReadSnapshot& snapshot, std::span<const uint8_t> key) {
+            std::vector<uint8_t> value;
+            if (!snapshotGetInto(snapshot, key, value)) { return std::nullopt; }
+            return value;
         }
 
         static core::ArenaGenerator<ScanRecordView> scanRows(std::shared_ptr<Engine::TransactionReadSnapshot> snapshot,

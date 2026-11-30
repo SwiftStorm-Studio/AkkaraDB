@@ -4570,9 +4570,14 @@ aggregate adapter.
 
 `PackedTable::query()` starts an unfiltered view. `query(predicate)` and
 `where(predicate)` accept const-callable C++ predicates on the entity.
-Predicates are stored by value and applied in the order added, with
+Predicates are owned by the view and applied in the order added, with
 short-circuit evaluation. Ordinary C++ capture rules apply. Referenced objects
-must remain valid throughout evaluation.
+must remain valid throughout evaluation. `query(predicate)` returns a typed
+view whose chained `where()` calls can inline into one native evaluation loop.
+Each `where()` changes that view's type. Use `query()` for a dynamic chain, or
+convert a typed view to `PackedTable::QueryView` implicitly or with `erase()`.
+Stateful and move-only predicates share ownership across copied views and
+iterators.
 
 The view reads one table in encoded primary-key order. `limit(n)` caps
 matches after all filters, repeated limits use the smallest cap, and a zero
@@ -4589,28 +4594,73 @@ The optional Clang plugin validates inline predicates and lowers supported
 top-level fields to lazy, typed BinPack reads. The generated C++ retains the
 original operators, capture initialization, and recognized standard-library
 calls, including read-only string, numeric, container, and range operations.
-A referenced field is read at most once per predicate evaluation. Containers
-retain their normal C++ types and use their BinPack adapters when read.
-Other accepted predicates execute as compiled C++ against the decoded entity.
+Raw predicates share a typed field cache for the current candidate. A full
+decode uses the entity adapter and performs reference binding and immutable
+field setup. For recognized operations on direct string fields, the rewriter
+can use a checked view of the encoded bytes during the operation. The size and
+emptiness of fixed-width vectors and presence of fixed-width optionals can
+also be read directly. Other operations use the field's normal adapter and
+C++ type. Other accepted predicates execute against the decoded entity.
 The rewriter extracts leading index conditions for direct integral
 comparisons, string equality, and `std::string::starts_with`. Operands can be
 literals, integral constant expressions, or owned scalar/string captures.
 The planner can intersect bounds on the same index and union up to 32
-individually indexed equality terms. It chooses among available access paths
-with fixed priorities and evaluates the full predicate on candidates.
-Expressions with a potentially throwing earlier term keep that evaluation
-order.
+individually indexed equality terms. Reference-capturing predicates use live
+values and omit extracted bounds. Expressions with a potentially throwing
+earlier term keep that evaluation order. The full predicate evaluates every
+candidate.
+
+Call `table.analyzeQueryStatistics()` to collect key samples, row and index
+entry counts, and mean encoded row size at a local read cut. Run it between
+operations on that table handle. The samples belong to that handle and can
+be refreshed explicitly as the data distribution changes. They influence
+cost only. The planner uses fixed priorities when the needed samples are
+unavailable. `explain()` includes the execution mode, plan selection reason,
+estimates when available, selected index and encoded bounds, and snapshot
+mode. Snapshot availability and candidate-buffer usage are checked during
+execution.
 
 Automatic secondary and prefix access and multi-index union use a common
 local read snapshot for candidate and row reads. Registering an eligible
 secondary index checks coverage of existing table rows when needed. Missing
 coverage, incompatible writer registrations, an in-progress packed-table
 write, or unavailable snapshot capacity leave a safe access path in place.
+Queries compare atomic table-write counters before and after snapshot capture
+and discard the index plan when those checks disagree. Each write publishes
+its start and finish without taking the index registration mutex. Coverage
+verification can publish a certificate only for its observed generation, so
+an incompatible or failed write can invalidate it concurrently.
 Incomplete indexes remain available to explicit `findBy` calls under its
-existing contract. For order preservation, range, prefix, and union paths
-that require sorting cap their buffered keys and fall back to the table range
-at the same read cut when the cap is exceeded. Automatic secondary selection
-currently requires a standalone engine with global sequence allocation.
+existing contract. Secondary candidate lookups reuse buffers on the same
+snapshot. Unions of primary-key-ordered streams use a heap merge and
+deduplicate adjacent candidates. For order preservation, paths requiring
+sorting default to an approximately 8 MiB key buffer budget. Use `keyBufferBudget(bytes)`
+on a view to adjust it. Exceeding the budget falls back to the table range
+at the same read cut. Automatic secondary selection currently requires a
+standalone engine with global sequence allocation.
+
+The current relational interface operates on one table. JOIN, projection,
+aggregation operators, and distributed query planning remain future work.
+Separate-index intersection, batched snapshot lookup, covering reads,
+streaming container evaluation, and per-execution analysis are pending.
+
+Relational operators can consume typed, filtered row sources. A multi-table
+execution must obtain one read cut for all inputs before choosing an index
+nested-loop, merge, or hash join. Projection can reuse the row source's
+field readers, and materializing operators need explicit memory limits and
+spill behavior. A distributed plan must establish the read cut and index
+coverage on every contributing partition. A remote evaluator would require
+a pre-registered query function and validated schema, ABI, and version.
+
+The standalone `akkaradb_aot_query_benchmark` target emits CSV for a warm
+MemTable workload. Its arguments are row count, sample count, payload bytes,
+and minimum score (0–99). It compares decoded, typed and erased Raw, cached
+and uncached field reads, string materialization and byte-view operations,
+primary and secondary lookups, ordered unions, and cost-based planning.
+The executable checks the expected match count for each path before timing.
+Build the `akkaradb_aot_query_benchmark` target and run it with
+`100000 21 256 95` to time 100,000 rows over 21 runs with a 5% match rate
+for the scan predicates.
 
 The JVM query serializer and JNI bytecode runtime use their existing wire and
 evaluation contracts.

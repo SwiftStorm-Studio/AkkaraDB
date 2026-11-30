@@ -10,22 +10,31 @@
 #pragma once
 
 #include "binpack/TypeAdapter.hpp"
+#include "akk/core/buffer/BufferArena.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace akkaradb::query::detail {
     template <typename Entity>
     class RawRecord {
         public:
-            explicit RawRecord(std::span<const uint8_t> bytes) : offsets_{bytes} {
+            explicit RawRecord(std::span<const uint8_t> bytes, core::BufferArena* cacheArena = nullptr)
+                : offsets_{bytes}, cacheArena_{cacheArena} {
                 if (binpack::detail::readU32(offsets_) != binpack::detail::aggregateOffsetTableMagic) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack aggregate magic");
                 }
@@ -36,8 +45,19 @@ namespace akkaradb::query::detail {
                 payload_ = offsets_.subspan(offsetBytes);
             }
 
+            RawRecord(const RawRecord&) = delete;
+            RawRecord& operator=(const RawRecord&) = delete;
+
+            ~RawRecord() {
+                while (cleanup_) {
+                    auto* current = cleanup_;
+                    cleanup_ = current->next;
+                    current->destroy(current);
+                }
+            }
+
             template <size_t Index>
-            [[nodiscard]] auto field() const {
+            [[nodiscard]] std::span<const uint8_t> fieldBytes() const {
                 static_assert(Index < fieldCount);
                 const size_t start = binpack::detail::readU32At(offsets_.data() + Index * 4);
                 const size_t end = Index + 1 == fieldCount ? payload_.size() :
@@ -45,34 +65,146 @@ namespace akkaradb::query::detail {
                 if (start > end || end > payload_.size()) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack field offsets");
                 }
-                auto bytes = payload_.subspan(start, end - start);
+                return payload_.subspan(start, end - start);
+            }
+
+            template <size_t Index>
+            [[nodiscard]] auto field() const {
+                auto bytes = fieldBytes<Index>();
                 using Field = std::remove_cvref_t<boost::pfr::tuple_element_t<Index, Entity>>;
                 auto value = binpack::TypeAdapter<Field>::read(bytes);
                 if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing BinPack field bytes"); }
                 return value;
             }
 
-        private:
-            static constexpr size_t fieldCount = boost::pfr::tuple_size_v<Entity>;
-            static constexpr size_t offsetBytes = fieldCount * 4;
-            std::span<const uint8_t> offsets_;
-            std::span<const uint8_t> payload_;
-    };
-
-    template <size_t Index, typename Entity>
-    class LazyField {
-        public:
-            explicit LazyField(const RawRecord<Entity>& row) : row_{row} {}
-
-            [[nodiscard]] const auto& get() {
-                if (!value_) { value_.emplace(row_.template field<Index>()); }
-                return *value_;
+            template <size_t Index>
+            [[nodiscard]] const auto& cachedField() const {
+                using Value = decltype(field<Index>());
+                auto& slot = cache_[Index];
+                if constexpr (std::is_trivially_copyable_v<Value> && sizeof(Value) <= sizeof(slot.storage) &&
+                    alignof(Value) <= alignof(Slot)) {
+                    auto* value = reinterpret_cast<Value*>(slot.storage);
+                    if (!cached_[Index]) {
+                        std::construct_at(value, field<Index>());
+                        cached_.set(Index);
+                    }
+                    return *std::launder(static_cast<const Value*>(value));
+                }
+                else {
+                    auto** value = reinterpret_cast<const Value**>(slot.storage);
+                    if (!cached_[Index]) {
+                        if (!cacheArena_) { cacheArena_ = &ownedArena_.emplace(1024); }
+                        using Node = CachedValue<Value>;
+                        auto* storage = cacheArena_->allocate(sizeof(Node), alignof(Node));
+                        auto* node = std::construct_at(reinterpret_cast<Node*>(storage), cleanup_, field<Index>());
+                        cleanup_ = node;
+                        std::construct_at(value, &node->value);
+                        cached_.set(Index);
+                    }
+                    return **std::launder(value);
+                }
             }
 
         private:
-            using Value = decltype(std::declval<const RawRecord<Entity>&>().template field<Index>());
-            const RawRecord<Entity>& row_;
-            std::optional<Value> value_;
+            static constexpr size_t fieldCount = [] {
+                if constexpr (requires { requires binpack::TypeAdapter<Entity>::usesAggregateOffsets; }) {
+                    return boost::pfr::tuple_size_v<Entity>;
+                }
+                else { return size_t{0}; }
+            }();
+            static constexpr size_t offsetBytes = fieldCount * 4;
+
+            struct Slot {
+                alignas(uint64_t) alignas(void*) std::byte storage[std::max(sizeof(uint64_t), sizeof(void*))];
+            };
+
+            struct Cleanup {
+                Cleanup* next;
+                void (*destroy)(Cleanup*) noexcept;
+            };
+
+            template <typename Value>
+            struct CachedValue : Cleanup {
+                Value value;
+
+                CachedValue(Cleanup* next, Value&& initial)
+                    : Cleanup{next, [](Cleanup* base) noexcept { std::destroy_at(static_cast<CachedValue*>(base)); }},
+                      value{std::move(initial)} {}
+            };
+
+            std::span<const uint8_t> offsets_;
+            std::span<const uint8_t> payload_;
+            mutable std::array<Slot, fieldCount> cache_;
+            mutable std::bitset<fieldCount> cached_;
+            mutable Cleanup* cleanup_ = nullptr;
+            mutable core::BufferArena* cacheArena_;
+            mutable std::optional<core::BufferArena> ownedArena_;
+    };
+
+    template <typename T>
+    inline constexpr bool fixedQueryWireType =
+        std::is_same_v<T, bool> || std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t> ||
+        std::is_same_v<T, int16_t> || std::is_same_v<T, uint16_t> || std::is_same_v<T, int32_t> ||
+        std::is_same_v<T, uint32_t> || std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t> ||
+        std::is_same_v<T, float> || std::is_same_v<T, double>;
+
+    template <typename Field>
+    struct DecodedFieldOperations {
+        [[nodiscard]] std::string_view stringView() const { return field().get(); }
+        [[nodiscard]] auto size() const { return field().get().size(); }
+        [[nodiscard]] bool empty() const { return size() == 0; }
+        [[nodiscard]] bool has_value() const { return field().get().has_value(); }
+
+        private:
+            [[nodiscard]] const Field& field() const { return static_cast<const Field&>(*this); }
+    };
+
+    template <size_t Index, typename Entity>
+    struct LazyField {
+        explicit LazyField(const RawRecord<Entity>& row) : row{row} {}
+        const RawRecord<Entity>& row;
+
+        [[nodiscard]] const auto& get() const { return row.template cachedField<Index>(); }
+
+        [[nodiscard]] std::string_view stringView() const {
+            auto bytes = row.template fieldBytes<Index>();
+            const auto size = binpack::detail::readU32(bytes);
+            if (bytes.size() != size) { throw std::runtime_error("AkkaraDB query: invalid BinPack string size"); }
+            return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+        }
+
+        [[nodiscard]] auto size() const {
+            using Container = std::remove_cvref_t<decltype(get())>;
+            using Value = typename Container::value_type;
+            if constexpr (fixedQueryWireType<Value> && std::is_same_v<Container, std::vector<Value>>) {
+                constexpr auto width = std::is_same_v<Value, bool> ? 1 : sizeof(Value);
+                auto bytes = row.template fieldBytes<Index>();
+                const auto count = binpack::detail::readU32(bytes);
+                if (bytes.size() % width != 0 || bytes.size() / width != count) {
+                    throw std::runtime_error("AkkaraDB query: invalid BinPack vector size");
+                }
+                return static_cast<typename Container::size_type>(count);
+            }
+            else { return get().size(); }
+        }
+
+        [[nodiscard]] bool empty() const { return size() == 0; }
+
+        [[nodiscard]] bool has_value() const {
+            using Value = typename std::remove_cvref_t<decltype(get())>::value_type;
+            auto bytes = row.template fieldBytes<Index>();
+            const bool present = binpack::detail::readU8(bytes) != 0;
+            if (!present) {
+                if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing bytes in empty optional"); }
+                return false;
+            }
+            if constexpr (fixedQueryWireType<Value>) {
+                constexpr auto width = std::is_same_v<Value, bool> ? 1 : sizeof(Value);
+                if (bytes.size() != width) { throw std::runtime_error("AkkaraDB query: invalid BinPack optional size"); }
+                return true;
+            }
+            else { return get().has_value(); }
+        }
     };
 
     template <size_t Index, typename Entity, typename Getter>
@@ -80,13 +212,13 @@ namespace akkaradb::query::detail {
 
     template <size_t Index, typename Entity, typename Getter>
     [[nodiscard]] auto makeAotField(const Entity& row, Getter get) {
-        struct Field {
+        struct Field : DecodedFieldOperations<Field> {
             const Entity& row;
             Getter accessor;
 
             [[nodiscard]] decltype(auto) get() const { return accessor(row); }
         };
-        return Field{row, get};
+        return Field{{}, row, get};
     }
 
     enum class IndexOp { equal, less, lessEqual, greater, greaterEqual, prefix };

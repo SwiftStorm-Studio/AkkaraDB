@@ -12,19 +12,23 @@
 class QueryIndexWrite {
     public:
         explicit QueryIndexWrite(const PackedTable& table) : writers_{*table.writers_} {
-            std::lock_guard lock{writers_.queryIndexMutex};
-            ++writers_.activeTableWrites;
-            ++writers_.tableWriteEpoch;
-            std::erase_if(writers_.coveredIndexes, [&](const auto& prefix) {
-                return std::ranges::find(table.indexes_, prefix, &IndexDef::prefix) == table.indexes_.end() &&
-                    std::ranges::find(table.prefixIndexes_, prefix, &PrefixIndexDef::prefix) == table.prefixIndexes_.end();
-            });
+            writers_.writesStarted.fetch_add(1);
+            for (auto* index = writers_.firstQueryIndex.load(); index != nullptr; index = index->next) {
+                const auto& prefix = index->prefix;
+                if (std::ranges::find(table.indexes_, prefix, &IndexDef::prefix) == table.indexes_.end() &&
+                    std::ranges::find(table.prefixIndexes_, prefix, &PrefixIndexDef::prefix) == table.prefixIndexes_.end()) {
+                    index->invalidations.fetch_add(1);
+                }
+            }
         }
 
         ~QueryIndexWrite() {
-            std::lock_guard lock{writers_.queryIndexMutex};
-            --writers_.activeTableWrites;
-            if (std::uncaught_exceptions() > exceptions_) { writers_.coveredIndexes.clear(); }
+            if (std::uncaught_exceptions() > exceptions_) {
+                for (auto* index = writers_.firstQueryIndex.load(); index != nullptr; index = index->next) {
+                    index->invalidations.fetch_add(1);
+                }
+            }
+            writers_.writesFinished.fetch_add(1);
         }
 
         QueryIndexWrite(const QueryIndexWrite&) = delete;
@@ -38,16 +42,13 @@ class QueryIndexWrite {
 template <typename Index>
 void verifyQueryIndex(const Index& index) const {
     if (!engine::detail::QueryIndexReader::supported(*engine_)) { return; }
-    uint64_t epoch;
-    std::optional<engine::detail::QueryIndexReader> snapshot;
-    {
-        std::lock_guard lock{writers_->queryIndexMutex};
-        if (writers_->activeTableWrites != 0 ||
-            std::ranges::find(writers_->coveredIndexes, index.prefix) != writers_->coveredIndexes.end()) { return; }
-        epoch = writers_->tableWriteEpoch;
-        snapshot = engine::detail::QueryIndexReader::begin(*engine_);
-    }
-    if (!snapshot) { return; }
+    auto& coverage = writers_->registerQueryIndex(index.prefix);
+    if (coverage.covered()) { return; }
+    const auto generation = coverage.invalidations.load();
+    const auto stamp = writers_->idleWriteStamp();
+    if (!stamp) { return; }
+    auto snapshot = engine::detail::QueryIndexReader::begin(*engine_);
+    if (!snapshot || writers_->idleWriteStamp() != stamp) { return; }
 
     core::BufferArena scanArena;
     core::BufferArena scratch;
@@ -66,12 +67,21 @@ void verifyQueryIndex(const Index& index) const {
         scanArena.reset();
         scratch.reset();
     }
-    std::lock_guard lock{writers_->queryIndexMutex};
-    if (writers_->tableWriteEpoch == epoch &&
-        std::ranges::find(writers_->coveredIndexes, index.prefix) == writers_->coveredIndexes.end()) {
-        writers_->coveredIndexes.push_back(index.prefix);
-    }
+    // A later incompatible or failed write can invalidate the proof even as it is published.
+    if (writers_->idleWriteStamp() == stamp) { coverage.publish(generation); }
 }
+
+struct QueryKeySample {
+    std::array<uint8_t, 8> prefix;
+    size_t entries = 0;
+    std::vector<std::vector<uint8_t>> keys;
+};
+
+struct QueryStatistics {
+    QueryKeySample primary;
+    std::vector<QueryKeySample> indexes;
+    double meanRowBytes = 0;
+};
 
 enum class QueryAccessKind { table, primary, secondary, prefix, indexUnion };
 
@@ -85,6 +95,8 @@ struct QueryAccess {
     bool point = false;
     bool needsSort = false;
     std::vector<std::vector<QueryAccess>> alternatives{};
+    std::optional<double> estimatedCandidates{};
+    std::optional<double> estimatedCost{};
 
     [[nodiscard]] bool secondary() const {
         return kind == QueryAccessKind::secondary || kind == QueryAccessKind::prefix;
@@ -187,3 +199,68 @@ void addQueryAccess(const query::detail::IndexUnion<Bounds...>& indexUnion, std:
         plans.push_back(std::move(plan));
     }
 }
+
+
+// Statistics affect cost only. Each chosen access still needs valid coverage and residual evaluation.
+[[nodiscard]] static std::optional<double> estimateQueryCandidates(const QueryAccess& access, const QueryStatistics& stats) {
+    if (access.empty()) { return 0; }
+    if (access.point) { return 1; }
+    if (access.kind == QueryAccessKind::table) { return static_cast<double>(stats.primary.entries); }
+    if (access.kind == QueryAccessKind::indexUnion) {
+        double candidates = 0;
+        for (const auto& term : access.alternatives) {
+            const auto count = estimateQueryCandidates(term.front(), stats);
+            if (!count) { return std::nullopt; }
+            candidates += *count;
+        }
+        return candidates;
+    }
+    const auto* sample = &stats.primary;
+    if (access.secondary()) {
+        const auto found = std::ranges::find(stats.indexes, access.prefix, &QueryKeySample::prefix);
+        if (found == stats.indexes.end()) { return std::nullopt; }
+        sample = &*found;
+    }
+    if (sample->keys.empty()) { return 0; }
+    const auto first = std::ranges::lower_bound(sample->keys, access.start);
+    const auto last = access.end.empty() ? sample->keys.end() : std::ranges::lower_bound(sample->keys, access.end);
+    return static_cast<double>(last - first) * static_cast<double>(sample->entries) / static_cast<double>(sample->keys.size());
+}
+
+public:
+void analyzeQueryStatistics() {
+    const auto stamp = writers_->idleWriteStamp();
+    if (!stamp) { return; }
+    auto snapshot = engine::detail::QueryIndexReader::begin(*engine_);
+    if (!snapshot || writers_->idleWriteStamp() != stamp) { return; }
+
+    QueryStatistics stats{};
+    core::BufferArena scratch;
+    double totalBytes = 0;
+    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary) {
+        QueryKeySample result{prefix, 0, {}};
+        size_t stride = 1;
+        for (const auto& row : snapshot->scan(scratch, prefix, nextKeyPrefix(prefix))) {
+            if (row.key.size() < prefix.size() ||
+                std::memcmp(row.key.data(), prefix.data(), prefix.size()) != 0) { break; }
+            if (result.entries % stride == 0) { result.keys.emplace_back(row.key.begin(), row.key.end()); }
+            if (result.keys.size() == 1024) {
+                for (size_t i = 1; i < 512; ++i) { result.keys[i] = std::move(result.keys[2 * i]); }
+                result.keys.resize(512);
+                stride *= 2;
+            }
+            if (primary) { totalBytes += static_cast<double>(row.key.size()) + static_cast<double>(row.value.size()); }
+            ++result.entries;
+            scratch.reset();
+        }
+        scratch.reset();
+        return result;
+    };
+    stats.primary = sample(pkPrefix_, true);
+    if (stats.primary.entries != 0) { stats.meanRowBytes = totalBytes / static_cast<double>(stats.primary.entries); }
+    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false)); }
+    for (const auto& index : prefixIndexes_) { stats.indexes.push_back(sample(index.prefix, false)); }
+    queryStatistics_ = std::move(stats);
+}
+
+private:
