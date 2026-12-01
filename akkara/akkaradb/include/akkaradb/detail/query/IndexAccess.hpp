@@ -11,12 +11,16 @@
 
 class QueryIndexWrite {
     public:
-        explicit QueryIndexWrite(const PackedTable& table) : writers_{*table.writers_} {
+        explicit QueryIndexWrite(const PackedTable& table, bool maintainsAdvancedIndexes = false) : writers_{*table.writers_} {
             writers_.writesStarted.fetch_add(1);
             for (auto* index = writers_.firstQueryIndex.load(); index != nullptr; index = index->next) {
                 const auto& prefix = index->prefix;
-                if (std::ranges::find(table.indexes_, prefix, &IndexDef::prefix) == table.indexes_.end() &&
-                    std::ranges::find(table.prefixIndexes_, prefix, &PrefixIndexDef::prefix) == table.prefixIndexes_.end()) {
+                const auto secondary = std::ranges::find(table.indexes_, prefix, &IndexDef::prefix);
+                const auto prefixIndex = std::ranges::find(table.prefixIndexes_, prefix, &PrefixIndexDef::prefix);
+                const bool registered = secondary != table.indexes_.end() || prefixIndex != table.prefixIndexes_.end();
+                const bool advanced = (secondary != table.indexes_.end() && secondary->encodeElements) ||
+                    (prefixIndex != table.prefixIndexes_.end() && !prefixIndex->compositeFields.empty());
+                if (!registered || (advanced && !maintainsAdvancedIndexes)) {
                     index->invalidations.fetch_add(1);
                 }
             }
@@ -42,6 +46,9 @@ class QueryIndexWrite {
 template <typename Index>
 void verifyQueryIndex(const Index& index) const {
     if (!engine::detail::QueryIndexReader::supported(*engine_)) { return; }
+    if constexpr (std::is_same_v<Index, IndexDef>) {
+        if (index.encodeElements && !canGroupIndexDelete()) { return; }
+    }
     auto& coverage = writers_->registerQueryIndex(index.prefix);
     if (coverage.covered()) { return; }
     const auto generation = coverage.invalidations.load();
@@ -54,18 +61,41 @@ void verifyQueryIndex(const Index& index) const {
     core::BufferArena scratch;
     const auto end = nextKeyPrefix(pkPrefix_);
     auto rows = snapshot->scan(scanArena, pkPrefix_, end);
+    size_t expectedEntries = 0;
     for (const auto& row : rows) {
         if (row.key.size() < pkPrefix_.size() || std::memcmp(row.key.data(), pkPrefix_.data(), pkPrefix_.size()) != 0) { break; }
         {
             ArenaByteBuffer field{&scratch}, key{&scratch};
             const auto entity = binpack::BinPack::decode<Entity>(row.value);
-            index.encodeField(entity, field);
-            if constexpr (std::is_same_v<Index, IndexDef>) { makeIndexKey(index.prefix, field, row.key, key); }
-            else { makePrefixIndexKey(index.prefix, field, row.key, key); }
-            if (!snapshot->get(key)) { return; }
+            if constexpr (std::is_same_v<Index, IndexDef>) {
+                if (!forEachSecondaryValue(index, entity, field, [&](auto value) {
+                    makeIndexKey(index.prefix, value, row.key, key);
+                    if (!snapshot->get(key)) { return false; }
+                    if (index.encodeElements) { ++expectedEntries; }
+                    return true;
+                })) { return; }
+            }
+            else {
+                index.encodeField(entity, field);
+                makePrefixIndexKey(index.prefix, field, row.key, key);
+                if (!snapshot->get(key)) { return; }
+            }
         }
         scanArena.reset();
         scratch.reset();
+    }
+    if constexpr (std::is_same_v<Index, IndexDef>) {
+        if (index.encodeElements) {
+            const auto indexEnd = nextKeyPrefix(index.prefix);
+            for (const auto& row : snapshot->scan(scanArena, index.prefix, indexEnd)) {
+                if (row.key.size() < index.prefix.size() ||
+                    !std::ranges::equal(row.key.first(index.prefix.size()), index.prefix)) { break; }
+                if (expectedEntries == 0) { return; }
+                --expectedEntries;
+                scanArena.reset();
+            }
+            if (expectedEntries != 0) { return; }
+        }
     }
     // A later incompatible or failed write can invalidate the proof even as it is published.
     if (writers_->idleWriteStamp() == stamp) { coverage.publish(generation); }
@@ -84,7 +114,7 @@ struct QueryStatistics {
     double meanRowBytes = 0;
 };
 
-enum class QueryAccessKind { table, primary, secondary, prefix, indexUnion, indexIntersection };
+enum class QueryAccessKind { table, primary, secondary, prefix, composite, indexUnion, indexIntersection };
 
 struct QueryAccess {
     QueryAccessKind kind = QueryAccessKind::table;
@@ -95,12 +125,13 @@ struct QueryAccess {
     unsigned score = 0;
     bool point = false;
     bool needsSort = false;
+    bool coversPredicate = false;
     std::vector<std::vector<QueryAccess>> alternatives{};
     std::optional<double> estimatedCandidates{};
     std::optional<double> estimatedCost{};
 
     [[nodiscard]] bool secondary() const {
-        return kind == QueryAccessKind::secondary || kind == QueryAccessKind::prefix;
+        return kind == QueryAccessKind::secondary || kind == QueryAccessKind::prefix || kind == QueryAccessKind::composite;
     }
 
     [[nodiscard]] bool combined() const {
@@ -202,6 +233,74 @@ void addQueryAccess(const query::detail::IndexUnion<Bounds...>& indexUnion, std:
     }, indexUnion.terms);
     if (std::ranges::none_of(plan.alternatives, [](const auto& term) { return term.empty(); })) {
         plans.push_back(std::move(plan));
+    }
+}
+
+template <typename Bounds>
+void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& plans) const {
+    using query::detail::IndexOp;
+    struct Segment {
+        std::optional<std::vector<uint8_t>> equality;
+        std::vector<std::pair<IndexOp, std::vector<uint8_t>>> intervals;
+    };
+    for (const auto& index : prefixIndexes_) {
+        if (index.compositeFields.empty()) { continue; }
+        std::vector<Segment> segments(index.compositeFields.size());
+        const auto collect = [&](const auto& bound) {
+            using Bound = std::remove_cvref_t<decltype(bound)>;
+            if constexpr (requires { Bound::member; }) {
+                using Field = binpack::detail::memberOf<Bound::member>;
+                using Value = std::remove_cvref_t<decltype(bound.value)>;
+                if constexpr ((std::is_integral_v<Field> && std::is_integral_v<Value>) ||
+                    (std::is_same_v<Field, std::string> && std::is_same_v<Value, std::string>)) {
+                    if constexpr (std::is_integral_v<Field>) {
+                        if (!detail::integerFits<Field>(bound.value)) { return; }
+                    }
+                    else if (bound.op != IndexOp::equal) { return; }
+                    if (bound.op == IndexOp::prefix) { return; }
+                    const auto field = binpack::detail::memberName<Bound::member>();
+                    const auto at = std::ranges::find(index.compositeFields, field);
+                    if (at == index.compositeFields.end()) { return; }
+                    auto& segment = segments[static_cast<size_t>(at - index.compositeFields.begin())];
+                    std::vector<uint8_t> encoded;
+                    encodeCompositeSegment(static_cast<Field>(bound.value), encoded);
+                    if (bound.op == IndexOp::equal) { segment.equality = std::move(encoded); }
+                    else { segment.intervals.emplace_back(bound.op, std::move(encoded)); }
+                }
+            }
+        };
+        std::apply([&](const auto&... bound) { (collect(bound), ...); }, bounds);
+        if (!std::all_of(segments.begin(), segments.end() - 1, [](const Segment& part) { return part.equality.has_value(); })) {
+            continue;
+        }
+        auto prefix = std::vector<uint8_t>{index.prefix.begin(), index.prefix.end()};
+        for (auto it = segments.begin(); it != segments.end() - 1; ++it) {
+            prefix.insert(prefix.end(), it->equality->begin(), it->equality->end());
+        }
+        const auto& last = segments.back();
+        if (last.equality) {
+            prefix.insert(prefix.end(), last.equality->begin(), last.equality->end());
+            plans.push_back({.kind = QueryAccessKind::composite, .prefix = index.prefix, .start = prefix,
+                .end = nextKeyPrefix(prefix), .pkOffset = prefix.size(), .score = 85});
+        }
+        else if (index.trailingCompositeWidth != 0) {
+            QueryAccess plan{.kind = QueryAccessKind::composite, .prefix = index.prefix, .start = prefix,
+                .end = nextKeyPrefix(prefix), .pkOffset = prefix.size() + index.trailingCompositeWidth,
+                .score = 65, .needsSort = true};
+            for (const auto& [op, value] : last.intervals) {
+                auto boundary = prefix;
+                boundary.insert(boundary.end(), value.begin(), value.end());
+                if (op == IndexOp::greater || op == IndexOp::lessEqual) { boundary = nextKeyPrefix(boundary); }
+                if (op == IndexOp::greater || op == IndexOp::greaterEqual) {
+                    if (boundary.empty()) { plan.start = plan.end = prefix; break; }
+                    plan.start = std::max(plan.start, boundary);
+                }
+                else if (!boundary.empty()) {
+                    if (plan.end.empty() || boundary < plan.end) { plan.end = std::move(boundary); }
+                }
+            }
+            plans.push_back(std::move(plan));
+        }
     }
 }
 

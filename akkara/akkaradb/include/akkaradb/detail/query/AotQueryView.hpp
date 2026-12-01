@@ -86,6 +86,7 @@ template <typename ExpectedEntity, typename Predicate, typename Bounds, bool Reu
     std::vector<QueryAccess> accesses;
     if constexpr (std::is_same_v<Entity, ExpectedEntity>) {
         std::apply([&](const auto&... bound) { (addQueryAccess(bound, accesses), ...); }, predicate.bounds);
+        addCompositeQueryAccess(predicate.bounds, accesses);
     }
     constexpr bool raw = std::is_same_v<Entity, ExpectedEntity> &&
         requires { requires binpack::TypeAdapter<Entity>::usesAggregateOffsets; };
@@ -574,6 +575,7 @@ using ErasedQueryPredicates = std::vector<std::function<bool(QueryRow&)>>;
         case QueryAccessKind::primary: return access.point ? "primary_key_lookup" : "primary_key_range";
         case QueryAccessKind::secondary: return "secondary_index";
         case QueryAccessKind::prefix: return "prefix_index";
+        case QueryAccessKind::composite: return "composite_index";
         case QueryAccessKind::indexUnion: return "index_union";
         case QueryAccessKind::indexIntersection: return "index_intersection";
     }
@@ -743,6 +745,30 @@ class BasicQueryView {
                 const size_t limit = std::min(input.limit_, goal);
                 if (limit == 0) { return true; }
                 if (!input.plans_.empty()) {
+                    const auto* table = input.table_;
+                    if (input.plans_.size() == 1 && input.plans_.front().accesses.size() == 1 &&
+                        input.plans_.front().accesses.front().coversPredicate) {
+                        const auto& access = input.plans_.front().accesses.front();
+                        const auto stamp = table->writers_->idleWriteStamp();
+                        const auto* coverage = stamp ? table->writers_->findQueryIndex(access.prefix) : nullptr;
+                        auto snapshot = coverage && coverage->covered() ? QueryCursor::Snapshot::begin(*table->engine_) : std::nullopt;
+                        if (snapshot && table->writers_->idleWriteStamp() == stamp) {
+                            size_t skip = input.offset_;
+                            size_t left = limit;
+                            core::BufferArena arena;
+                            for (const auto& record : snapshot->scan(arena, access.start, access.end)) {
+                                if (record.key.size() <= access.pkOffset ||
+                                    !std::ranges::equal(record.key.first(access.start.size()), access.start)) { break; }
+                                if (skip != 0) { --skip; }
+                                else {
+                                    if (!yield(table->decodePrimaryKeyBytes(record.key.subspan(access.pkOffset)))) { return false; }
+                                    if (--left == 0) { break; }
+                                }
+                                arena.reset();
+                            }
+                            return true;
+                        }
+                    }
                     for (auto it = input.limit(limit).begin(); it != input.end(); ++it) {
                         const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
                         if (!yield(it.state_->row->primaryKey())) { return false; }
@@ -904,7 +930,7 @@ class BasicQueryView {
                     const auto found = std::ranges::find(table_->indexes_, selected.prefix, &IndexDef::prefix);
                     if (found != table_->indexes_.end()) { index = found->fieldName; }
                 }
-                else if (selected.kind == QueryAccessKind::prefix) {
+                else if (selected.kind == QueryAccessKind::prefix || selected.kind == QueryAccessKind::composite) {
                     const auto found = std::ranges::find(table_->prefixIndexes_, selected.prefix, &PrefixIndexDef::prefix);
                     if (found != table_->prefixIndexes_.end()) { index = found->fieldName; }
                 }
@@ -983,6 +1009,32 @@ class BasicQueryView {
 };
 
 using QueryView = BasicQueryView<ErasedQueryPredicates>;
+
+template <auto FieldPtr>
+[[nodiscard]] auto queryElement(typename binpack::detail::memberOf<FieldPtr>::value_type value) const {
+    static_assert(std::is_same_v<binpack::detail::classOf<FieldPtr>, Entity>, "query element field must belong to the table entity");
+    using Collection = binpack::detail::memberOf<FieldPtr>;
+    using Element = typename Collection::value_type;
+    static_assert(std::is_same_v<Collection, std::vector<Element>> && compositeField<Element>,
+        "collection queries require a standard vector of integral or string elements");
+    const auto name = collectionIndexName<FieldPtr>();
+    const auto found = std::ranges::find(indexes_, name, &IndexDef::fieldName);
+    std::vector<QueryAccess> accesses;
+    if (found != indexes_.end()) {
+        std::vector<uint8_t> field, start;
+        encodeIndexFieldValue(value, field);
+        makeIndexSearchPrefix(found->prefix, field, start);
+        accesses.push_back({.kind = QueryAccessKind::secondary, .prefix = found->prefix, .start = start,
+            .end = nextKeyPrefix(start), .pkOffset = start.size(), .score = 75, .coversPredicate = true});
+    }
+    auto [evaluate, plan] = prepareQueryPredicate([value = std::move(value)](const Entity& entity) {
+        const auto& elements = entity.*FieldPtr;
+        return std::ranges::find(elements, value) != elements.end();
+    });
+    plan.accesses = std::move(accesses);
+    return BasicQueryView<std::tuple<decltype(evaluate)>>{this, query::detail::unlimitedQueryRows,
+        {std::move(plan)}, std::tuple{std::move(evaluate)}};
+}
 
 [[nodiscard]] QueryView query() const { return QueryView{this}; }
 

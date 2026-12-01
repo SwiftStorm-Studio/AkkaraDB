@@ -170,6 +170,87 @@ namespace akkaradb::query::detail {
             size_t count_;
     };
 
+    template <typename T, size_t Depth = 8>
+    consteval size_t queryElementMinimumWidth() {
+        using Adapter = binpack::TypeAdapter<T>;
+        if constexpr (Depth == 0) { return 0; }
+        else if constexpr (queryWireWidth<T> != 0 && binpack::detail::supportsPartialFixedDecode<T>) {
+            return queryWireWidth<T>;
+        }
+        else if constexpr (std::is_same_v<T, std::string>) { return Adapter::minimumEncodedWidth; }
+        else if constexpr (requires { requires Adapter::hasQueryCountPrefix; }) {
+            return queryElementMinimumWidth<typename T::value_type, Depth - 1>() != 0 ? 4 : 0;
+        }
+        else if constexpr (requires { requires Adapter::hasQueryPresenceFlag; }) {
+            return queryElementMinimumWidth<typename T::value_type, Depth - 1>() != 0 ? 1 : 0;
+        }
+        else if constexpr (requires { requires Adapter::hasQueryAggregateElementEncoding; }) {
+            return []<size_t... I>(std::index_sequence<I...>) {
+                const bool known = ((queryElementMinimumWidth<
+                    std::remove_cv_t<boost::pfr::tuple_element_t<I, T>>, Depth - 1>() != 0) && ...);
+                return known ? 8 + 4 * sizeof...(I) : 0;
+            }(std::make_index_sequence<boost::pfr::tuple_size_v<T>>{});
+        }
+        else { return 0; }
+    }
+
+    template <typename T>
+    class BinPackElementRangeView : public std::ranges::view_interface<BinPackElementRangeView<T>> {
+        public:
+            class Iterator {
+                public:
+                    using value_type = T;
+                    using difference_type = std::ptrdiff_t;
+                    using iterator_concept = std::input_iterator_tag;
+                    using iterator_category = std::input_iterator_tag;
+
+                    Iterator() = default;
+                    [[nodiscard]] const T& operator*() const {
+                        if (!value_) {
+                            auto next = bytes_;
+                            auto value = binpack::TypeAdapter<T>::read(next);
+                            if (remaining_ == 1 && !next.empty()) {
+                                throw std::runtime_error("AkkaraDB query: trailing BinPack collection bytes");
+                            }
+                            value_.emplace(std::move(value));
+                            next_ = next;
+                        }
+                        return *value_;
+                    }
+                    Iterator& operator++() {
+                        (void)**this;
+                        bytes_ = next_;
+                        --remaining_;
+                        value_.reset();
+                        return *this;
+                    }
+                    void operator++(int) { ++*this; }
+                    [[nodiscard]] bool operator==(std::default_sentinel_t) const noexcept { return remaining_ == 0; }
+
+                private:
+                    friend class BinPackElementRangeView;
+                    Iterator(std::span<const uint8_t> bytes, size_t remaining) : bytes_{bytes}, remaining_{remaining} {}
+                    std::span<const uint8_t> bytes_;
+                    size_t remaining_ = 0;
+                    mutable std::span<const uint8_t> next_;
+                    mutable std::optional<T> value_;
+            };
+
+            BinPackElementRangeView(std::span<const uint8_t> bytes, size_t count) : bytes_{bytes}, count_{count} {
+                constexpr auto width = queryElementMinimumWidth<T>();
+                static_assert(width > 0);
+                if (count > bytes.size() / width || (count == 0 && !bytes.empty())) {
+                    throw std::runtime_error("AkkaraDB query: invalid BinPack collection size");
+                }
+            }
+            [[nodiscard]] Iterator begin() const { return {bytes_, count_}; }
+            [[nodiscard]] std::default_sentinel_t end() const noexcept { return {}; }
+
+        private:
+            std::span<const uint8_t> bytes_;
+            size_t count_;
+    };
+
     template <typename Entity>
     class RawRecord {
         public:
@@ -324,6 +405,7 @@ namespace akkaradb::query::detail {
         }
         [[nodiscard]] decltype(auto) range() const { return field().get(); }
         [[nodiscard]] decltype(auto) stringRange() const { return field().get(); }
+        [[nodiscard]] decltype(auto) elementRange() const { return field().get(); }
         [[nodiscard]] auto size() const { return field().get().size(); }
         [[nodiscard]] bool empty() const { return size() == 0; }
         [[nodiscard]] bool has_value() const { return field().get().has_value(); }
@@ -386,6 +468,18 @@ namespace akkaradb::query::detail {
             else { return get(); }
         }
 
+        [[nodiscard]] decltype(auto) elementRange() const {
+            using Container = typename RawRecord<Entity>::template Field<Index>;
+            using Element = typename Container::value_type;
+            if constexpr (queryElementMinimumWidth<Element>() != 0 &&
+                requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
+                auto bytes = row.template fieldBytes<Index>();
+                const auto count = binpack::detail::readU32(bytes);
+                return BinPackElementRangeView<Element>{bytes, count};
+            }
+            else { return get(); }
+        }
+
         [[nodiscard]] auto size() const {
             using Container = std::remove_cvref_t<decltype(get())>;
             return static_cast<typename Container::size_type>(range().size());
@@ -433,6 +527,7 @@ namespace akkaradb::query::detail {
         [[nodiscard]] std::string_view slice(size_t pos = 0, size_t count = std::string::npos) const { return leaf().slice(pos, count); }
         [[nodiscard]] decltype(auto) range() const { return leaf().range(); }
         [[nodiscard]] decltype(auto) stringRange() const { return leaf().stringRange(); }
+        [[nodiscard]] decltype(auto) elementRange() const { return leaf().elementRange(); }
         [[nodiscard]] auto size() const { return leaf().size(); }
         [[nodiscard]] bool empty() const { return leaf().empty(); }
         [[nodiscard]] bool has_value() const { return leaf().has_value(); }

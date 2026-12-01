@@ -64,6 +64,12 @@ reads each string up to the first match. Typed string callbacks and callbacks
 depending on reference identity, overloads, or multiple observations use the
 regular container field.
 
+Direct `any_of`, `all_of`, `none_of`, and `count_if` can also read one
+aggregate or nested-vector element at a time. This path uses the original
+element type and supports simple inline const-reference observers. Callbacks
+that require container identity or custom projections use the materialized
+field.
+
 Nested aggregate members can use the offset table for each level of the
 path. When an intermediate aggregate has a custom adapter, that subtree is
 decoded through the adapter. Rewritten predicates reuse an already decoded
@@ -80,6 +86,8 @@ returns, initialized const locals, const structured bindings, and
 `if` or `if constexpr`. Multi-statement predicates can read raw fields.
 Bounds can come from a leading guard in a return expression or from a
 leading `if (condition) return false;` with a built-in integral comparison.
+An integral `constexpr` declaration can precede the guard when the bound
+itself does not depend on that local.
 
 ```cpp
 inline bool highScore(int score) {

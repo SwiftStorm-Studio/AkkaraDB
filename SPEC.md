@@ -4619,10 +4619,13 @@ For count-prefixed string vectors, selected standard algorithms can consume
 a forward range of borrowed string slices. This path requires a generic
 const-reference callback with one supported string observation. It validates
 each visited string's length and payload bounds and preserves short-circuit
-evaluation. Other variable-width element types, custom adapters without the
-required layout guarantees, and reference-sensitive operations materialize
-the field through its adapter. A nested aggregate without the built-in
-offset layout materializes that subtree.
+evaluation. Direct quantifiers with simple const-reference observers can
+consume vectors of supported aggregates and nested vectors one element at
+a time. These readers materialize the current element using its original
+adapter and type. The reference is usable while evaluating that element.
+Custom adapters without the declared layout guarantees and callbacks that
+need the original container use the materialized field. A nested aggregate
+without the built-in offset layout materializes that subtree.
 Inline predicates are validated through their resolved calls and callbacks.
 The validator checks standard-library element types and policies, verifies
 visible helper bodies, and reports unverified operations at their source
@@ -4642,6 +4645,8 @@ Built-in integral comparisons in an initial `if (condition) return false;`
 can contribute the complementary bound. Later statements retain their
 original evaluation order, and a statement with unavailable effects blocks
 extraction of bounds from the following statements.
+Local integral `constexpr` declarations can precede these guards. Extraction
+keeps references to those locals in the residual body.
 The planner can intersect bounds on the same index and union up to 32
 individually indexed equality terms. Reference-capturing predicates use live
 values and omit extracted bounds. Expressions with a potentially throwing
@@ -4686,6 +4691,33 @@ sorting default to an approximately 8 MiB key buffer budget. Use `keyBufferBudge
 on a view to adjust it. Exceeding the budget falls back to the table range
 at the same read cut. Automatic secondary selection currently requires a
 standalone engine with global sequence allocation.
+
+`indexed<&Row::country, &Row::score>()` registers a composite index using
+lexicographically ordered segments for integral and string fields. The
+planner can apply bounds from one rewritten predicate when each leading
+segment has equality and the final segment has equality or uses a fixed-width
+integral encoding. The trailing integral segment may use a bounded range.
+Range results retain primary-key order through the key buffer. An incomplete
+index or an over-budget range falls back to another safe access path.
+
+`collectionIndexed<&Row::tags>()` indexes distinct values in a standard
+vector of integral or string elements. `queryElement<&Row::tags>(value)`
+searches for one element with equality and returns each matching row once.
+Without current index coverage it evaluates membership on the loaded rows.
+For this query's `primaryKeys()`, a certificate checks both missing and
+extra entries. On the certified snapshot, keys can be emitted from index
+entries, including offset and limit, without opening primary rows. A further
+`where()` requires normal row evaluation. Other projections and aggregates
+continue to consume primary rows.
+
+For table handles eligible for grouped standalone mutations, inserts use
+the existing atomic group. Updates, primary-key moves, and deletes commit
+row and index changes in one transaction. Other mutation paths retain
+the existing index maintenance protocol and invalidate advanced-index
+coverage when necessary. Keep index registration separate from concurrent
+operations on the same table handle. Independent traversals of a view hold
+their own read contexts. A shared user callable must itself be safe for
+concurrent invocation.
 
 Single-table pipelines can select owning C++ values with `select()`.
 Supported inline selectors, including the selectors passed to `sum()`,

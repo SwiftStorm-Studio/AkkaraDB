@@ -289,6 +289,40 @@ namespace akkaradb {
         return *this;
     }
 
+    template <auto First, auto Second, auto... Rest>
+    PackedTable& indexed() {
+        static_assert((std::is_same_v<binpack::detail::classOf<First>, Entity> &&
+            std::is_same_v<binpack::detail::classOf<Second>, Entity> &&
+            (std::is_same_v<binpack::detail::classOf<Rest>, Entity> && ...)), "index fields must belong to the table entity");
+        static_assert(compositeField<binpack::detail::memberOf<First>> && compositeField<binpack::detail::memberOf<Second>> &&
+            (compositeField<binpack::detail::memberOf<Rest>> && ...), "composite indexing supports integral and string fields");
+        using Last = std::tuple_element_t<1 + sizeof...(Rest), std::tuple<binpack::detail::memberOf<First>,
+            binpack::detail::memberOf<Second>, binpack::detail::memberOf<Rest>...>>;
+        constexpr size_t trailingWidth = std::is_same_v<Last, bool> ? 1 : std::is_integral_v<Last> ? sizeof(Last) : 0;
+        std::vector<std::string> fields{std::string(binpack::detail::memberName<First>()),
+            std::string(binpack::detail::memberName<Second>()), std::string(binpack::detail::memberName<Rest>())...};
+        std::string name;
+        for (const auto& field : fields) {
+            if (!name.empty()) { name += ','; }
+            name += field;
+        }
+        const auto prefix = makeMetaPrefix(tableName_, "composite-index:" + name);
+        const auto existing = std::ranges::find(prefixIndexes_, prefix, &PrefixIndexDef::prefix);
+        if (existing != prefixIndexes_.end()) {
+            verifyQueryIndex(*existing);
+            return *this;
+        }
+        PrefixIndexDef definition{prefix, std::move(name), [](const Entity& entity, ArenaByteBuffer& out) {
+            out.clear();
+            encodeCompositeSegment(entity.*First, out);
+            encodeCompositeSegment(entity.*Second, out);
+            (encodeCompositeSegment(entity.*Rest, out), ...);
+        }, std::move(fields), trailingWidth};
+        verifyQueryIndex(definition);
+        prefixIndexes_.push_back(std::move(definition));
+        return *this;
+    }
+
     template <auto FieldPtr>
     PackedTable& prefixIndexed() {
         static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
@@ -298,7 +332,7 @@ namespace akkaradb {
 
         const std::string_view fieldName = binpack::detail::memberName<FieldPtr>();
         for (const auto& idx : prefixIndexes_) {
-            if (idx.fieldName != fieldName) { continue; }
+            if (!idx.compositeFields.empty() || idx.fieldName != fieldName) { continue; }
             if constexpr (std::is_same_v<Field, std::string>) { verifyQueryIndex(idx); }
             return *this;
         }
@@ -313,6 +347,30 @@ namespace akkaradb {
         };
         if constexpr (std::is_same_v<Field, std::string>) { verifyQueryIndex(definition); }
         prefixIndexes_.push_back(std::move(definition));
+        return *this;
+    }
+
+    template <auto FieldPtr>
+    PackedTable& collectionIndexed() {
+        static_assert(std::is_same_v<binpack::detail::classOf<FieldPtr>, Entity>, "index field must belong to the table entity");
+        using Collection = binpack::detail::memberOf<FieldPtr>;
+        using Element = typename Collection::value_type;
+        static_assert(std::is_same_v<Collection, std::vector<Element>> && compositeField<Element>,
+            "collection indexing requires a standard vector of integral or string elements");
+        const auto name = collectionIndexName<FieldPtr>();
+        const auto prefix = makeMetaPrefix(tableName_, name);
+        const auto existing = std::ranges::find(indexes_, prefix, &IndexDef::prefix);
+        if (existing != indexes_.end()) {
+            verifyQueryIndex(*existing);
+            return *this;
+        }
+        IndexDef definition{prefix, name, nullptr, [](const Entity& entity, std::vector<std::vector<uint8_t>>& values) {
+            for (const auto& value : entity.*FieldPtr) { encodeIndexFieldValue(static_cast<const Element&>(value), values.emplace_back()); }
+            std::ranges::sort(values);
+            values.erase(std::unique(values.begin(), values.end()), values.end());
+        }};
+        verifyQueryIndex(definition);
+        indexes_.push_back(std::move(definition));
         return *this;
     }
 

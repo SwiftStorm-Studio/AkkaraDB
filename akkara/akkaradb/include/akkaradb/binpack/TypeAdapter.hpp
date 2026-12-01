@@ -78,6 +78,7 @@ namespace akkaradb::binpack {
         }();
         static constexpr bool usesAggregateOffsets =
             std::is_aggregate_v<T> && !std::is_array_v<T> && !detail::aggregateMemcpyFastPath<T>;
+        static constexpr bool hasQueryAggregateElementEncoding = usesAggregateOffsets;
 
         template <typename Out>
         static void write(const T& v, Out& out) {
@@ -441,6 +442,22 @@ namespace akkaradb::binpack {
 
         static std::vector<T> read(std::span<const uint8_t>& in) {
             const uint32_t count = detail::readU32(in);
+            using ElementAdapter = TypeAdapter<T>;
+            if constexpr (detail::fixedEncodedWidth<T> != 0) {
+                if (count > in.size() / detail::fixedEncodedWidth<T>) {
+                    throw std::runtime_error("BinPack: buffer underflow (vector payload)");
+                }
+            }
+            else if constexpr (requires { requires ElementAdapter::minimumEncodedWidth > 0; }) {
+                if (count > in.size() / ElementAdapter::minimumEncodedWidth) {
+                    throw std::runtime_error("BinPack: buffer underflow (vector payload)");
+                }
+            }
+            else if constexpr (requires { requires ElementAdapter::hasQueryCountPrefix; } ||
+                requires { requires ElementAdapter::hasQueryPresenceFlag; } ||
+                requires { requires ElementAdapter::usesAggregateOffsets; }) {
+                if (count > in.size()) { throw std::runtime_error("BinPack: buffer underflow (vector payload)"); }
+            }
             std::vector<T> out;
             out.reserve(count);
             for (uint32_t i = 0; i < count; ++i) { out.push_back(TypeAdapter<T>::read(in)); }

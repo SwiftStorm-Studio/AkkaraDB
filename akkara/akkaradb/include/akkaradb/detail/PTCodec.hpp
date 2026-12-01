@@ -38,6 +38,25 @@ static void encodeIndexFieldValue(const Field& value, Out& out) {
     else { binpack::BinPack::encodeInto(value, out); }
 }
 
+template <auto FieldPtr>
+[[nodiscard]] static std::string collectionIndexName() {
+    return "collection-index:" + std::string(binpack::detail::memberName<FieldPtr>());
+}
+
+template <typename Visit>
+bool forEachSecondaryValue(const IndexDef& index, const Entity& entity, ArenaByteBuffer& field, Visit&& visit) const {
+    if (!index.encodeElements) {
+        index.encodeField(entity, field);
+        return visit(std::span<const uint8_t>{field});
+    }
+    std::vector<std::vector<uint8_t>> values;
+    index.encodeElements(entity, values);
+    for (const auto& value : values) {
+        if (!visit(std::span<const uint8_t>{value})) { return false; }
+    }
+    return true;
+}
+
 template <typename UInt, typename Out>
 static void writeIndexBigEndian(UInt value, Out& out) {
     static_assert(std::is_unsigned_v<UInt>);
@@ -209,6 +228,15 @@ void makeRowIdToPkKey(RowId rowId, Out& out) const {
         restrictUpdates_.empty() && cascadeUpdates_.empty() && setNullUpdates_.empty();
 }
 
+[[nodiscard]] bool hasAdvancedIndex() const {
+    return std::ranges::any_of(indexes_, [](const IndexDef& index) { return index.encodeElements != nullptr; }) ||
+        std::ranges::any_of(prefixIndexes_, [](const PrefixIndexDef& index) { return !index.compositeFields.empty(); });
+}
+
+[[nodiscard]] bool canGroupIndexDelete() const noexcept {
+    return canGroupRowInsert() && restrictDeletes_.empty() && cascadeDeletes_.empty() && setNullDeletes_.empty();
+}
+
 void putNewRowAtomically(const Entity& entity, std::span<const uint8_t> pkKey) {
     const auto& pk = entity.*PrimaryKeyPtr;
     const auto rowId = allocateGroupedRowId();
@@ -236,7 +264,14 @@ void putNewRowAtomically(const Entity& entity, std::span<const uint8_t> pkKey) {
             entries.push_back({key, {}});
         }
     };
-    append(indexes_, &PackedTable::makeIndexKey);
+    for (const auto& index : indexes_) {
+        forEachSecondaryValue(index, entity, fieldBuffer_, [&](auto field) {
+            ArenaByteBuffer key{tempArena_.get()};
+            makeIndexKey(index.prefix, field, pkKey, key);
+            entries.push_back({key, {}});
+            return true;
+        });
+    }
     append(prefixIndexes_, &PackedTable::makePrefixIndexKey);
     engine::detail::ProtocolBulkWriter::putAtomic(*engine_, entries);
 }
@@ -306,6 +341,16 @@ static void encodePrefixIndexStringSegment(std::string_view value, Out& out, boo
     }
 }
 
+template <typename T>
+static constexpr bool compositeField = std::is_integral_v<T> || std::is_same_v<T, std::string>;
+
+template <typename T, typename Out>
+static void encodeCompositeSegment(const T& value, Out& out) {
+    if constexpr (std::is_same_v<T, std::string>) { encodePrefixIndexStringSegment(value, out, true); }
+    else if constexpr (std::is_same_v<T, bool>) { out.push_back(static_cast<uint8_t>(value)); }
+    else { encodeSortableIntegral(value, out); }
+}
+
 void makeIndexKey(
     const std::array<uint8_t, 8>& prefix,
     std::span<const uint8_t> fieldBytes,
@@ -342,6 +387,26 @@ struct IndexChange {
     ArenaByteBuffer oldField{tempArena_.get()};
     const auto collect = [&](const auto& indexes, auto makeKey) {
         for (const auto& index : indexes) {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(index)>, IndexDef>) {
+                if (index.encodeElements) {
+                    std::vector<std::vector<uint8_t>> oldValues, newValues;
+                    index.encodeElements(oldEntity, oldValues);
+                    index.encodeElements(newEntity, newValues);
+                    for (const auto& value : oldValues) {
+                        if (std::ranges::binary_search(newValues, value)) { continue; }
+                        ArenaByteBuffer key{tempArena_.get()};
+                        makeIndexKey(index.prefix, value, pkKey, key);
+                        changes.push_back({key, {}});
+                    }
+                    for (const auto& value : newValues) {
+                        ArenaByteBuffer key{tempArena_.get()};
+                        makeIndexKey(index.prefix, value, pkKey, key);
+                        if (std::ranges::binary_search(oldValues, value) && engine_->exists(key)) { continue; }
+                        changes.push_back({{}, key});
+                    }
+                    continue;
+                }
+            }
             index.encodeField(oldEntity, oldField);
             index.encodeField(newEntity, fieldBuffer_);
             const bool sameKey = std::ranges::equal(oldField, fieldBuffer_);
@@ -361,36 +426,44 @@ struct IndexChange {
     return changes;
 }
 
-void writeIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey) {
+void writeIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey, engine::AkkEngine::Transaction* tx = nullptr) {
     constexpr std::span<const uint8_t> emptyValue{};
     for (const auto& idx : indexes_) {
-        idx.encodeField(entity, fieldBuffer_);
-        makeIndexKey(idx.prefix, fieldBuffer_, pkKey, indexKeyBuffer_);
-        putHinted(indexKeyBuffer_, emptyValue);
+        forEachSecondaryValue(idx, entity, fieldBuffer_, [&](auto field) {
+            makeIndexKey(idx.prefix, field, pkKey, indexKeyBuffer_);
+            if (tx) { tx->put(indexKeyBuffer_, emptyValue); }
+            else { putHinted(indexKeyBuffer_, emptyValue); }
+            return true;
+        });
     }
 }
 
-void writePrefixIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey) {
+void writePrefixIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey, engine::AkkEngine::Transaction* tx = nullptr) {
     constexpr std::span<const uint8_t> emptyValue{};
     for (const auto& idx : prefixIndexes_) {
         idx.encodeField(entity, fieldBuffer_);
         makePrefixIndexKey(idx.prefix, fieldBuffer_, pkKey, indexKeyBuffer_);
-        putHinted(indexKeyBuffer_, emptyValue);
+        if (tx) { tx->put(indexKeyBuffer_, emptyValue); }
+        else { putHinted(indexKeyBuffer_, emptyValue); }
     }
 }
 
-void removeIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey) {
+void removeIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey, engine::AkkEngine::Transaction* tx = nullptr) {
     for (const auto& idx : indexes_) {
-        idx.encodeField(entity, fieldBuffer_);
-        makeIndexKey(idx.prefix, fieldBuffer_, pkKey, indexKeyBuffer_);
-        removeHinted(indexKeyBuffer_);
+        forEachSecondaryValue(idx, entity, fieldBuffer_, [&](auto field) {
+            makeIndexKey(idx.prefix, field, pkKey, indexKeyBuffer_);
+            if (tx) { tx->remove(indexKeyBuffer_); }
+            else { removeHinted(indexKeyBuffer_); }
+            return true;
+        });
     }
 }
 
-void removePrefixIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey) {
+void removePrefixIndexEntries(const Entity& entity, std::span<const uint8_t> pkKey, engine::AkkEngine::Transaction* tx = nullptr) {
     for (const auto& idx : prefixIndexes_) {
         idx.encodeField(entity, fieldBuffer_);
         makePrefixIndexKey(idx.prefix, fieldBuffer_, pkKey, indexKeyBuffer_);
-        removeHinted(indexKeyBuffer_);
+        if (tx) { tx->remove(indexKeyBuffer_); }
+        else { removeHinted(indexKeyBuffer_); }
     }
 }

@@ -12,12 +12,12 @@
 
 void put(const Entity& entity) {
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
-    QueryIndexWrite indexWrite{*this};
+    const bool grouped = canGroupRowInsert();
+    QueryIndexWrite indexWrite{*this, grouped};
     resetTempBuffers();
     Entity workingEntity = entity;
     const PK& pk = entity.*PrimaryKeyPtr;
     // Hooks and foreign-key actions can re-enter another row or table.
-    const bool grouped = canGroupRowInsert();
     std::unique_lock<std::mutex> rowLock;
     if (grouped) {
         makePkKey(pk, pkKeyBuffer_);
@@ -62,6 +62,17 @@ void put(const Entity& entity) {
     }
 
     const auto indexChanges = oldEntity ? collectIndexChanges(*oldEntity, workingEntity, pkKeyCopy) : std::vector<IndexChange>{};
+    if (grouped && oldEntity && existingRowId && hasAdvancedIndex()) {
+        auto tx = engine_->begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION});
+        for (const auto& change : indexChanges) {
+            if (!change.oldKey.empty()) { tx.remove(change.oldKey); }
+            if (!change.newKey.empty()) { tx.put(change.newKey, {}); }
+        }
+        tx.put(pkKeyCopy, valueBuffer_);
+        tx.end();
+        sealImmutableFields(workingEntity);
+        return;
+    }
     for (const auto& change : indexChanges) {
         if (!change.oldKey.empty()) { removeHinted(change.oldKey); }
     }
@@ -71,7 +82,9 @@ void put(const Entity& entity) {
     }
     else { writeRowIdMapping(pk, allocateRowId()); }
     if (oldEntity) {
-        for (const auto& change : indexChanges) { putHinted(change.newKey, {}); }
+        for (const auto& change : indexChanges) {
+            if (!change.newKey.empty()) { putHinted(change.newKey, {}); }
+        }
         runSetNullUpdates(*oldEntity, workingEntity);
         runCascadeUpdates(*oldEntity, workingEntity);
     }
@@ -131,8 +144,15 @@ void put(const Entity& entity) {
 
 void remove(const PK& pk) {
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
-    QueryIndexWrite indexWrite{*this};
+    const bool grouped = canGroupIndexDelete();
+    QueryIndexWrite indexWrite{*this, grouped};
     resetTempBuffers();
+    std::unique_lock<std::mutex> rowLock;
+    if (grouped) {
+        makePkKey(pk, pkKeyBuffer_);
+        const auto stripe = computeKeyFp64(pkKeyBuffer_) & (detail::PackedTableWriters::stripeCount - 1);
+        rowLock = std::unique_lock{writers_->stripes[stripe]};
+    }
     const auto stableRowId = rowIdOf(pk);
     makePkKey(pk, pkKeyBuffer_);
     std::vector<uint8_t> pkKeyCopy{pkKeyBuffer_.begin(), pkKeyBuffer_.end()};
@@ -146,6 +166,22 @@ void remove(const PK& pk) {
     if (oldEntity) { runRestrictDeletes(*oldEntity); }
     if (oldEntity) { runSetNullDeletes(*oldEntity); }
     if (oldEntity) { runCascadeDeletes(*oldEntity); }
+    if (grouped && hasAdvancedIndex()) {
+        auto tx = engine_->begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION});
+        if (oldEntity) {
+            removeIndexEntries(*oldEntity, pkKeyCopy, &tx);
+            removePrefixIndexEntries(*oldEntity, pkKeyCopy, &tx);
+        }
+        tx.remove(pkKeyCopy);
+        if (stableRowId) {
+            makePkToRowIdKey(pk, pkKeyBuffer_);
+            tx.remove(pkKeyBuffer_);
+            makeRowIdToPkKey(*stableRowId, pkKeyBuffer_);
+            tx.remove(pkKeyBuffer_);
+        }
+        tx.end();
+        return;
+    }
     if (oldEntity && !indexes_.empty()) { removeIndexEntries(*oldEntity, pkKeyCopy); }
     if (oldEntity && !prefixIndexes_.empty()) { removePrefixIndexEntries(*oldEntity, pkKeyCopy); }
     removeHinted(pkKeyCopy);
@@ -168,14 +204,29 @@ void upsert(const PK& pk, std::function<void(Entity &)> update) {
 
 void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
-    QueryIndexWrite indexWrite{*this};
     const PK& newPk = entity.*PrimaryKeyPtr;
     if (oldPk == newPk) {
         put(entity);
         return;
     }
 
+    const bool lockRows = canGroupIndexDelete();
+    const bool grouped = lockRows && hasAdvancedIndex();
+    QueryIndexWrite indexWrite{*this, grouped};
     resetTempBuffers();
+    std::unique_lock<std::mutex> sourceLock, destinationLock;
+    if (lockRows) {
+        makePkKey(oldPk, pkKeyBuffer_);
+        const auto source = computeKeyFp64(pkKeyBuffer_) & (detail::PackedTableWriters::stripeCount - 1);
+        makePkKey(newPk, pkKeyBuffer_);
+        const auto destination = computeKeyFp64(pkKeyBuffer_) & (detail::PackedTableWriters::stripeCount - 1);
+        sourceLock = std::unique_lock{writers_->stripes[source], std::defer_lock};
+        if (source == destination) { sourceLock.lock(); }
+        else {
+            destinationLock = std::unique_lock{writers_->stripes[destination], std::defer_lock};
+            std::lock(sourceLock, destinationLock);
+        }
+    }
     const auto stableRowId = rowIdOf(oldPk);
     if (!stableRowId) { throw std::runtime_error("PackedTable::updatePrimaryKey: source entity was not found"); }
 
@@ -200,6 +251,25 @@ void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
 
     scanStartBuffer_.clear();
     makePkKey(newPk, scanStartBuffer_);
+    if (grouped) {
+        auto tx = engine_->begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION});
+        tx.put(scanStartBuffer_, valueBuffer_);
+        writeIndexEntries(workingEntity, scanStartBuffer_, &tx);
+        writePrefixIndexEntries(workingEntity, scanStartBuffer_, &tx);
+        removeIndexEntries(*oldEntity, oldPkKeyCopy, &tx);
+        removePrefixIndexEntries(*oldEntity, oldPkKeyCopy, &tx);
+        tx.remove(oldPkKeyCopy);
+        makePkToRowIdKey(oldPk, pkKeyBuffer_);
+        tx.remove(pkKeyBuffer_);
+        makePkToRowIdKey(newPk, pkKeyBuffer_);
+        encodeRowIdValue(*stableRowId, valueBuffer_);
+        tx.put(pkKeyBuffer_, valueBuffer_);
+        makeRowIdToPkKey(*stableRowId, pkKeyBuffer_);
+        tx.put(pkKeyBuffer_, std::span<const uint8_t>{scanStartBuffer_}.subspan(pkPrefix_.size()));
+        tx.end();
+        sealImmutableFields(workingEntity);
+        return;
+    }
     putHinted(scanStartBuffer_, valueBuffer_);
     if (!indexes_.empty()) { writeIndexEntries(workingEntity, scanStartBuffer_); }
     if (!prefixIndexes_.empty()) { writePrefixIndexEntries(workingEntity, scanStartBuffer_); }

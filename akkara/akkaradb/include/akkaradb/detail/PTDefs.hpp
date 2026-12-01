@@ -14,12 +14,15 @@ struct IndexDef {
     std::array<uint8_t, 8> prefix;
     std::string fieldName;
     void (*encodeField)(const Entity&, ArenaByteBuffer&);
+    void (*encodeElements)(const Entity&, std::vector<std::vector<uint8_t>>&) = nullptr;
 };
 
 struct PrefixIndexDef {
     std::array<uint8_t, 8> prefix;
     std::string fieldName;
     void (*encodeField)(const Entity&, ArenaByteBuffer&);
+    std::vector<std::string> compositeFields{};
+    size_t trailingCompositeWidth = 0;
 };
 
 struct RefFieldDef {
