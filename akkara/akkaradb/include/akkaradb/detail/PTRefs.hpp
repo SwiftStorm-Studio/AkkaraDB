@@ -65,6 +65,50 @@ PackedTable& bindRefsFrom(const RefBindingLookup& lookup) {
 
 private
 :
+template <typename T>
+[[nodiscard]] static consteval bool hasQueryRefs() {
+    using Field = std::remove_cvref_t<T>;
+    if constexpr (isRef<Field>) { return true; }
+    else if constexpr (std::is_aggregate_v<Field> && !std::is_array_v<Field> && !std::is_union_v<Field>) {
+        return []<size_t... I>(std::index_sequence<I...>) {
+            return (hasQueryRefs<boost::pfr::tuple_element_t<I, Field>>() || ...);
+        }(std::make_index_sequence<boost::pfr::tuple_size_v<Field>>{});
+    }
+    else { return false; }
+}
+
+[[nodiscard]] std::optional<Entity> queryRefGet(const PK& key) const {
+    auto* context = query::detail::QueryReadContext::active(*engine_);
+    if (!context) { return get(key); }
+    std::vector<uint8_t> encoded;
+    makePkKey(key, encoded);
+    auto bytes = context->getRef(std::move(encoded));
+    if (!bytes) { return std::nullopt; }
+    Entity entity{};
+    if (!binpack::BinPack::decodeInto<Entity>(*bytes, entity)) { return std::nullopt; }
+    attachRefBindings(entity);
+    sealImmutableFields(entity);
+    return entity;
+}
+
+[[nodiscard]] std::optional<PK> queryRefKey(RowId id) const {
+    auto* context = query::detail::QueryReadContext::active(*engine_);
+    if (!context) { return primaryKeyOf(id); }
+    std::vector<uint8_t> encoded;
+    makeRowIdToPkKey(id, encoded);
+    auto bytes = context->getRef(std::move(encoded));
+    return bytes ? std::optional<PK>{decodePrimaryKeyBytes(*bytes)} : std::nullopt;
+}
+
+[[nodiscard]] std::optional<RowId> queryRefRowId(const PK& key) const {
+    auto* context = query::detail::QueryReadContext::active(*engine_);
+    if (!context) { return rowIdOf(key); }
+    std::vector<uint8_t> encoded;
+    makePkToRowIdKey(key, encoded);
+    auto bytes = context->getRef(std::move(encoded));
+    return bytes ? std::optional<RowId>{decodeRowId(*bytes)} : std::nullopt;
+}
+
 void attachRefBindings(const Entity& entity) const {
     if (refFields_.empty() && refBindingLookup_ == nullptr) { return; }
     for (const auto& refField : refFields_) { refField.attach(entity, refField.binding); }

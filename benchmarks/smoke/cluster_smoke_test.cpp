@@ -9,6 +9,8 @@
 
 // benchmarks/smoke/cluster_smoke_test.cpp
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
+#include "akk/engine/detail/QueryIndexReader.hpp"
+#include "akkaradb/AkkaraDB.hpp"
 #include "detail/CollectHistory.hpp"
 #ifdef _WIN32
 #include <akk/engine/cluster/detail/ReconfigurationDeadline.hpp>

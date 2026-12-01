@@ -119,6 +119,16 @@ values. For example, `query().select([](const Row& row) { return
 std::pair{row.id, row.name}; }).limit(10).toVector()` materializes only the
 requested pairs.
 
+## Join predicates
+
+An inline `left.join(right, [](const Left& lhs, const Right& rhs) { ... })`
+predicate can use native C++ code. For a single return expression that starts
+with a direct equality between same-type integral fields, the plugin selects
+the `joinOn` entry point and preserves the original lambda for residual
+evaluation. Without the plugin, `joinOn<&Left::field, &Right::field>(right)`
+declares the same index opportunity explicitly. The join uses a shared read
+cut for both tables and any references resolved during evaluation.
+
 ## Automatic indexes
 
 Rewritten predicates can select the primary key, a registered secondary

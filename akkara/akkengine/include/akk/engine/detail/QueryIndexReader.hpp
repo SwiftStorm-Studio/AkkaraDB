@@ -16,6 +16,10 @@ namespace akkaradb::engine::detail {
     class AKDB_API QueryIndexReader {
         public:
             [[nodiscard]] static bool supported(const AkkEngine& engine) noexcept;
+            [[nodiscard]] static bool supportsClusterTransactions(const AkkEngine& engine) noexcept;
+            [[nodiscard]] static core::ArenaGenerator<AkkEngine::ScanRecordView> scanRange(AkkEngine& engine,
+                core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end,
+                bool keysOnly, size_t maxRows);
             [[nodiscard]] static std::optional<QueryIndexReader> begin(AkkEngine& engine);
             [[nodiscard]] std::optional<std::vector<uint8_t>> get(std::span<const uint8_t> key) const;
             [[nodiscard]] bool getInto(std::span<const uint8_t> key, std::vector<uint8_t>& value) const;

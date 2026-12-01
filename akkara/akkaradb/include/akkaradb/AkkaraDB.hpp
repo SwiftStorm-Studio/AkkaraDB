@@ -188,6 +188,7 @@ namespace akkaradb {
 
             [[nodiscard]] static std::unique_ptr<AkkaraDB> open(std::filesystem::path dataDir, StartupMode mode = StartupMode::NORMAL);
             [[nodiscard]] static std::unique_ptr<AkkaraDB> open(Options options);
+            [[nodiscard]] static std::unique_ptr<AkkaraDB> fromEngine(std::unique_ptr<engine::AkkEngine> engine);
 
             ~AkkaraDB();
 
@@ -366,29 +367,12 @@ namespace akkaradb {
             template <auto PrimaryKeyPtr>
             struct TableHolder final : TableHolderBase {
                 using Table = PackedTable<PrimaryKeyPtr>;
-                using Entity = typename Table::Entity;
-                using Key = typename Table::PK;
-
                 explicit TableHolder(Table table) : table{std::move(table)}, binding{&this->table} {}
 
                 void bindRefsFrom(const RefBindingLookup& lookup) override { table.bindRefsFrom(lookup); }
 
-                struct Binding final : RefBinding<Entity> {
-                    explicit Binding(Table* table) : table{table} {}
-
-                    [[nodiscard]] bool exists(const Key& key) const override { return table->exists(key); }
-                    [[nodiscard]] std::optional<Entity> get(const Key& key) const override { return table->get(key); }
-                    [[nodiscard]] bool existsByRowId(RowId rowId) const override { return table->primaryKeyOf(rowId).has_value(); }
-                    [[nodiscard]] std::optional<RowId> rowIdOf(const Key& key) const override { return table->rowIdOf(key); }
-                    [[nodiscard]] std::optional<Key> keyOfRowId(RowId rowId) const override { return table->primaryKeyOf(rowId); }
-                    [[nodiscard]] std::optional<Entity> getByRowId(RowId rowId) const override { return table->getByRowId(rowId); }
-                    void put(const Entity& value) override { table->put(value); }
-
-                    Table* table;
-                };
-
                 Table table;
-                Binding binding;
+                typename Table::template TableRefBinding<PrimaryKeyPtr> binding;
             };
 
             void rebindRefs() { for (const auto& table : tables_) { table->bindRefsFrom(*this); } }

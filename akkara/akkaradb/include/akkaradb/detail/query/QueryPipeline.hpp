@@ -286,6 +286,49 @@ namespace akkaradb::query::detail {
             Visit visit_;
     };
 
+    template <typename Value, typename Visit>
+    class JoinQuery : public QueryPipelineOperations<JoinQuery<Value, Visit>, Value> {
+        using Operations = QueryPipelineOperations<JoinQuery<Value, Visit>, Value>;
+        public:
+            explicit JoinQuery(Visit visit, size_t limit = unlimitedQueryRows) : visit_{std::move(visit)}, limit_{limit} {}
+
+            template <typename Yield>
+            bool visitWhile(Yield&& yield, size_t goal = unlimitedQueryRows) const {
+                auto left = std::min(goal, limit_);
+                if (left == 0) { return true; }
+                bool stopped = false;
+                visit_([&](auto&& row) {
+                    stopped = !yield(std::forward<decltype(row)>(row));
+                    return !stopped && --left != 0;
+                });
+                return !stopped;
+            }
+
+            [[nodiscard]] JoinQuery limit(size_t count) const { return JoinQuery{visit_, std::min(limit_, count)}; }
+
+            template <typename Function>
+            [[nodiscard]] auto where(Function&& function) const {
+                auto test = std::make_shared<const std::decay_t<Function>>(std::forward<Function>(function));
+                auto visit = [input = *this, test = std::move(test)](auto&& yield) {
+                    return input.visitWhile([&](auto&& pair) {
+                        return !std::apply(*test, std::as_const(pair)) || yield(std::forward<decltype(pair)>(pair));
+                    });
+                };
+                return JoinQuery<Value, decltype(visit)>{std::move(visit)};
+            }
+
+            template <typename Function>
+            [[nodiscard]] auto select(Function&& function) const {
+                return Operations::select([project = std::forward<Function>(function)](const Value& row) {
+                    return std::apply(project, row);
+                });
+            }
+
+        private:
+            Visit visit_;
+            size_t limit_;
+    };
+
     template <typename Source, typename Value, typename Terms>
     class OrderedQuery : public QueryPipelineOperations<OrderedQuery<Source, Value, Terms>, Value> {
         public:

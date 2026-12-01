@@ -155,8 +155,13 @@ namespace akkaradb {
     }
 
     std::unique_ptr<AkkaraDB> AkkaraDB::open(Options options) {
+        return fromEngine(engine::AkkEngine::open(makeEngineOptions(std::move(options))));
+    }
+
+    std::unique_ptr<AkkaraDB> AkkaraDB::fromEngine(std::unique_ptr<engine::AkkEngine> engine) {
+        if (!engine) { throw std::invalid_argument("AkkaraDB: engine is required"); }
         auto db = std::unique_ptr<AkkaraDB>{new AkkaraDB()};
-        db->engine_ = engine::AkkEngine::open(makeEngineOptions(std::move(options)));
+        db->engine_ = std::move(engine);
         return db;
     }
 

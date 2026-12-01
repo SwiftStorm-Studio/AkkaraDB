@@ -2,6 +2,9 @@
 enum class QueryAction : uint8_t { SCAN, COUNT, HISTORY, GET_AT, NEXT, CLOSE, PIN, KEEP_ALIVE,
     SNAPSHOT_SCAN, SNAPSHOT_COUNT, VALIDATE, ACTIVATE, STRIPE_REVISIONS };
 static constexpr size_t QUERY_PAGE_BYTES = 1024 * 1024;
+// The previously unused sequence word in range-scan requests carries an
+// optional key-only bit and an owner row cap. Older owners return full rows.
+static constexpr uint64_t QUERY_KEYS_ONLY = uint64_t{1} << 63;
 #include "ClusterQuerySources.inc"
 struct RemoteQueryPins {
     Impl* engine;
@@ -178,8 +181,10 @@ static core::ArenaGenerator<std::vector<uint8_t>> encodeQueryHistory(core::Arena
     }
 }
 core::ArenaGenerator<std::vector<uint8_t>> encodeQueryRecords(core::ArenaGenerator<OwnedQueryRecord> records,
-    bool countOnly, bool stripe, bool filterOwner, std::shared_ptr<void> gcPin, uint64_t epoch) {
+    bool countOnly, bool stripe, bool filterOwner, std::shared_ptr<void> gcPin, uint64_t epoch, uint64_t scanOptions = 0) {
     (void)gcPin;
+    const bool includeValues = !countOnly && !(scanOptions & QUERY_KEYS_ONLY);
+    auto rowsLeft = scanOptions & ~QUERY_KEYS_ONLY;
     for (const auto& record : records) {
         if (epoch != clusterRuntime->configurationEpoch()) { throw std::runtime_error("Cluster query: configuration changed while reading fixed sources"); }
         if (filterOwner && clusterRuntime->ownerNodeId(record.key) != nodeId) { continue; }
@@ -190,16 +195,17 @@ core::ArenaGenerator<std::vector<uint8_t>> encodeQueryRecords(core::ArenaGenerat
             if (!publicKey || !metadata) { throw std::runtime_error("Cluster query: invalid STRIPE metadata"); }
             if (metadata->tombstone) { continue; }
             key = std::move(*publicKey);
-            if (!countOnly) {
+            if (includeValues) {
                 *metadata = effectiveStripeMetadata(key, *metadata);
                 auto decoded = readStripeValueFromMetadata(key, *metadata, false);
                 if (!decoded) { throw std::runtime_error("Cluster query: STRIPE value unavailable"); }
                 value = std::move(*decoded);
             }
-        } else { key = record.key; if (!countOnly) { value = materializeQueryValue(record.flags, record.value, record.blobs); } }
+        } else { key = record.key; if (includeValues) { value = materializeQueryValue(record.flags, record.value, record.blobs); } }
         std::vector<uint8_t> bytes;
         if (!countOnly) { pushU64(bytes, key.size()); pushU64(bytes, value.size()); bytes.insert(bytes.end(), key.begin(), key.end()); bytes.insert(bytes.end(), value.begin(), value.end()); }
         co_yield std::move(bytes);
+        if (rowsLeft != 0 && --rowsLeft == 0) { co_return; }
     }
 }
 
@@ -475,8 +481,9 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
         else {
             auto begin = stripe ? stripeMetaKey(input.key) : input.key;
             auto finish = stripe ? (end.empty() ? std::vector<uint8_t>{0, 'A', 'K', 'S', 'M', '2'} : stripeMetaKey(end)) : end;
+            const auto scanOptions = action == QueryAction::SCAN || action == QueryAction::SNAPSHOT_SCAN ? seq : 0;
             producer = encodeQueryRecords(captureQueryRecords(begin, finish, expectedPartitions, snapshot ? &session->stamps : nullptr), countOnly,
-                stripe, partition && !usesPartitionRaft(), std::move(gcPin), epoch);
+                stripe, partition && !usesPartitionRaft(), std::move(gcPin), epoch, scanOptions);
         }
         if (streaming) {
             session->awaitingAcceptance = snapshot;
@@ -758,7 +765,7 @@ struct QueryReader {
 };
 
 std::vector<std::unique_ptr<QueryReader>> prepareGlobalQuery(std::span<const uint8_t> start,
-    std::span<const uint8_t> end, bool countOnly) {
+    std::span<const uint8_t> end, bool countOnly, uint64_t scanOptions = 0) {
     cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs,
         [this] { return placementClosing(); }};
     if (!end.empty() && compareKey(start, end) == 0) { return {}; }
@@ -780,7 +787,7 @@ std::vector<std::unique_ptr<QueryReader>> prepareGlobalQuery(std::span<const uin
             const auto& target = targets[slot];
             readers[slot] = std::make_unique<QueryReader>(*this, target.node,
                 openQueryRequest(countOnly ? QueryAction::SNAPSHOT_COUNT : QueryAction::SNAPSHOT_SCAN,
-                    start, end, 0, target.partitions));
+                    start, end, scanOptions, target.partitions));
         }, context.deadline);
         // All sources are pinned before validation. Unchanged stamps or a
         // retained replicated range reservation prove a common read cut.

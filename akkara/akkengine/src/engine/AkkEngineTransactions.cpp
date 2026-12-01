@@ -33,6 +33,17 @@ namespace akkaradb::engine {
             impl.opts.runtime.sequence.allocation == AkkEngineOptions::SequenceAllocationMode::GLOBAL_ATOMIC;
     }
 
+    bool detail::QueryIndexReader::supportsClusterTransactions(const AkkEngine& engine) noexcept {
+        return engine.impl_ && engine.impl_->distributedTransactionsEnabled() &&
+            !engine.impl_->opts.cluster.runtime.transactions.participantOnly;
+    }
+
+    core::ArenaGenerator<AkkEngine::ScanRecordView> detail::QueryIndexReader::scanRange(AkkEngine& engine,
+        core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end,
+        bool keysOnly, size_t maxRows) {
+        return engine.impl_->scan(arena, start, end, keysOnly, maxRows);
+    }
+
     class detail::QueryIndexReader::State {
         public:
             explicit State(std::shared_ptr<AkkEngine::Impl::TransactionReadSnapshot> snapshot)

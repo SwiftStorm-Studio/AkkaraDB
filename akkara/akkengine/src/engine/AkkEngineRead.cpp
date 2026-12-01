@@ -297,16 +297,21 @@ namespace akkaradb::engine {
     ArenaGenerator<AkkEngine::ScanRecordView> AkkEngine::Impl::scan(
         BufferArena& arena,
         std::span<const uint8_t> startKey,
-        std::span<const uint8_t> endKey
+        std::span<const uint8_t> endKey,
+        bool keysOnly,
+        size_t maxRows
     ) {
+        if (maxRows == 0) { return {}; }
         auto operation = std::make_shared<OperationGuard>(*this);
         throwIfBackgroundFailed();
         if (clusterRuntime) {
+            const uint64_t scanOptions = (keysOnly ? QUERY_KEYS_ONLY : 0) |
+                (maxRows < QUERY_KEYS_ONLY ? static_cast<uint64_t>(maxRows) : 0);
             waitForVersionLogRecovery();
             std::vector<std::unique_ptr<QueryReader>> readers;
             if (opts.cluster.runtime.queryConsistencyMode == cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT) {
                 cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs, [this] { return placementClosing(); }};
-                readers = prepareGlobalQuery(startKey, endKey, false);
+                readers = prepareGlobalQuery(startKey, endKey, false, scanOptions);
                 const auto context = cluster::detail::ReconfigurationDeadline::current();
                 opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(readers.size(), [&](size_t slot) {
                     cluster::detail::ReconfigurationDeadline scope{context};
@@ -324,7 +329,7 @@ namespace akkaradb::engine {
                     readers[slot] = std::make_unique<QueryReader>(
                             *this,
                             target.node,
-                            openQueryRequest(QueryAction::SCAN, startKey, endKey, 0, target.partitions)
+                            openQueryRequest(QueryAction::SCAN, startKey, endKey, scanOptions, target.partitions)
                         );
                 }, context.deadline);
             }

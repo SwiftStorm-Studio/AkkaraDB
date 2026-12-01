@@ -35,6 +35,7 @@ namespace {
         unsigned right;
         std::string payload;
     };
+    struct JoinedRow { uint64_t id; uint64_t lookup; std::string payload; };
 
     template <typename Run>
     void measure(std::string_view name, size_t rows, size_t samples, size_t expected, bool fullScan, const Run& run) {
@@ -109,6 +110,26 @@ namespace {
         measure("intersection_sampled", rows, samples, rows / 20, false, [&] { return query.count(); });
     }
 
+    void measureJoin(size_t rows, size_t samples, const std::string& payload) {
+        const auto size = std::min<size_t>(rows, 128);
+        const auto matches = size / 2;
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto left = db->table<&JoinedRow::id>("aot_join_left");
+        auto right = db->table<&JoinedRow::id>("aot_join_right");
+        right.indexed<&JoinedRow::lookup>();
+        for (uint64_t id = 1; id <= size; ++id) {
+            left.put({id, id, payload});
+            if (id <= matches) { right.put({id, id, payload}); }
+        }
+        const auto sameKey = [](const JoinedRow& lhs, const JoinedRow& rhs) { return lhs.lookup == rhs.id; };
+        const auto nested = left.join(right, sameKey);
+        const auto primary = left.joinOn<&JoinedRow::lookup, &JoinedRow::id>(right);
+        const auto secondary = left.joinOn<&JoinedRow::lookup, &JoinedRow::lookup>(right);
+        measure("join_nested", size, samples, matches, false, [&] { return nested.count(); });
+        measure("join_primary", size, samples, matches, false, [&] { return primary.count(); });
+        measure("join_secondary", size, samples, matches, false, [&] { return secondary.count(); });
+    }
+
     template <typename Run, typename Validate>
     void measureStage(std::string_view name, size_t samples, const Run& run, const Validate& validate) {
         std::vector<double> timings;
@@ -153,6 +174,7 @@ int main(int argc, char** argv) {
         std::cout << "path,rows,matches,samples,p50_ns,p95_ns,p99_ns,queries_per_second,ns_per_candidate,ns_per_match\n";
         measureNested(rows, samples, name, values);
         measureIntersection(rows, samples, name);
+        measureJoin(rows, samples, name);
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Row::id>("aot_benchmark");
         table.indexed<&Row::score>();

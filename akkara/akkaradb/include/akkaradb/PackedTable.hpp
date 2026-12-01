@@ -16,6 +16,7 @@
 #include "detail/Hash.hpp"
 #include "detail/FieldValue.hpp"
 #include "detail/query/QueryPipeline.hpp"
+#include "detail/query/QueryReadContext.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akk/engine/detail/QueryIndexReader.hpp"
@@ -350,6 +351,7 @@ namespace akkaradb {
 
     #include "detail/PTScan.hpp"
     #include "detail/query/AotQueryView.hpp"
+    #include "detail/query/Join.hpp"
 
     [[nodiscard]] std::string_view tableName() const noexcept { return tableName_; }
     [[nodiscard]] engine::AkkEngine& engine() noexcept { return *engine_; }

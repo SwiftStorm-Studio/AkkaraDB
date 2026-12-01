@@ -126,6 +126,20 @@ void testNativeClusterQueries(ReplicationMode mode, bool raft, bool secure, bool
     }
     AKK_CLUSTER_CHECK(n3->count() == expected.size());
     AKK_CLUSTER_CHECK(scanRows(*n3) == expected);
+    {
+        akkaradb::core::BufferArena arena;
+        const auto start = expected.begin()->first;
+        const auto end = expected.rbegin()->first;
+        std::vector<std::string> keys;
+        for (const auto& row : akkaradb::engine::detail::QueryIndexReader::scanRange(
+            *n3, arena, bytesOf(start), bytesOf(end), true, 2)) {
+            AKK_CLUSTER_CHECK(row.value.empty());
+            keys.push_back(textOf(row.key));
+        }
+        AKK_CLUSTER_CHECK(keys.size() >= 2);
+        AKK_CLUSTER_CHECK(keys[0] == expected.begin()->first && keys[1] == std::next(expected.begin())->first);
+        AKK_CLUSTER_CHECK(keys.size() <= 2 * cfg.nodes().size());
+    }
     const auto versions = akk_test::collectHistory(n3->history(bytesOf(key1)));
     AKK_CLUSTER_CHECK(versions.size() == 3 && textOf(versions.back().value) == large);
     AKK_CLUSTER_CHECK((versions.back().flags & akkaradb::core::MemHdr16::FLAG_BLOB) == 0);

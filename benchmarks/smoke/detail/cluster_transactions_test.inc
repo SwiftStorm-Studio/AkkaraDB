@@ -217,6 +217,23 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
     auto reopened = fixture.begin();
     AKK_CLUSTER_CHECK(textOf(*reopened.get(bytesOf(left))) == "9" && reopened.get(bytesOf(right)) == large && reopened.count() == 2);
     reopened.end();
+    {
+        struct Author { uint64_t id; int rank; };
+        struct Post { uint64_t id; uint64_t author; };
+        auto db = akkaradb::AkkaraDB::fromEngine(std::move(fixture.engines[0]));
+        auto authors = db->table<&Author::id>("cluster_aot_authors");
+        auto posts = db->table<&Post::id>("cluster_aot_posts");
+        authors.put({1, 10});
+        authors.put({2, 20});
+        posts.put({10, 1});
+        posts.put({20, 2});
+        posts.put({30, 3});
+        AKK_CLUSTER_CHECK(posts.query().count() == 3);
+        AKK_CLUSTER_CHECK((posts.query().offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{20}));
+        const auto joined = posts.joinOn<&Post::author, &Author::id>(authors)
+            .select([](const Post& post, const Author& author) { return std::pair{post.id, author.rank}; }).toVector();
+        AKK_CLUSTER_CHECK((joined == std::vector{std::pair{uint64_t{10}, 10}, std::pair{uint64_t{20}, 20}}));
+    }
 }
 
 int runClusterTransactionCrashWriter(const char* point, const std::filesystem::path& dir) {

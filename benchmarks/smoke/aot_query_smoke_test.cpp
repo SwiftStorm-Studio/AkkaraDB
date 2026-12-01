@@ -80,6 +80,11 @@ struct akkaradb::binpack::TypeAdapter<std::optional<uint16_t>> {
 
 struct CustomAddress { std::string city; };
 
+struct JoinAuthor { uint64_t id; std::string name; };
+AKKARADB_REF_ENTITY(JoinAuthor, id);
+struct JoinPost { uint64_t id; uint64_t authorId; akkaradb::Ref<JoinAuthor> author; Payload payload; };
+AKKARADB_REF_ENTITY(JoinPost, id);
+
 template <>
 struct akkaradb::binpack::TypeAdapter<CustomAddress> {
     template <typename Out>
@@ -815,6 +820,68 @@ namespace {
         AKK_TEST_CHECK(first && first->id == 2 && first->tag.sealed() && first->tag.get() == 20);
     }
 
+    void checkJoinsAndReferences() {
+        auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto authors = database->table<&JoinAuthor::id>("join_authors");
+        auto writer = database->table<&JoinAuthor::id>("join_authors");
+        auto posts = database->table<&JoinPost::id>("join_posts");
+        posts.bindRef<&JoinPost::author>(authors);
+        posts.indexed<&JoinPost::authorId>();
+        authors.put({1, "Alice"});
+        authors.put({2, "Bob"});
+        posts.put({10, 1, akkaradb::ref<JoinAuthor>(1), {1}});
+        posts.put({20, 1, akkaradb::ref<JoinAuthor>(1), {2}});
+        posts.put({30, 2, akkaradb::ref<JoinAuthor>(2), {3}});
+
+        const auto joined = posts.join(authors, [](const JoinPost& post, const JoinAuthor& author) {
+            return author.id == post.authorId;
+        });
+        const auto named = joined.where([](const JoinPost& post, const JoinAuthor& author) {
+            return post.id > 10 && author.name == "Alice";
+        }).select([](const JoinPost& post, const JoinAuthor& author) { return std::pair{post.id, author.name}; }).toVector();
+        AKK_TEST_CHECK((named == std::vector{std::pair{uint64_t{20}, std::string{"Alice"}}}));
+        AKK_TEST_CHECK((posts.joinOn<&JoinPost::authorId, &JoinAuthor::id>(authors).limit(2).count() == 2));
+        AKK_TEST_CHECK((posts.query().offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{20}));
+        AKK_TEST_CHECK((posts.query([](const JoinPost& row) { return row.authorId == 1; }).primaryKeys().toVector() ==
+            std::vector<uint64_t>{10, 20}));
+        AKK_TEST_CHECK(posts.query().offset(1).limit(1).count() == 1);
+
+        // Mutate the target after capture and before any Ref lookup.
+        const auto resolve = [&](const JoinPost& post) {
+            if (post.id == 10) { writer.put({1, "Changed"}); }
+            return post.author->name == "Alice";
+        };
+        AKK_TEST_CHECK(posts.query(resolve).count() == 2);
+        AKK_TEST_CHECK(posts.query([](const JoinPost& post) { return post.author->name == "Changed"; }).count() == 2);
+
+        const auto update = [&](const JoinPost& post, const JoinAuthor& author) {
+            if (post.id == 10) { writer.remove(2); }
+            return post.authorId == author.id;
+        };
+        AKK_TEST_CHECK(posts.join(authors, update).count() == 3);
+        Payload::reads = 0;
+        AKK_TEST_CHECK(joined.count() == 2);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 2);
+#endif
+        bool missing = false;
+        try { (void)posts.query([](const JoinPost& post) { return post.author->id == 2; }).count(); }
+        catch (const std::runtime_error&) { missing = true; }
+        AKK_TEST_CHECK(missing);
+        const auto byAuthor = authors.joinOn<&JoinAuthor::id, &JoinPost::authorId>(posts);
+        Payload::reads = 0;
+        AKK_TEST_CHECK(byAuthor.count() == 2 && Payload::reads == 2);
+        auto unindexed = database->table<&JoinPost::id>("join_posts");
+        unindexed.bindRef<&JoinPost::author>(authors);
+        unindexed.put({40, 1, akkaradb::ref<JoinAuthor>(1), {4}});
+        AKK_TEST_CHECK(byAuthor.count() == 3);
+
+        auto schema = database->schema().table<&JoinAuthor::id>("join_authors").table<&JoinPost::id>("join_posts").open();
+        AKK_TEST_CHECK(schema.table<JoinPost>().query([](const JoinPost& post) {
+            return post.authorId == 1 && post.author->name == "Changed";
+        }).count() == 3);
+    }
+
     template <std::integral T>
     constexpr T twice(T value) { return value * 2; }
 
@@ -946,6 +1013,7 @@ int main() {
     checkStageTwoEvaluation();
     overloadRegression::check();
     checkImmutableOrdering();
+    checkJoinsAndReferences();
     checkExtendedPredicatesAndRelationalQuery();
     checkCostBasedIntersection();
     checkMalformedRawField();

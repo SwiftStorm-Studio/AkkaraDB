@@ -97,11 +97,14 @@ class TableRefBinding final : public RefBinding<binpack::detail::classOf<TargetP
         explicit TableRefBinding(PackedTable<TargetPrimaryKeyPtr>* table) : table_{table} {}
 
         [[nodiscard]] bool exists(const Key& key) const override { return table_->exists(key); }
-        [[nodiscard]] std::optional<TargetEntity> get(const Key& key) const override { return table_->get(key); }
+        [[nodiscard]] std::optional<TargetEntity> get(const Key& key) const override { return table_->queryRefGet(key); }
         [[nodiscard]] bool existsByRowId(RowId rowId) const override { return table_->primaryKeyOf(rowId).has_value(); }
-        [[nodiscard]] std::optional<RowId> rowIdOf(const Key& key) const override { return table_->rowIdOf(key); }
-        [[nodiscard]] std::optional<Key> keyOfRowId(RowId rowId) const override { return table_->primaryKeyOf(rowId); }
-        [[nodiscard]] std::optional<TargetEntity> getByRowId(RowId rowId) const override { return table_->getByRowId(rowId); }
+        [[nodiscard]] std::optional<RowId> rowIdOf(const Key& key) const override { return table_->queryRefRowId(key); }
+        [[nodiscard]] std::optional<Key> keyOfRowId(RowId rowId) const override { return table_->queryRefKey(rowId); }
+        [[nodiscard]] std::optional<TargetEntity> getByRowId(RowId rowId) const override {
+            const auto key = keyOfRowId(rowId);
+            return key ? get(*key) : std::nullopt;
+        }
         void put(const TargetEntity& value) override { table_->put(value); }
 
     private:

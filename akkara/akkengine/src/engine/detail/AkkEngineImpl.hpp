@@ -65,7 +65,9 @@ namespace akkaradb::engine {
             ArenaGenerator<ScanRecordView> scan(
                 BufferArena& arena,
                 std::span<const uint8_t> startKey,
-                std::span<const uint8_t> endKey);
+                std::span<const uint8_t> endKey,
+                bool keysOnly = false,
+                size_t maxRows = SIZE_MAX);
             ArenaGenerator<ScanRecordView> scanLocalStorage(
                 BufferArena& arena,
                 std::span<const uint8_t> startKey,

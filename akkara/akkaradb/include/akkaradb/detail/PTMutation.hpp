@@ -11,6 +11,7 @@
 #pragma once
 
 void put(const Entity& entity) {
+    const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     QueryIndexWrite indexWrite{*this};
     resetTempBuffers();
     Entity workingEntity = entity;
@@ -129,6 +130,7 @@ void put(const Entity& entity) {
 }
 
 void remove(const PK& pk) {
+    const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     QueryIndexWrite indexWrite{*this};
     resetTempBuffers();
     const auto stableRowId = rowIdOf(pk);
@@ -157,6 +159,7 @@ void remove(const PK& pk) {
 }
 
 void upsert(const PK& pk, std::function<void(Entity &)> update) {
+    const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     Entity entity = get(pk).value_or(Entity{});
     entity.*PrimaryKeyPtr = pk;
     update(entity);
@@ -164,6 +167,7 @@ void upsert(const PK& pk, std::function<void(Entity &)> update) {
 }
 
 void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
+    const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     QueryIndexWrite indexWrite{*this};
     const PK& newPk = entity.*PrimaryKeyPtr;
     if (oldPk == newPk) {

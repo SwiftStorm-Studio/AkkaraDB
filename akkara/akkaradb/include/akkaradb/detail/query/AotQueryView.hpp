@@ -29,10 +29,11 @@ class QueryRow {
         }
 
         [[nodiscard]] const Entity* decodedIfAvailable() const { return entity_ ? &*entity_ : nullptr; }
+        [[nodiscard]] PK primaryKey() const { return table_->decodePrimaryKeyBytes(record_.key.subspan(table_->pkPrefix_.size())); }
 
         [[nodiscard]] Entry takeEntry() {
             (void)decoded();
-            return Entry{table_->decodePrimaryKeyBytes(record_.key.subspan(table_->pkPrefix_.size())), std::move(*entity_)};
+            return Entry{primaryKey(), std::move(*entity_)};
         }
 
         QueryRow(const PackedTable* table, engine::AkkEngine::ScanRecordView record, core::BufferArena& cacheArena)
@@ -275,8 +276,10 @@ struct QueryCursor {
     const PackedTable* table;
     size_t remaining;
     size_t keyBufferBudget;
+    size_t ownerLimit;
     QueryAccess access;
     std::optional<Snapshot> snapshot;
+    std::optional<query::detail::QueryReadContext> refReads;
     core::BufferArena arena;
     core::BufferArena cacheArena{1024};
     Scan rows;
@@ -293,14 +296,22 @@ struct QueryCursor {
     std::optional<Entry> entry;
 
     QueryCursor(const PackedTable* table, size_t limit, size_t keyBudget, std::span<const QueryPredicatePlan> filters)
-        : table{table}, remaining{limit}, keyBufferBudget{keyBudget} {
+        : table{table}, remaining{limit}, keyBufferBudget{keyBudget},
+          ownerLimit{filters.empty() ? limit : std::numeric_limits<size_t>::max()} {
         const auto stamp = table->writers_->idleWriteStamp();
         access = table->selectQueryAccess(filters, stamp.has_value(), limit);
+        if (access.empty()) { return; }
+        if (!table->refFields_.empty() || (hasQueryRefs<Entity>() && table->refBindingLookup_)) {
+            refReads.emplace(*table->engine_);
+            snapshot = Snapshot::begin(*table->engine_);
+            if (snapshot) { refReads->use(*snapshot); }
+            else if (Snapshot::supportsClusterTransactions(*table->engine_)) { refReads->useTransaction(); }
+        }
         if ((access.secondary() || access.combined()) && !access.empty()) {
-            snapshot = engine::detail::QueryIndexReader::begin(*table->engine_);
+            if (!refReads) { snapshot = Snapshot::begin(*table->engine_); }
             if (!snapshot || table->writers_->idleWriteStamp() != stamp) {
                 snapshotFallback = true;
-                snapshot.reset();
+                if (!refReads) { snapshot.reset(); }
                 access = table->selectQueryAccess(filters, false, limit);
             }
         }
@@ -339,8 +350,9 @@ struct QueryCursor {
 
     void openScan() {
         firstPull = true;
-        rows = snapshot ? snapshot->scan(arena, access.start, access.end) :
-            table->engine_->scan(arena, access.start, access.end);
+        if (snapshot) { rows = snapshot->scan(arena, access.start, access.end); }
+        else if (refReads && refReads->ready()) { rows = refReads->scan(arena, access.start, access.end); }
+        else { rows = Snapshot::scanRange(*table->engine_, arena, access.start, access.end, false, ownerLimit); }
         current = rows.begin();
     }
 
@@ -368,7 +380,7 @@ struct QueryCursor {
 
     [[nodiscard]] std::optional<engine::AkkEngine::ScanRecordView> nextScanRecord() {
         if (!firstPull && !(current == rows.end())) {
-            if (snapshot) { arena.reset(); }
+            if (snapshot || (refReads && refReads->ready())) { arena.reset(); }
             ++current;
         }
         firstPull = false;
@@ -477,6 +489,7 @@ struct QueryCursor {
         rows = {};
         unionStreams.clear();
         snapshot.reset();
+        refReads.reset();
     }
 
     [[nodiscard]] std::optional<engine::AkkEngine::ScanRecordView> nextRecord() {
@@ -484,6 +497,12 @@ struct QueryCursor {
         if (access.point) {
             if (!firstPull) { return std::nullopt; }
             firstPull = false;
+            if (refReads && refReads->ready()) {
+                auto value = refReads->get(access.start);
+                if (!value) { return std::nullopt; }
+                lookupValue = std::move(*value);
+                return engine::AkkEngine::ScanRecordView{access.start, lookupValue};
+            }
             std::span<const uint8_t> value;
             if (!table->engine_->getIntoArena(access.start, arena, value)) { return std::nullopt; }
             return engine::AkkEngine::ScanRecordView{access.start, value};
@@ -594,6 +613,7 @@ class BasicQueryView {
                         }
                         state.cacheArena.reset();
                         state.row.emplace(state.table, *record, state.cacheArena);
+                        const query::detail::QueryReadContext::Scope refs{state.refReads ? &*state.refReads : nullptr};
                         const auto matches = [&](const auto& predicate) { return predicate(*state.row); };
                         const bool matched = [&] {
                             if constexpr (erased) { return std::ranges::all_of(state.predicates, matches); }
@@ -661,7 +681,38 @@ class BasicQueryView {
             return query::detail::makeQueryPipeline<Value>([input = *this, project = std::move(project)](
                 auto&& yield, size_t goal = query::detail::unlimitedQueryRows) {
                 for (auto it = input.limit(goal).begin(); it != input.end(); ++it) {
+                    auto& reads = it.state_->refReads;
+                    const query::detail::QueryReadContext::Scope refs{reads ? &*reads : nullptr};
                     if (!yield(project(*it.state_->row))) { return false; }
+                }
+                return true;
+            });
+        }
+
+        [[nodiscard]] auto primaryKeys() const {
+            static_assert(query::detail::ownsQueryValue<PK>, "Primary key projections require an owning key type");
+            return query::detail::makeQueryPipeline<PK>([input = *this](
+                auto&& yield, size_t goal = query::detail::unlimitedQueryRows) {
+                const size_t limit = std::min(input.limit_, goal);
+                if (limit == 0) { return true; }
+                if (!input.plans_.empty()) {
+                    for (auto it = input.limit(limit).begin(); it != input.end(); ++it) {
+                        if (!yield(it.state_->row->primaryKey())) { return false; }
+                    }
+                    return true;
+                }
+                const auto* table = input.table_;
+                const auto bounds = table->tableAccess();
+                size_t skip = input.offset_;
+                auto left = limit;
+                const auto cap = limit + std::min(skip, query::detail::unlimitedQueryRows - limit);
+                core::BufferArena arena;
+                for (const auto& record : QueryCursor::Snapshot::scanRange(*table->engine_, arena, bounds.start, bounds.end, true, cap)) {
+                    if (record.key.size() < table->pkPrefix_.size() ||
+                        std::memcmp(record.key.data(), table->pkPrefix_.data(), table->pkPrefix_.size()) != 0) { break; }
+                    if (skip != 0) { --skip; continue; }
+                    if (!yield(table->decodePrimaryKeyBytes(record.key.subspan(table->pkPrefix_.size())))) { return false; }
+                    if (--left == 0) { break; }
                 }
                 return true;
             });
@@ -682,6 +733,8 @@ class BasicQueryView {
         template <typename State, typename Reducer>
         [[nodiscard]] State reduce(State state, Reducer&& reducer) const {
             for (auto it = begin(); it != end(); ++it) {
+                auto& reads = it.state_->refReads;
+                const query::detail::QueryReadContext::Scope refs{reads ? &*reads : nullptr};
                 state = std::invoke(reducer, std::move(state), it.state_->row->decoded());
             }
             return state;
@@ -737,6 +790,12 @@ class BasicQueryView {
         }
 
         [[nodiscard]] size_t count() const {
+            if (limit_ == 0) { return 0; }
+            if (plans_.empty()) {
+                const auto access = table_->tableAccess();
+                const auto rows = table_->engine_->count(access.start, access.end);
+                return std::min(limit_, rows - std::min(rows, offset_));
+            }
             size_t result = 0;
             for (auto it = begin(); it != end(); ++it) { ++result; }
             return result;
@@ -836,6 +895,8 @@ class BasicQueryView {
         [[nodiscard]] auto entities() const {
             return query::detail::makeQueryPipeline<Entity>([input = *this](auto&& yield) {
                 for (auto it = input.begin(); it != input.end(); ++it) {
+                    auto& reads = it.state_->refReads;
+                    const query::detail::QueryReadContext::Scope refs{reads ? &*reads : nullptr};
                     if (!yield(it.state_->row->decoded())) { return false; }
                 }
                 return true;

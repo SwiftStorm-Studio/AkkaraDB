@@ -4688,6 +4688,66 @@ the lifetime of their members. A query with no matches returns zero for
 `count()` and numeric `sum()`, and an empty optional for `min()`, `max()`,
 and `average()`. Integral sums throw on overflow.
 
+#### Native joins and reference reads
+
+`left.join(right, predicate)` performs an inner join on two packed tables from
+the same engine. The predicate, subsequent `where()`, and `select()` receive
+both entities as const references. Results own their rows and follow left
+primary-key order, then right primary-key order. Evaluation streams pairs
+and stops when the downstream operator has enough rows.
+
+`joinOn<&Left::field, &Right::field>(right)` declares an equality join.
+It can accept an additional residual predicate. Equal-type integral or string
+keys use a right primary-key lookup or a registered, covered secondary index.
+The join still checks equality and the residual for each candidate. If a
+secondary index cannot prove coverage at snapshot capture, or an arbitrary
+lambda cannot prove a leading equality, the join scans the right table.
+The plugin can extract a leading same-type integral equality from an inline
+join lambda. Conditions before the first extractable equality retain their
+original evaluation order.
+
+Standalone joins use a shared `GLOBAL_ATOMIC` read snapshot. Supported
+cluster engines use the existing read-only 2PC range and point reservations.
+Queries fail when a consistent join cannot be created. Both input tables
+must outlive their query. Transactions opened separately by callers do not
+contribute staged writes to this API.
+
+Resolving a row-bound `Ref<T>` during source traversal uses that same read cut,
+including the row-ID mapping and target row. It loads lazily and caches bounded
+encoded hits and misses for the execution. Missing references retain the usual
+dereference error. An unresolved reference used after materialization or in an
+operator downstream of a buffering stage uses its ordinary binding.
+Cross-engine references cannot resolve within a snapshot. The current
+algorithms are nested loop and index nested loop. An extracted left lookup
+key can read a single field of an offset-encoded entity before materializing
+the rows needed for a residual predicate or projection.
+
+#### Distributed query execution
+
+`AkkaraDB::fromEngine()` takes ownership of a configured engine, including
+cluster engines, and exposes the same packed-table API. Ordinary distributed
+queries use the engine's configured read-cut policy. Primary-key bounds use
+existing point routing and range delivery. Where the query has no predicates,
+`primaryKeys()` requests only encoded primary keys from owners, and `count()`
+merges owner counts without fetching candidate values. An unfiltered scan
+in primary-key order can cap each owner at offset plus limit. The coordinator still
+performs the ordered merge and applies the global offset and limit.
+
+The range scan request keeps its existing layout. Older owners ignore the
+optional projection and cap, and the coordinator can consume their full rows.
+Filtered queries evaluate residual native predicates at the coordinator and
+cannot use an owner row cap. Distributed secondary-index pushdown requires a
+shared coverage proof across index and primary owners. Arbitrary projections,
+custom partial reductions, and top-K with user-defined ordering currently run
+at the coordinator.
+
+Precompiled remote query deployment is reserved for administrator-installed
+modules. A deployment contract would identify the query, module version, ABI,
+schema fingerprint, target architecture, compatible compiler and standard
+library, capture encoding, and declared capabilities. Every target would have
+to resolve the same identity and compatible fingerprint before execution.
+Current cluster queries transmit bounds and built-in operation parameters.
+
 JOIN, distributed query planning, compound and collection indexes, batched
 snapshot lookup, covering reads, and variable-width collection streaming
 remain future work.
