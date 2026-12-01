@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -49,6 +50,9 @@ namespace akkaradb {
             std::string_view stringView() const { return get(); }
             std::string_view slice(size_t pos = 0, size_t count = std::string_view::npos) const { return stringView().substr(pos, count); }
             decltype(auto) range() const { return get(); }
+            auto stringRange() const {
+                return get() | std::views::transform([](const std::string& value) { return std::string_view{value}; });
+            }
             auto size() const { return get().size(); }
             bool empty() const { return get().empty(); }
             bool has_value() const { return get().has_value(); }
@@ -74,12 +78,31 @@ namespace akkaradb {
             QueryView where(Predicate&& predicate) const { const Row row{}; (void)predicate(row); return {}; }
             template <typename Function>
             auto select(Function&& function) const { const Row row{}; return function(row); }
+            template <typename Function, typename Compare = std::less<>>
+            QueryView distinct(Function&& function, Compare = {}, size_t = 0) const {
+                const Row row{};
+                (void)function(row);
+                return {};
+            }
         };
 
         QueryView query() const { return {}; }
 
         template <typename Predicate>
         QueryView query(Predicate&& predicate) const { const Row row{}; (void)predicate(row); return {}; }
+
+        template <typename Right, typename Predicate>
+        void join(const PackedTable<Right>&, Predicate&& predicate) const {
+            const Row left{};
+            const Right right{};
+            (void)predicate(left, right);
+        }
+
+        template <auto LeftField, auto RightField, unsigned RawIndex = 0, typename Right, typename Predicate>
+        void joinOn(const PackedTable<Right>& table, Predicate&& predicate) const {
+            static_assert(std::is_same_v<decltype(LeftField), int Row::*>);
+            join(table, static_cast<Predicate&&>(predicate));
+        }
     };
 }
 
@@ -182,6 +205,10 @@ enum class ObservedEnum { a, b };
 inline bool operator==(ObservedEnum, ObservedEnum) { ++globalState; return true; }
 inline ObservedEnum operator+(ObservedEnum lhs, ObservedEnum) { ++globalState; return lhs; }
 struct EnumRow { std::vector<ObservedEnum> values; };
+struct JoinBase { int id; };
+struct JoinDerived : JoinBase { int ownKey; };
+struct JoinMutable { mutable int id; };
+struct StringCollectionRow { std::vector<std::string> tags; };
 template <>
 struct akkaradb::Ref<CustomTarget> {
     int id() const { return ++globalState; }
@@ -376,6 +403,85 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
     akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
         return static_cast<int>(std::accumulate(row.values.data(), row.values.data() + row.values.size(),
             ObservedEnum::a, std::plus<>{})) == 0;
+    });
+#elif CONTRACT_CASE == 52
+    akkaradb::PackedTable<JoinDerived>{}.join(table, [](const JoinDerived& lhs, const ContractRow& rhs) {
+        return lhs.id == rhs.id;
+    });
+    akkaradb::PackedTable<JoinMutable>{}.join(table, [](const JoinMutable& lhs, const ContractRow& rhs) {
+        return lhs.id == rhs.id;
+    });
+    table.join(table, [](const ContractRow& lhs, const ContractRow& rhs) {
+        return lhs.id == rhs.id && lhs.age > 20;
+    });
+#elif CONTRACT_CASE == 53
+    table.join(table, [](const auto& lhs, const auto& rhs) {
+        return lhs.id == rhs.id && ++globalState > 0;
+    });
+#elif CONTRACT_CASE == 54
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores, [](auto&& score) { return std::is_lvalue_reference_v<decltype(score)>; });
+    });
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores, isHigh, [](const int& score) -> const int& { return score; });
+    });
+#elif CONTRACT_CASE == 55
+    const std::string_view borrowed = "a";
+    table.query([borrowed](const ContractRow& row) { return row.name.starts_with(borrowed); });
+    table.query([](const ContractRow& row) { return row.age >= 18 && row.level.value() > 0; });
+#elif CONTRACT_CASE == 56
+    table.query([](const auto& row) {
+        return std::is_same_v<decltype(row), const ContractRow&> && row.age > 0;
+    });
+    table.query([](const auto& row) requires requires { row.age; } {
+        return row.age > 0;
+    });
+#elif CONTRACT_CASE == 57
+    akkaradb::PackedTable<StringCollectionRow> strings;
+    strings.query([](const StringCollectionRow& row) {
+        return std::ranges::any_of(row.tags, [prefix = std::string_view{"admin:"}](const auto& tag) {
+            return tag.starts_with(prefix);
+        }) && std::ranges::none_of(row.tags, [](const auto& tag) { return tag.empty(); });
+    });
+    strings.query([](const StringCollectionRow& row) {
+        return std::ranges::any_of(row.tags, [](const std::string& tag) { return tag.ends_with(":owned"); }) &&
+            std::ranges::all_of(row.tags, [](const auto& tag) {
+                return tag.starts_with(std::is_same_v<decltype(tag), const std::string&> ? "real:" : "borrowed:");
+            });
+    });
+#elif CONTRACT_CASE == 58
+    table.query([key](const ContractRow& row) {
+        if (row.age < key) { return false; }
+        if (20 < row.age) return false;
+        const auto level = row.level.value_or(0);
+        return level >= 5;
+    });
+    table.query([key](const ContractRow& row) {
+        const auto level = row.level.value();
+        if (row.id != key) { return false; }
+        return level >= 5;
+    });
+#elif CONTRACT_CASE == 59
+    (void)table.query().distinct([](const ContractRow& row) { return row.age; });
+    (void)table.query().distinct([](const ContractRow& row) { return row.age; }, std::greater<>{}, 8);
+#elif CONTRACT_CASE == 60
+    table.query([](const ContractRow& row) {
+        return !row.scores.empty() && std::ranges::min(row.scores) > 0 && std::ranges::max(row.scores) < 100;
+    });
+    table.query([](const ContractRow& row) {
+        return std::ranges::find_if(row.scores, [](int score) { return score > 50; }) != row.scores.end() &&
+            std::ranges::find_if_not(row.scores, [](int score) { return score < 100; }) == row.scores.cend();
+    });
+    table.query([](const ContractRow& row) {
+#ifdef __cpp_lib_ranges_contains
+        return std::ranges::contains(row.scores, 5);
+#else
+        return std::ranges::count(row.scores, 5) != 0;
+#endif
+    });
+    table.query([](const ContractRow& row) {
+        return !row.scores.empty() && std::ranges::max(row.scores, std::ranges::less{}) < 100 &&
+            std::ranges::find_if(row.scores, [](const int& score) { return score > 50; }) != row.scores.end();
     });
 #endif
 }

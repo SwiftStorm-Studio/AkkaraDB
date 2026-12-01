@@ -50,9 +50,19 @@ a temporary use the original container. The rewriter
 can give `any_of`, `all_of`, `none_of`, `count`, and `count_if` a lazy
 range, including the supported standard view pipeline. It requires matching
 scalar value callbacks and the default algorithm projection. Numeric
-`ranges::find` also supports direct comparison with the end of the same
-field. Callbacks taking references, escaping iterators, variable-width
-elements, and custom container adapters use the normal field decode.
+`ranges::find` and scalar-by-value `find_if` or `find_if_not` support direct
+comparison with the end of the same field. Direct integral ranges can also
+use `contains`, `min`, and `max` with default comparison and projection.
+Reference-sensitive scalar callbacks, escaping iterators, and custom
+container adapters without the required capabilities use the normal field decode.
+
+Direct `any_of`, `all_of`, `none_of`, and `count_if` on a string vector can
+borrow each string in a forward range when an inline generic const-reference
+callback performs one supported string observation. For example,
+`std::ranges::any_of(row.tags, [](const auto& tag) { return tag.starts_with("admin:"); })`
+reads each string up to the first match. Typed string callbacks and callbacks
+depending on reference identity, overloads, or multiple observations use the
+regular container field.
 
 Nested aggregate members can use the offset table for each level of the
 path. When an intermediate aggregate has a custom adapter, that subtree is
@@ -68,7 +78,8 @@ transitive calls. This includes verified const function objects in known
 library callback positions. Helpers and inline lambdas can use multiple
 returns, initialized const locals, const structured bindings, and
 `if` or `if constexpr`. Multi-statement predicates can read raw fields.
-Bounds are still extracted from a single leading-guard return expression.
+Bounds can come from a leading guard in a return expression or from a
+leading `if (condition) return false;` with a built-in integral comparison.
 
 ```cpp
 inline bool highScore(int score) {
@@ -100,24 +111,32 @@ the query is constructed. Captures with observable copy or move operations
 keep the original callable on the decoded path.
 
 Use `dump` to emit source-located optimization remarks with the Raw or
-Decoded decision, its reason, potential C++ exceptions, and observation of
-external state. A read-only operation can still throw or observe live
-state. Supported standard math calls retain their C++ floating-point
+Decoded decision, its reason, potential C++ exceptions, observation of
+external state, decoded entity dependencies, possible row-storage borrows,
+and eligibility for evaluation elision. Later filters may narrow an earlier
+filter's candidate stream only if the earlier filter consists of elidable
+guards. Supported standard math calls retain their C++ floating-point
 environment and library error behavior. Accepted predicates that
 need the original entity run against decoded rows, including predicates that
 capture the row in a nested lambda. Eligible predicates with reference
 captures can use raw reads and keep ordinary C++ borrowing semantics. The
-rewriter omits index bounds for those predicates. Generic entry predicates
-currently use the decoded path. The plugin
+rewriter omits index bounds for those predicates. Eligible generic
+`const auto&` predicates on a named table use the instantiated entity to
+check field reads and generate Raw evaluators without index bounds. Other
+generic predicates use the decoded path. The plugin
 is optional, and typed predicate chains work with and without it.
 The runtime also uses decoded evaluation when the entity adapter lacks
 BinPack aggregate offsets. Use `explain()` to check the execution mode.
 
-Inline selectors for `select()`, `sum()`, `average()`, `min()`, and `max()`
+Inline selectors for `select()`, `sum()`, `average()`, `min()`, `max()`, and `distinct()`
 on a table query can use Raw field access. Projection outputs own their
-values. For example, `query().select([](const Row& row) { return
+values, including fields inside aggregate and standard-container results.
+For a custom opaque owning type, see `akkaradb::query::QueryValueOwnership<T>`.
+For example, `query().select([](const Row& row) { return
 std::pair{row.id, row.name}; }).limit(10).toVector()` materializes only the
 requested pairs.
+An eligible table `distinct()` selector materializes a row only after its key
+passes duplicate suppression.
 
 ## Join predicates
 
@@ -125,9 +144,21 @@ An inline `left.join(right, [](const Left& lhs, const Right& rhs) { ... })`
 predicate can use native C++ code. For a single return expression that starts
 with a direct equality between same-type integral fields, the plugin selects
 the `joinOn` entry point and preserves the original lambda for residual
-evaluation. Without the plugin, `joinOn<&Left::field, &Right::field>(right)`
+evaluation. Inherited and mutable members are ineligible as extracted join
+keys. Inline generic JOIN predicates are validated and evaluated on decoded
+entities. JOIN `where()` and `select()`, ordering or grouping selectors,
+comparators, reducers, and named JOIN predicates execute as ordinary C++
+callables. Without the plugin, `joinOn<&Left::field, &Right::field>(right)`
 declares the same index opportunity explicitly. The join uses a shared read
 cut for both tables and any references resolved during evaluation.
+
+Fixed-width reads use the adapter's `fixedEncodedWidth` guarantee.
+Lazy fixed-width collections and optional presence checks also require
+`supportsPartialFixedDecode` and the applicable container layout capability.
+This prevents skipping an adapter that can reject a width-correct value.
+A custom adapter without these guarantees decodes the field as its original
+C++ value. Borrowed string reads use the adapter's checked `readView()` when
+available.
 
 ## Automatic indexes
 
@@ -139,8 +170,10 @@ expression stay in the predicate. Signedness-changing comparisons that
 lose the field's ordering keep a scan. Later bounds can narrow candidates
 only when all earlier conditions are proven guards. The planner combines bounds
 on the same index and can union indexed equality alternatives from `||`.
-When sampled costs favor it, it can intersect two ordered, covered secondary
-equality streams from leading conjunctions.
+When costs based on complete index samples favor it, the planner can
+intersect multiple ordered, covered secondary equality streams. It compares
+primary-key overlap within these samples and uses individual indexes when
+the required sample is incomplete.
 The original predicate still evaluates each candidate, including the
 remaining conditions. Use `explain()` to see the access path, predicate
 mode, selected bounds, snapshot mode, and available cost estimates.
@@ -162,6 +195,14 @@ cmake -S akkara/akkquery-clang-plugin -B build-query-plugin
 cmake --build build-query-plugin
 ctest --test-dir build-query-plugin
 ```
+
+The native CMake build can also generate, compile, and run rewritten query
+smoke tests and benchmarks. Configure with `AKKARADB_BUILD_TESTS=ON`,
+`AKKARADB_QUERY_TEST_PLUGIN` set to the module file, and
+`AKKARADB_QUERY_TEST_CLANGXX` set to the matching Clang executable. Build
+`akkaradb_aot_query_rewritten_smoke_test` and
+`akkaradb_aot_query_rewritten_benchmark`, then use `ctest -R '^akkaradb_aot_query_rewritten_'`
+with the native build directory.
 
 Run the rewriter with the application's compiler include paths and defines.
 Replace `<plugin>` with the built module.

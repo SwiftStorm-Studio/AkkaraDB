@@ -32,6 +32,8 @@ class QueryRow {
         [[nodiscard]] PK primaryKey() const { return table_->decodePrimaryKeyBytes(record_.key.subspan(table_->pkPrefix_.size())); }
 
         [[nodiscard]] Entry takeEntry() {
+            static_assert(query::detail::ownsQueryValue<PK> && query::detail::ownsQueryValue<Entity>,
+                "Query entries must own their key and entity values");
             (void)decoded();
             return Entry{primaryKey(), std::move(*entity_)};
         }
@@ -214,27 +216,48 @@ template <typename Expected, typename Function>
         if (std::ranges::all_of(candidates, score)) {
             if (reason) { *reason = candidates.empty() ? noIndexReason : "estimated_cost"; }
             (void)score(best);
-            const QueryAccess* left = nullptr;
-            const QueryAccess* right = nullptr;
+            std::vector<const QueryAccess*> equalityStreams;
             for (const auto& candidate : candidates) {
                 if (candidate.empty() || candidate.point) { return candidate; }
                 if (*candidate.estimatedCost < *best.estimatedCost) { best = candidate; }
-                if (candidate.kind != QueryAccessKind::secondary || candidate.needsSort || candidate.pkOffset == 0) { continue; }
-                if (left == nullptr || candidate.estimatedCandidates < left->estimatedCandidates) {
-                    right = left;
-                    left = &candidate;
+                if (candidate.secondary() && !candidate.needsSort && candidate.pkOffset != 0) {
+                    equalityStreams.push_back(&candidate);
                 }
-                else if (right == nullptr || candidate.estimatedCandidates < right->estimatedCandidates) { right = &candidate; }
             }
-            if (right != nullptr && rows > 0 && rowGoal > 1) {
-                const auto a = *left->estimatedCandidates;
-                const auto b = *right->estimatedCandidates;
-                const auto overlap = std::min({a, b, a * b / rows});
-                const auto cost = 10 + (a + b) * 0.35 + overlap * (3 + rowCost);
-                if (cost < *best.estimatedCost) {
-                    best = QueryAccess{.kind = QueryAccessKind::indexIntersection, .alternatives = {{*left}, {*right}},
-                        .estimatedCandidates = overlap, .estimatedCost = cost};
+            if (equalityStreams.size() > 1 && rows > 0 && rowGoal > 1) {
+                std::ranges::stable_sort(equalityStreams, {}, [](const QueryAccess* candidate) {
+                    return *candidate->estimatedCandidates;
+                });
+                const auto suffixLess = [](auto left, auto right) { return std::ranges::lexicographical_compare(left, right); };
+                std::vector<std::span<const uint8_t>> overlap, nextOverlap;
+                QueryAccess combined{.kind = QueryAccessKind::indexIntersection};
+                double indexWork = 0;
+                for (const auto* candidate : equalityStreams) {
+                    auto suffixes = completeQueryEqualityKeys(*candidate, *stats);
+                    if (!suffixes) { continue; }
+                    if (combined.alternatives.empty()) {
+                        overlap = std::move(*suffixes);
+                        combined.alternatives.push_back({*candidate});
+                        combined.estimatedCost = candidate->estimatedCost;
+                        indexWork = *candidate->estimatedCandidates;
+                        continue;
+                    }
+                    nextOverlap.clear();
+                    nextOverlap.reserve(std::min(overlap.size(), suffixes->size()));
+                    std::ranges::set_intersection(overlap, *suffixes, std::back_inserter(nextOverlap), suffixLess);
+                    // Stats can be stale even when the sampled interval was complete.
+                    const double matches = std::max(1.0, static_cast<double>(nextOverlap.size()));
+                    const double work = indexWork + *candidate->estimatedCandidates;
+                    const double startup = 9 + static_cast<double>(combined.alternatives.size());
+                    const double cost = startup + work * 0.35 + matches * (3 + rowCost);
+                    if (cost >= *combined.estimatedCost) { continue; }
+                    overlap.swap(nextOverlap);
+                    combined.alternatives.push_back({*candidate});
+                    combined.estimatedCandidates = matches;
+                    combined.estimatedCost = cost;
+                    indexWork = work;
                 }
+                if (combined.alternatives.size() > 1 && *combined.estimatedCost < *best.estimatedCost) { return combined; }
             }
             return best;
         }
@@ -261,7 +284,8 @@ struct QueryCursor {
             suffix = {};
             while (!(current == rows.end())) {
                 const auto key = (*current).key;
-                if (!std::ranges::starts_with(key, selected.prefix)) { return; }
+                if (key.size() < selected.prefix.size() ||
+                    !std::ranges::equal(key.first(selected.prefix.size()), selected.prefix)) { return; }
                 if (key.size() > selected.pkOffset) { suffix = key.subspan(selected.pkOffset); return; }
                 advance();
             }
@@ -279,7 +303,7 @@ struct QueryCursor {
     size_t ownerLimit;
     QueryAccess access;
     std::optional<Snapshot> snapshot;
-    std::optional<query::detail::QueryReadContext> refReads;
+    std::shared_ptr<query::detail::QueryReadContext> refReads;
     core::BufferArena arena;
     core::BufferArena cacheArena{1024};
     Scan rows;
@@ -302,7 +326,7 @@ struct QueryCursor {
         access = table->selectQueryAccess(filters, stamp.has_value(), limit);
         if (access.empty()) { return; }
         if (!table->refFields_.empty() || (hasQueryRefs<Entity>() && table->refBindingLookup_)) {
-            refReads.emplace(*table->engine_);
+            refReads = std::make_shared<query::detail::QueryReadContext>(*table->engine_);
             snapshot = Snapshot::begin(*table->engine_);
             if (snapshot) { refReads->use(*snapshot); }
             else if (Snapshot::supportsClusterTransactions(*table->engine_)) { refReads->useTransaction(); }
@@ -415,8 +439,9 @@ struct QueryCursor {
     }
 
     void openUnion() {
+        const bool isUnion = access.kind == QueryAccessKind::indexUnion;
         unionStreams.reserve(access.alternatives.size());
-        unionHeap.reserve(access.alternatives.size());
+        if (isUnion) { unionHeap.reserve(access.alternatives.size()); }
         for (const auto& term : access.alternatives) {
             const auto& selected = term.front();
             auto stream = std::make_unique<UnionStream>();
@@ -430,35 +455,44 @@ struct QueryCursor {
                     stream->setSuffix(selected);
                 }
             }
-            if (!stream->suffix.empty()) { unionHeap.push_back(unionStreams.size()); }
+            if (isUnion && !stream->suffix.empty()) { unionHeap.push_back(unionStreams.size()); }
             unionStreams.push_back(std::move(stream));
         }
-        if (access.kind == QueryAccessKind::indexUnion) {
+        if (isUnion) {
             std::ranges::make_heap(unionHeap, [&](size_t left, size_t right) { return laterUnionKey(left, right); });
         }
     }
 
     [[nodiscard]] std::optional<std::span<const uint8_t>> nextIntersectionKey() {
-        auto& left = *unionStreams[0];
-        auto& right = *unionStreams[1];
-        const auto advance = [&](UnionStream& stream, size_t index) {
+        const auto advance = [&](size_t index) {
+            auto& stream = *unionStreams[index];
             stream.advance();
             stream.setSuffix(access.alternatives[index].front());
         };
-        // Keep the matching spans alive through the caller's point read.
-        if (consumedUnionStream) {
-            advance(left, 0);
-            advance(right, 1);
-        }
-        while (!left.suffix.empty() && !right.suffix.empty()) {
-            if (std::ranges::equal(left.suffix, right.suffix)) {
-                consumedUnionStream = 0;
-                return left.suffix;
+        // Advance the previously returned stream only after its suffix has been used.
+        if (consumedUnionStream) { advance(*consumedUnionStream); }
+        size_t target = 0;
+        if (unionStreams[target]->suffix.empty()) { return std::nullopt; }
+        const size_t count = unionStreams.size();
+        size_t aligned = 1;
+        for (size_t index = 1; aligned < count; index = (index + 1) % count) {
+            const auto suffix = unionStreams[target]->suffix;
+            const auto& current = unionStreams[index]->suffix;
+            while (!current.empty()) {
+                const auto order = std::lexicographical_compare_three_way(
+                    current.begin(), current.end(), suffix.begin(), suffix.end());
+                if (order < 0) { advance(index); continue; }
+                if (order > 0) {
+                    target = index;
+                    aligned = 1;
+                }
+                else { ++aligned; }
+                break;
             }
-            if (std::ranges::lexicographical_compare(left.suffix, right.suffix)) { advance(left, 0); }
-            else { advance(right, 1); }
+            if (current.empty()) { return std::nullopt; }
         }
-        return std::nullopt;
+        consumedUnionStream = target;
+        return unionStreams[target]->suffix;
     }
 
     [[nodiscard]] std::optional<std::span<const uint8_t>> nextUnionKey() {
@@ -492,11 +526,13 @@ struct QueryCursor {
         refReads.reset();
     }
 
-    [[nodiscard]] std::optional<engine::AkkEngine::ScanRecordView> nextRecord() {
+    template <bool Analyze>
+    [[nodiscard]] std::optional<engine::AkkEngine::ScanRecordView> nextRecord(size_t* primaryLookups) {
         if (access.empty()) { return std::nullopt; }
         if (access.point) {
             if (!firstPull) { return std::nullopt; }
             firstPull = false;
+            if constexpr (Analyze) { ++*primaryLookups; }
             if (refReads && refReads->ready()) {
                 auto value = refReads->get(access.start);
                 if (!value) { return std::nullopt; }
@@ -521,6 +557,7 @@ struct QueryCursor {
                 std::ranges::equal(*suffix, std::span<const uint8_t>{lookupKey}.subspan(table->pkPrefix_.size()))) { continue; }
             lookupKey.assign(table->pkPrefix_.begin(), table->pkPrefix_.end());
             lookupKey.insert(lookupKey.end(), suffix->begin(), suffix->end());
+            if constexpr (Analyze) { ++*primaryLookups; }
             if (snapshot->getInto(lookupKey, lookupValue)) {
                 return engine::AkkEngine::ScanRecordView{lookupKey, lookupValue};
             }
@@ -547,7 +584,10 @@ public:
 template <typename Predicates>
 class BasicQueryView {
         static constexpr bool erased = std::is_same_v<Predicates, ErasedQueryPredicates>;
-        struct Trace { size_t candidates = 0, matches = 0, encodedBytes = 0; };
+        struct Trace {
+            size_t candidates = 0, matches = 0, encodedBytes = 0;
+            size_t primaryLookups = 0, decodedEntities = 0;
+        };
 
     public:
         struct Sentinel {};
@@ -561,7 +601,10 @@ class BasicQueryView {
                 Iterator() noexcept = default;
 
                 [[nodiscard]] const Entry& operator*() const {
-                    if (!state_->entry) { state_->entry.emplace(state_->row->takeEntry()); }
+                    if (!state_->entry) {
+                        const query::detail::QueryReadContext::Scope refs{state_->refReads};
+                        state_->entry.emplace(state_->row->takeEntry());
+                    }
                     return *state_->entry;
                 }
 
@@ -606,14 +649,16 @@ class BasicQueryView {
                 template <bool Analyze>
                 void seek(Trace* trace) {
                     auto& state = *state_;
-                    while (const auto record = state.nextRecord()) {
+                    size_t* primaryLookups = nullptr;
+                    if constexpr (Analyze) { primaryLookups = &trace->primaryLookups; }
+                    while (const auto record = state.template nextRecord<Analyze>(primaryLookups)) {
                         if constexpr (Analyze) {
                             ++trace->candidates;
                             trace->encodedBytes += record->key.size() + record->value.size();
                         }
                         state.cacheArena.reset();
                         state.row.emplace(state.table, *record, state.cacheArena);
-                        const query::detail::QueryReadContext::Scope refs{state.refReads ? &*state.refReads : nullptr};
+                        const query::detail::QueryReadContext::Scope refs{state.refReads};
                         const auto matches = [&](const auto& predicate) { return predicate(*state.row); };
                         const bool matched = [&] {
                             if constexpr (erased) { return std::ranges::all_of(state.predicates, matches); }
@@ -623,6 +668,9 @@ class BasicQueryView {
                                 }, state.predicates);
                             }
                         }();
+                        if constexpr (Analyze) {
+                            trace->decodedEntities += state.row->decodedIfAvailable() != nullptr;
+                        }
                         if (matched) {
                             if (state.skip == 0) {
                                 if constexpr (Analyze) { ++trace->matches; }
@@ -681,8 +729,7 @@ class BasicQueryView {
             return query::detail::makeQueryPipeline<Value>([input = *this, project = std::move(project)](
                 auto&& yield, size_t goal = query::detail::unlimitedQueryRows) {
                 for (auto it = input.limit(goal).begin(); it != input.end(); ++it) {
-                    auto& reads = it.state_->refReads;
-                    const query::detail::QueryReadContext::Scope refs{reads ? &*reads : nullptr};
+                    const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
                     if (!yield(project(*it.state_->row))) { return false; }
                 }
                 return true;
@@ -697,6 +744,7 @@ class BasicQueryView {
                 if (limit == 0) { return true; }
                 if (!input.plans_.empty()) {
                     for (auto it = input.limit(limit).begin(); it != input.end(); ++it) {
+                        const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
                         if (!yield(it.state_->row->primaryKey())) { return false; }
                     }
                     return true;
@@ -732,9 +780,9 @@ class BasicQueryView {
 
         template <typename State, typename Reducer>
         [[nodiscard]] State reduce(State state, Reducer&& reducer) const {
+            static_assert(query::detail::ownsQueryValue<State>, "Query aggregation state must own its values");
             for (auto it = begin(); it != end(); ++it) {
-                auto& reads = it.state_->refReads;
-                const query::detail::QueryReadContext::Scope refs{reads ? &*reads : nullptr};
+                const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
                 state = std::invoke(reducer, std::move(state), it.state_->row->decoded());
             }
             return state;
@@ -743,6 +791,22 @@ class BasicQueryView {
         template <typename Key = std::identity, typename Compare = std::less<>>
         [[nodiscard]] auto distinct(Key key = {}, Compare compare = {}, size_t maxKeys = query::detail::unlimitedQueryRows) const {
             return entities().distinct(std::move(key), std::move(compare), maxKeys);
+        }
+
+        template <typename Expected, typename Function, typename Compare = std::less<>>
+        [[nodiscard]] auto distinct(query::detail::AotSelector<Expected, Function> selector, Compare compare = {},
+            size_t maxKeys = query::detail::unlimitedQueryRows) const {
+            auto project = prepareQueryProjection(std::move(selector));
+            using K = std::invoke_result_t<decltype(project), QueryRow&>;
+            return query::detail::makeDistinctQuery<Entity, K>(
+                [input = *this, project = std::move(project)](auto&& emit) {
+                    for (auto it = input.begin(); it != input.end(); ++it) {
+                        const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
+                        auto& row = *it.state_->row;
+                        if (!emit(project(row), [&]() -> const Entity& { return row.decoded(); })) { return false; }
+                    }
+                    return true;
+                }, std::move(compare), maxKeys);
         }
 
         template <typename Key, typename Compare = std::less<>>
@@ -881,6 +945,8 @@ class BasicQueryView {
             description += std::string{"\nactual_access="} + (it.state_ ? queryAccessName(it.state_->access) : "empty");
             description += "\nactual_candidates=" + std::to_string(trace.candidates) + "\nmatched_rows=" + std::to_string(trace.matches);
             description += "\ncandidate_encoded_bytes=" + std::to_string(trace.encodedBytes);
+            description += "\nprimary_row_lookups=" + std::to_string(trace.primaryLookups);
+            description += "\nfully_decoded_entities=" + std::to_string(trace.decodedEntities);
             description += "\nelapsed_ns=" + std::to_string(elapsed.count());
             if (it.state_ && it.state_->snapshotFallback) { description += "\nfallback=snapshot_or_concurrent_writer"; }
             if (it.state_ && it.state_->keyBudgetExceeded) { description += "\nfallback=key_buffer_budget"; }
@@ -895,8 +961,7 @@ class BasicQueryView {
         [[nodiscard]] auto entities() const {
             return query::detail::makeQueryPipeline<Entity>([input = *this](auto&& yield) {
                 for (auto it = input.begin(); it != input.end(); ++it) {
-                    auto& reads = it.state_->refReads;
-                    const query::detail::QueryReadContext::Scope refs{reads ? &*reads : nullptr};
+                    const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
                     if (!yield(it.state_->row->decoded())) { return false; }
                 }
                 return true;

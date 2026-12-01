@@ -819,7 +819,12 @@ std::optional<std::vector<uint8_t>> getAtValue(std::span<const uint8_t> key, uin
 }
 
 core::ArenaGenerator<AkkEngine::ScanRecordView> clusterScanGenerator(core::BufferArena& arena,
-    std::vector<std::unique_ptr<QueryReader>> readers, std::shared_ptr<OperationGuard> operation) {
+    std::vector<std::unique_ptr<QueryReader>> pendingReaders, std::shared_ptr<OperationGuard> pendingOperation,
+    size_t maxRows) {
+    // Locals release cursors on completion or exception even if the consumer
+    // retains the completed coroutine frame.
+    auto operation = std::move(pendingOperation);
+    auto readers = std::move(pendingReaders);
     (void)operation;
     using Record = std::pair<std::vector<uint8_t>, std::vector<uint8_t>>;
     std::vector<std::optional<Record>> heads;
@@ -838,15 +843,18 @@ core::ArenaGenerator<AkkEngine::ScanRecordView> clusterScanGenerator(core::Buffe
         if (previous && compareKey(*previous, record.first) >= 0) { throw std::runtime_error("Cluster query: duplicate or unordered public key"); }
         previous = record.first;
         co_yield AkkEngine::ScanRecordView{copySpanToArena(record.first, arena), copySpanToArena(record.second, arena)};
+        if (--maxRows == 0) { break; }
         heads[selected] = readers[selected]->nextRecord();
         if (heads[selected]) { ready.push(selected); }
     }
 }
 
-static core::ArenaGenerator<VersionEntry> publicHistoryGenerator(core::ArenaGenerator<VersionEntry> local,
-    std::unique_ptr<QueryReader> reader, std::shared_ptr<OperationGuard> operation) {
+static core::ArenaGenerator<VersionEntry> publicHistoryGenerator(core::ArenaGenerator<VersionEntry> pendingLocal,
+    std::unique_ptr<QueryReader> pendingReader, std::shared_ptr<OperationGuard> pendingOperation) {
+    auto operation = std::move(pendingOperation);
+    auto reader = std::move(pendingReader);
+    auto local = std::move(pendingLocal);
     (void)operation;
     if (reader) { while (auto entry = reader->nextVersion()) { co_yield std::move(*entry); } }
     else { for (const auto& entry : local) { co_yield entry; } }
-    local = {}; reader.reset(); operation.reset();
 }

@@ -1,0 +1,92 @@
+name: Native query regressions
+
+on:
+  pull_request:
+  push:
+    branches: [SPECv5]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-query:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Build and test the Clang plugin
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          toolchain="$(cygpath -m /ucrt64)"
+          cmake -S akkara/akkquery-clang-plugin -B builds/query-ci-plugin -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            "-DCMAKE_PREFIX_PATH=$toolchain"
+          cmake --build builds/query-ci-plugin --parallel 2
+          ctest --test-dir builds/query-ci-plugin --no-tests=error --output-on-failure
+          printf 'AKKARA_CI_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build plain and rewritten query tests
+        shell: pwsh
+        run: |
+          $toolchain = $env:AKKARA_CI_TOOLCHAIN
+          $plugin = Join-Path $PWD 'builds/query-ci-plugin/libakkara-query.dll'
+          & "$toolchain/bin/cmake.exe" -S . -B builds/query-ci-native -G Ninja `
+            "-DCMAKE_MAKE_PROGRAM=$toolchain/bin/ninja.exe" `
+            "-DCMAKE_C_COMPILER=$toolchain/bin/clang-cl.exe" `
+            "-DCMAKE_CXX_COMPILER=$toolchain/bin/clang-cl.exe" `
+            -DCMAKE_BUILD_TYPE=Debug -DAKKARADB_BUILD_TESTS=ON `
+            -DAKKARADB_BUILD_API_SERVERS=OFF -DAKKARADB_BUILD_JNI=OFF `
+            "-DAKKARADB_QUERY_TEST_CLANGXX=$toolchain/bin/clang++.exe" `
+            "-DAKKARADB_QUERY_TEST_PLUGIN=$plugin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$toolchain/bin/cmake.exe" --build builds/query-ci-native --parallel 2 --target akkaradb_cluster_smoke_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$toolchain/bin/cmake.exe" --build builds/query-ci-native --parallel 2 --target `
+            akkaradb_aot_query_smoke_test akkaradb_aot_query_rewritten_smoke_test `
+            akkaradb_aot_query_benchmark akkaradb_aot_query_rewritten_benchmark
+          exit $LASTEXITCODE
+      - name: Run local and distributed query regressions
+        shell: pwsh
+        run: |
+          $ctest = "$env:AKKARA_CI_TOOLCHAIN/bin/ctest.exe"
+          & $ctest --test-dir builds/query-ci-native --no-tests=error --output-on-failure -L '^query$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $ctest --test-dir builds/query-ci-native --no-tests=error --output-on-failure -L '^queries$'
+          exit $LASTEXITCODE
+
+  native-query-sanitizers:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the C++23 standard library and sanitizer runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-22 g++-16 libclang-rt-22-dev
+      - name: Build with ASan and UBSan
+        run: |
+          cmake --preset linux-sanitizers -G Ninja -B "$RUNNER_TEMP/akkara-query-sanitizers" \
+            -DCMAKE_C_COMPILER=clang-22 -DCMAKE_CXX_COMPILER=clang++-22 \
+            -DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16 \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DAKKARADB_WARNINGS_AS_ERRORS=OFF
+          cmake --build "$RUNNER_TEMP/akkara-query-sanitizers" --parallel 2 --target akkaradb_aot_query_smoke_test
+      - name: Run the sanitized query smoke test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/akkara-query-sanitizers" --no-tests=error --output-on-failure \
+            -R '^akkaradb_aot_query_smoke_test$'

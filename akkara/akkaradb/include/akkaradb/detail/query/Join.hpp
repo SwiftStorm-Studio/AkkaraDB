@@ -25,43 +25,80 @@ bool visitJoinRows(query::detail::QueryReadContext& snapshot, std::span<const ui
     return true;
 }
 
-template <auto RightKey, typename Predicate, typename VisitRight>
+enum class QueryJoinKind { inner, leftOuter, semi, anti };
+
+template <QueryJoinKind Kind = QueryJoinKind::inner, auto RightKey, typename Predicate, typename VisitRight>
 [[nodiscard]] auto makeJoin(const PackedTable<RightKey>& right, Predicate&& predicate, VisitRight visitRight,
     std::optional<std::array<uint8_t, 8>> index = {}) const {
     using Right = typename PackedTable<RightKey>::Entity;
-    using Value = std::pair<Entity, Right>;
+    constexpr bool existenceOnly = Kind == QueryJoinKind::semi || Kind == QueryJoinKind::anti;
+    using Value = std::conditional_t<existenceOnly, Entity,
+        std::pair<Entity, std::conditional_t<Kind == QueryJoinKind::leftOuter, std::optional<Right>, Right>>>;
+    static_assert(query::detail::ownsQueryValue<Value>, "JOIN rows must own their values");
     if (engine_ != right.engine_) { throw std::invalid_argument("AkkaraDB query: both join tables must use the same engine"); }
     auto visit = [this, other = &right, test = keepQueryCallable(std::forward<Predicate>(predicate)),
         visitRight = std::move(visitRight), index](auto&& yield) {
         const auto stamp = index ? other->writers_->idleWriteStamp() : std::nullopt;
         const auto* coverage = stamp ? other->writers_->findQueryIndex(*index) : nullptr;
         const bool wasCovered = coverage && coverage->covered();
-        query::detail::QueryReadContext snapshot{*engine_};
+        auto snapshot = std::make_shared<query::detail::QueryReadContext>(*engine_);
         auto reader = engine::detail::QueryIndexReader::begin(*engine_);
         const bool useIndex = reader && wasCovered && other->writers_->idleWriteStamp() == stamp;
-        if (reader) { snapshot.use(std::move(*reader)); }
-        else if (engine::detail::QueryIndexReader::supportsClusterTransactions(*engine_)) { snapshot.useTransaction(); }
+        if (reader) { snapshot->use(std::move(*reader)); }
+        else if (engine::detail::QueryIndexReader::supportsClusterTransactions(*engine_)) { snapshot->useTransaction(); }
         else { throw engine::TransactionSnapshotUnavailable("AkkaraDB query: consistent join is unavailable"); }
-        const query::detail::QueryReadContext::Scope refs{&snapshot};
+        const query::detail::QueryReadContext::Scope refs{snapshot};
         const auto bounds = tableAccess();
-        return visitJoinRows(snapshot, bounds.start, bounds.end, [&](QueryRow& left) {
-            return visitRight(*other, snapshot, useIndex ? index : std::nullopt, left, [&](auto& candidate) {
+        return visitJoinRows(*snapshot, bounds.start, bounds.end, [&](QueryRow& left) {
+            [[maybe_unused]] bool matched = false;
+            [[maybe_unused]] const bool completed = visitRight(*other, *snapshot, useIndex ? index : std::nullopt, left, [&](auto& candidate) {
                 const auto& lhs = left.decoded();
                 const auto& rhs = candidate.decoded();
-                return !std::invoke(queryCallable(test), lhs, rhs) || yield(Value{lhs, rhs});
+                if (!std::invoke(queryCallable(test), lhs, rhs)) { return true; }
+                if constexpr (Kind != QueryJoinKind::inner) { matched = true; }
+                if constexpr (existenceOnly) { return false; }
+                else { return yield(Value{lhs, rhs}); }
             });
+            if constexpr (existenceOnly) {
+                return matched != (Kind == QueryJoinKind::semi) || yield(left.decoded());
+            }
+            else if constexpr (Kind == QueryJoinKind::leftOuter) {
+                return completed && (matched || yield(Value{left.decoded(), std::nullopt}));
+            }
+            else { return completed; }
         });
     };
-    return query::detail::JoinQuery<Value, decltype(visit)>{std::move(visit)};
+    if constexpr (existenceOnly) { return query::detail::makeQueryPipeline<Value>(std::move(visit)); }
+    else { return query::detail::JoinQuery<Value, decltype(visit)>{std::move(visit)}; }
+}
+
+template <QueryJoinKind Kind, auto RightKey, typename Predicate>
+[[nodiscard]] auto makeScanJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    return makeJoin<Kind>(right, std::forward<Predicate>(predicate), [](const auto& table, auto& snapshot, const auto&, QueryRow&, auto&& yield) {
+        const auto bounds = table.tableAccess();
+        return table.visitJoinRows(snapshot, bounds.start, bounds.end, yield);
+    });
 }
 
 public:
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto join(const PackedTable<RightKey>& right, Predicate&& predicate) const {
-    return makeJoin(right, std::forward<Predicate>(predicate), [](const auto& table, auto& snapshot, const auto&, QueryRow&, auto&& yield) {
-        const auto bounds = table.tableAccess();
-        return table.visitJoinRows(snapshot, bounds.start, bounds.end, yield);
-    });
+    return makeScanJoin<QueryJoinKind::inner>(right, std::forward<Predicate>(predicate));
+}
+
+template <auto RightKey, typename Predicate>
+[[nodiscard]] auto leftJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    return makeScanJoin<QueryJoinKind::leftOuter>(right, std::forward<Predicate>(predicate));
+}
+
+template <auto RightKey, typename Predicate>
+[[nodiscard]] auto semiJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    return makeScanJoin<QueryJoinKind::semi>(right, std::forward<Predicate>(predicate));
+}
+
+template <auto RightKey, typename Predicate>
+[[nodiscard]] auto antiJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    return makeScanJoin<QueryJoinKind::anti>(right, std::forward<Predicate>(predicate));
 }
 
 private:

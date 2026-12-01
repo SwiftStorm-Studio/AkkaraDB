@@ -163,6 +163,46 @@ set(AKKARADB_COMMON_TEST_TARGETS
         akkaradb_memtable_snapshot_failure_smoke_test|benchmarks/smoke/memtable_snapshot_failure_smoke_test.cpp
 )
 
+set(AKKARADB_QUERY_TEST_PLUGIN "" CACHE FILEPATH "Clang plugin module for rewritten query tests")
+set(AKKARADB_QUERY_TEST_CLANGXX "" CACHE FILEPATH "clang++ matching the rewritten query test plugin")
+if (AKKARADB_BUILD_TESTS AND AKKARADB_QUERY_TEST_PLUGIN)
+    if (NOT EXISTS "${AKKARADB_QUERY_TEST_PLUGIN}" OR NOT EXISTS "${AKKARADB_QUERY_TEST_CLANGXX}")
+        message(FATAL_ERROR "Rewritten query tests require the plugin module and its matching clang++")
+    endif ()
+
+    set(AKKARADB_QUERY_TEST_REWRITE_ARGS -std=c++23 -fsyntax-only -Wno-c++26-extensions)
+    if (WIN32)
+        list(APPEND AKKARADB_QUERY_TEST_REWRITE_ARGS -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Wno-ignored-attributes)
+    endif ()
+    if (NOT AKKARADB_BUILD_SHARED_LIBS)
+        list(APPEND AKKARADB_QUERY_TEST_REWRITE_ARGS -DAKKARADB_STATIC)
+    endif ()
+    foreach (AKKARADB_QUERY_TEST_SPEC IN ITEMS
+            akkaradb_aot_query_rewritten_smoke_test|benchmarks/smoke/aot_query_smoke_test.cpp
+            akkaradb_aot_query_rewritten_benchmark|benchmarks/throughput/akkaradb_aot_query_benchmark.cpp)
+        string(REPLACE "|" ";" AKKARADB_QUERY_TEST_PARTS "${AKKARADB_QUERY_TEST_SPEC}")
+        list(GET AKKARADB_QUERY_TEST_PARTS 0 AKKARADB_QUERY_TEST_TARGET)
+        list(GET AKKARADB_QUERY_TEST_PARTS 1 AKKARADB_QUERY_TEST_SOURCE)
+        set(AKKARADB_QUERY_TEST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/${AKKARADB_QUERY_TEST_SOURCE}")
+        set(AKKARADB_QUERY_TEST_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${AKKARADB_QUERY_TEST_TARGET}.cpp")
+        add_custom_command(OUTPUT "${AKKARADB_QUERY_TEST_OUTPUT}"
+                COMMAND "${CMAKE_COMMAND}" -E rm -f "${AKKARADB_QUERY_TEST_OUTPUT}"
+                COMMAND "${AKKARADB_QUERY_TEST_CLANGXX}" ${AKKARADB_QUERY_TEST_REWRITE_ARGS}
+                    -I "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks"
+                    "-I$<JOIN:$<TARGET_PROPERTY:akkaradb,INTERFACE_INCLUDE_DIRECTORIES>,;-I>"
+                    -MMD -MT "${AKKARADB_QUERY_TEST_OUTPUT}" -MF "${AKKARADB_QUERY_TEST_OUTPUT}.d"
+                    -Xclang -load -Xclang "${AKKARADB_QUERY_TEST_PLUGIN}"
+                    -Xclang -add-plugin -Xclang akkara-query
+                    -Xclang -plugin-arg-akkara-query -Xclang rewrite
+                    -Xclang -plugin-arg-akkara-query -Xclang "rewrite-output=${AKKARADB_QUERY_TEST_OUTPUT}"
+                    "${AKKARADB_QUERY_TEST_SOURCE}"
+                DEPENDS "${AKKARADB_QUERY_TEST_SOURCE}" "${AKKARADB_QUERY_TEST_PLUGIN}"
+                DEPFILE "${AKKARADB_QUERY_TEST_OUTPUT}.d"
+                COMMAND_EXPAND_LISTS VERBATIM)
+        list(APPEND AKKARADB_COMMON_TEST_TARGETS "${AKKARADB_QUERY_TEST_TARGET}|${AKKARADB_QUERY_TEST_OUTPUT}")
+    endforeach ()
+endif ()
+
 foreach (AKKARADB_TARGET_SPEC IN LISTS AKKARADB_COMMON_TEST_TARGETS)
     string(REPLACE "|" ";" AKKARADB_TARGET_PARTS "${AKKARADB_TARGET_SPEC}")
     list(GET AKKARADB_TARGET_PARTS 0 AKKARADB_TARGET_NAME)
@@ -181,6 +221,11 @@ foreach (AKKARADB_TARGET_SPEC IN LISTS AKKARADB_COMMON_TEST_TARGETS)
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
 endforeach ()
+
+if (TARGET akkaradb_aot_query_rewritten_smoke_test)
+    target_compile_definitions(akkaradb_aot_query_rewritten_smoke_test PRIVATE AKKARADB_EXPECT_AOT_REWRITE)
+    target_compile_definitions(akkaradb_aot_query_rewritten_benchmark PRIVATE AKKARADB_EXPECT_AOT_REWRITE)
+endif ()
 
 if (WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     add_executable(akkaradb_windows_cpu_sampler benchmarks/tools/windows_cpu_sampler.cpp)
@@ -223,6 +268,11 @@ if (AKKARADB_BUILD_TESTS)
     add_test(NAME akkaradb_aot_query_benchmark_smoke
             COMMAND akkaradb_aot_query_benchmark 100 1 32 95)
     set_tests_properties(akkaradb_aot_query_benchmark_smoke PROPERTIES TIMEOUT 30 LABELS "benchmark;query")
+    if (TARGET akkaradb_aot_query_rewritten_benchmark)
+        add_test(NAME akkaradb_aot_query_rewritten_benchmark_smoke
+                COMMAND akkaradb_aot_query_rewritten_benchmark 100 1 32 95)
+        set_tests_properties(akkaradb_aot_query_rewritten_benchmark_smoke PROPERTIES TIMEOUT 30 LABELS "benchmark;query")
+    endif ()
 endif ()
 
 # Exercise the internal record factories without adding shared-library exports.
@@ -342,6 +392,9 @@ set(AKKARADB_SMOKE_TEST_TARGETS
         akkaradb_memtable_snapshot_failure_smoke_test
 )
 list(APPEND AKKARADB_SMOKE_TEST_TARGETS ${AKKARADB_API_SMOKE_TEST_TARGETS})
+if (TARGET akkaradb_aot_query_rewritten_smoke_test)
+    list(APPEND AKKARADB_SMOKE_TEST_TARGETS akkaradb_aot_query_rewritten_smoke_test)
+endif ()
 
 if (AKKARADB_BUILD_TESTS)
     add_custom_target(akkaradb_tests DEPENDS ${AKKARADB_SMOKE_TEST_TARGETS}
@@ -392,6 +445,13 @@ if (AKKARADB_BUILD_TESTS)
             endforeach ()
         endif ()
     endforeach ()
+    if (TARGET akkaradb_aot_query_rewritten_benchmark)
+        add_dependencies(akkaradb_tests akkaradb_aot_query_rewritten_benchmark)
+    endif ()
+    set_tests_properties(akkaradb_aot_query_smoke_test PROPERTIES LABELS "query" TIMEOUT 60)
+    if (TARGET akkaradb_aot_query_rewritten_smoke_test)
+        set_tests_properties(akkaradb_aot_query_rewritten_smoke_test PROPERTIES LABELS "query" TIMEOUT 60)
+    endif ()
     set_tests_properties(akkaradb_cluster_observability_test PROPERTIES LABELS "cluster;observability" TIMEOUT 90)
     add_test(NAME akkaradb_raft_learners_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --raft-learners)
     add_test(NAME akkaradb_mirror_fencing_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --mirror-fencing)
@@ -473,7 +533,7 @@ if (AKKARADB_BUILD_TESTS)
     set_tests_properties(akkaradb_cluster_partition_placement_test PROPERTIES LABELS "cluster;partition;placement" TIMEOUT 300 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_query_delivery_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --query-delivery)
     add_test(NAME akkaradb_cluster_transactions_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --cluster-transactions-basic)
-    set_tests_properties(akkaradb_cluster_transactions_test PROPERTIES LABELS "cluster;transactions;recovery" TIMEOUT 180 RESOURCE_LOCK akkaradb_cluster_loopback)
+    set_tests_properties(akkaradb_cluster_transactions_test PROPERTIES LABELS "cluster;transactions;recovery;queries" TIMEOUT 180 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_transaction_visibility_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --cluster-transactions-visibility)
     set_tests_properties(akkaradb_cluster_transaction_visibility_test PROPERTIES LABELS "cluster;transactions" TIMEOUT 60 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_transaction_capacity_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --cluster-transactions-capacity)

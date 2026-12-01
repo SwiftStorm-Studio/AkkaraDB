@@ -10,12 +10,18 @@
 #include "akkaradb/AkkaraDB.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <iostream>
 #include <ranges>
 #include <string_view>
 #include <vector>
+
+struct BenchmarkRefTarget { uint64_t id; unsigned score; };
+AKKARADB_REF_ENTITY(BenchmarkRefTarget, id);
+struct BenchmarkRefRow { uint64_t id; akkaradb::Ref<BenchmarkRefTarget> target; };
+AKKARADB_REF_ENTITY(BenchmarkRefRow, id);
 
 namespace {
     struct Row {
@@ -36,6 +42,11 @@ namespace {
         std::string payload;
     };
     struct JoinedRow { uint64_t id; uint64_t lookup; std::string payload; };
+    struct CollectionRow {
+        uint64_t id;
+        std::vector<unsigned> values;
+        std::vector<std::string> tags;
+    };
 
     template <typename Run>
     void measure(std::string_view name, size_t rows, size_t samples, size_t expected, bool fullScan, const Run& run) {
@@ -89,6 +100,7 @@ namespace {
     }
 
     void measureIntersection(size_t rows, size_t samples, const std::string& payload) {
+        rows = std::min<size_t>(rows, 1000); // Keep complete index statistics for the overlap estimate.
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&IndexedRow::id>("aot_benchmark_intersection");
         table.indexed<&IndexedRow::left>().indexed<&IndexedRow::right>();
@@ -130,8 +142,56 @@ namespace {
         measure("join_secondary", size, samples, matches, false, [&] { return secondary.count(); });
     }
 
+    void measureCollectionMatches(size_t rows, size_t samples, size_t elements) {
+        const auto numberMatches = [](const auto& values) {
+            return std::ranges::any_of(values, [](unsigned value) { return value == 42U; });
+        };
+        const auto tagMatches = [](const auto& tags) {
+            return std::ranges::any_of(tags, [](std::string_view tag) { return tag.starts_with("admin:"); });
+        };
+        const auto valuesOf = [](const CollectionRow& row) -> const auto& { return row.values; };
+        const auto tagsOf = [](const CollectionRow& row) -> const auto& { return row.tags; };
+        const auto positions = std::array{
+            std::pair{std::string_view{"early"}, size_t{0}},
+            std::pair{std::string_view{"middle"}, elements / 2},
+            std::pair{std::string_view{"late"}, elements - 1}};
+        for (const auto& [position, index] : positions) {
+            auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+            auto table = db->table<&CollectionRow::id>("aot_benchmark_collection");
+            std::vector<unsigned> values(elements, 0);
+            std::vector<std::string> tags(elements, "member");
+            values[index] = 42U;
+            tags[index] = "admin:example";
+            for (uint64_t id = 1; id <= rows; ++id) { table.put({id, values, tags}); }
+
+            using akkaradb::query::detail::makeAotField;
+            using akkaradb::query::detail::makeAotPredicate;
+            const auto fixed = table.query(makeAotPredicate<CollectionRow>([numberMatches, valuesOf](const auto& row) {
+                return numberMatches(makeAotField<1>(row, valuesOf).range());
+            }));
+            const auto materialized = table.query(makeAotPredicate<CollectionRow>([tagMatches, tagsOf](const auto& row) {
+                return tagMatches(makeAotField<2>(row, tagsOf).get());
+            }));
+            const auto variable = table.query(makeAotPredicate<CollectionRow>([tagMatches, tagsOf](const auto& row) {
+                const auto field = makeAotField<2>(row, tagsOf);
+                // The baseline evaluator can use the same harness with materialized elements.
+                if constexpr (requires { field.stringRange(); }) { return tagMatches(field.stringRange()); }
+                else { return tagMatches(field.get()); }
+            }));
+            const auto run = [&](std::string_view prefix, const auto& query) {
+                const auto name = std::string{prefix} + '_' + std::string{position};
+                requirePlan(name, query.explain(), "table_scan", "aot_raw", "typed");
+                measure(name, rows, samples, rows, true, [&] { return query.count(); });
+            };
+            run("range_fixed", fixed);
+            run("range_string_materialized", materialized);
+            run("range_string", variable);
+        }
+    }
+
     template <typename Run, typename Validate>
     void measureStage(std::string_view name, size_t samples, const Run& run, const Validate& validate) {
+        validate(run());
         std::vector<double> timings;
         timings.reserve(samples);
         for (size_t i = 0; i < samples; ++i) {
@@ -141,7 +201,29 @@ namespace {
             validate(result);
         }
         std::ranges::sort(timings);
-        std::cerr << "stage," << name << ",samples," << samples << ",p50_ns," << timings[(samples - 1) / 2] << '\n';
+        const auto percentile = [&](size_t percent) { return timings[(samples * percent + 99) / 100 - 1]; };
+        std::cerr << "stage," << name << ",samples," << samples << ",p50_ns," << percentile(50)
+            << ",p95_ns," << percentile(95) << ",p99_ns," << percentile(99) << '\n';
+    }
+
+    void measureReferences(size_t rows, size_t samples) {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto targets = db->table<&BenchmarkRefTarget::id>("aot_ref_targets");
+        auto followers = db->table<&BenchmarkRefRow::id>("aot_ref_rows");
+        followers.bindRef<&BenchmarkRefRow::target>(targets);
+        targets.put({1, 23});
+        for (uint64_t id = 1; id <= rows; ++id) { followers.put({id, akkaradb::ref<BenchmarkRefTarget>(1)}); }
+
+        const auto readScore = [](const BenchmarkRefRow& row) { return row.target->score; };
+        const auto validate = [&](const auto& results) {
+            if (results.size() != rows || !std::ranges::all_of(results, [](unsigned score) { return score == 23; })) {
+                throw std::runtime_error("reference projection changed");
+            }
+        };
+        const auto unbuffered = followers.query().select(readScore);
+        const auto buffered = followers.query().orderBy(&BenchmarkRefRow::id).select(readScore);
+        measureStage("ref_projection_streaming", samples, [&] { return unbuffered.toVector(); }, validate);
+        measureStage("ref_projection_after_ordering", samples, [&] { return buffered.toVector(); }, validate);
     }
 
     [[nodiscard]] auto scoreAtLeast(unsigned threshold) {
@@ -175,6 +257,7 @@ int main(int argc, char** argv) {
         measureNested(rows, samples, name, values);
         measureIntersection(rows, samples, name);
         measureJoin(rows, samples, name);
+        measureCollectionMatches(rows, samples, std::clamp(payload / 4, size_t{3}, size_t{32}));
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Row::id>("aot_benchmark");
         table.indexed<&Row::score>();
@@ -202,6 +285,7 @@ int main(int argc, char** argv) {
         const auto makeDecoded = [&] { return table.query(decodedLower).where(decodedUpper); };
         const auto decoded = makeDecoded();
         const auto inlineQuery = table.query([threshold](const Row& row) { return row.score + 0U >= threshold; });
+        const auto genericQuery = table.query([threshold](const auto& row) { return row.score + 0U >= threshold; });
         const auto fused = table.query(scoreAtLeast(threshold)).where(
             akkaradb::query::detail::makeAotPredicate<Row>([](const auto& row) {
                 const auto field = akkaradb::query::detail::makeAotField<1>(row,
@@ -261,6 +345,8 @@ int main(int argc, char** argv) {
         if (!inlineRaw) { throw std::runtime_error("inline lambda was not rewritten"); }
 #endif
         check("inline_lambda", inlineQuery, "table_scan", "typed", inlineRaw ? "aot_raw" : "aot_decoded");
+        const bool genericRaw = genericQuery.explain().find("predicate=aot_raw") != std::string::npos;
+        check("generic_lambda", genericQuery, "table_scan", "typed", genericRaw ? "aot_raw" : "aot_decoded");
         check("raw_uncached_fused", uncached, "table_scan", "fused");
         check("raw_cached_fused", fused, "table_scan", "fused");
         check("raw_cached_erased", erased, "table_scan", "erased");
@@ -274,6 +360,7 @@ int main(int argc, char** argv) {
 
         measure("decoded", rows, samples, expected, true, [&] { return decoded.count(); });
         measure(inlineRaw ? "inline_raw" : "inline_decoded", rows, samples, expected, true, [&] { return inlineQuery.count(); });
+        measure(genericRaw ? "generic_raw" : "generic_decoded", rows, samples, expected, true, [&] { return genericQuery.count(); });
         measure("raw_uncached_fused", rows, samples, expected, true, [&] { return uncached.count(); });
         measure("raw_cached_fused", rows, samples, expected, true, [&] { return fused.count(); });
         measure("raw_cached_erased", rows, samples, expected, true, [&] { return erased.count(); });
@@ -328,12 +415,28 @@ int main(int argc, char** argv) {
             [&] { return table.query().sum([](const Row& row) { return static_cast<uint64_t>(row.score); }); },
             [&](uint64_t sum) { if (sum != totalScore) { throw std::runtime_error("query sum changed"); } });
         const auto key = [](const auto& item) { return item.second; };
+        using Entry = std::pair<uint64_t, unsigned>;
+        std::vector<Entry> expectedTop;
+        expectedTop.reserve(rows);
+        for (uint64_t id = 1; id <= rows; ++id) { expectedTop.emplace_back(id, scores[id - 1]); }
+        std::ranges::stable_sort(expectedTop, std::greater<>{}, &Entry::second);
+        expectedTop.resize(16);
+        const auto collectPrefix = [](const auto& query) {
+            std::vector<Entry> result;
+            result.reserve(16);
+            query.visitWhile([&](const Entry& value) {
+                result.push_back(value);
+                return result.size() < 16;
+            });
+            return result;
+        };
+        const auto validateTop = [&](const auto& entries) {
+            if (entries != expectedTop) { throw std::runtime_error("query ordering changed"); }
+        };
+        const auto sorted = projected.orderBy(key, std::greater<>{});
         const auto top = projected.topK(16, key, std::greater<>{});
-        measureStage("top_16", samples, [&] { return top.toVector(); }, [](const auto& entries) {
-            if (entries.size() != 16 || entries.front().first != 99 || entries.front().second != 99) {
-                throw std::runtime_error("query top-K changed");
-            }
-        });
+        measureStage("full_sort_prefix_16", samples, [&] { return collectPrefix(sorted); }, validateTop);
+        measureStage("top_16", samples, [&] { return collectPrefix(top); }, validateTop);
         const auto groups = projected.groupReduce([](const auto& item) { return item.second / 10; }, size_t{0},
             [](size_t& count, const auto&) { ++count; });
         measureStage("streaming_group_count", samples, [&] { return groups.toVector(); }, [&](const auto& entries) {
@@ -356,6 +459,7 @@ int main(int argc, char** argv) {
         measureStage("raw_filter_and_collect", samples, [&] { return fused.toVector(); }, [&](const auto& entries) {
             if (entries.size() != expected) { throw std::runtime_error("collection result changed"); }
         });
+        measureReferences(rows, samples);
     }
     catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

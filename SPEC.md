@@ -4599,8 +4599,10 @@ offset tables for the current candidate. A full decode uses the entity
 adapter and performs reference binding and immutable field setup. Later
 rewritten predicates can use that decoded entity.
 
-Fixed-width scalars are checked against their encoded width and read using
-BinPack's scalar adapters. Supported string observers and immediately observed
+Fixed-width scalars are checked against the adapter's declared encoded width.
+Operations that can skip individual payloads also require the adapter's
+`supportsPartialFixedDecode` guarantee.
+Supported string observers and immediately observed
 substrings can borrow checked byte ranges. Operator comparisons use the
 original string type to preserve overload resolution. Native vector and array
 layouts can supply subscripts that preserve overload resolution and random-access
@@ -4608,24 +4610,38 @@ ranges of fixed-width arithmetic and enum elements. Selected standard
 algorithms consume these ranges directly, including pipelines with
 `filter`, `transform`, `take`, `drop`, and `reverse`. The rewriter
 requires a matching scalar value parameter for each callback. A numeric
-`find()` can use a lazy range when its iterator is compared directly to the
-end of the same field. Other iterator uses keep the original container.
-Variable-width elements, custom container adapters, and reference-sensitive
-operations materialize the field through its adapter. A nested aggregate
-without the built-in offset layout materializes that subtree.
+`find()` and eligible `find_if()` or `find_if_not()` calls can use a lazy
+range when the result is compared directly to the end of the same field.
+Integral `contains()`, `min()`, and `max()` can read a direct fixed-width
+field range with their default comparison and projection. Other iterator
+uses keep the original container.
+For count-prefixed string vectors, selected standard algorithms can consume
+a forward range of borrowed string slices. This path requires a generic
+const-reference callback with one supported string observation. It validates
+each visited string's length and payload bounds and preserves short-circuit
+evaluation. Other variable-width element types, custom adapters without the
+required layout guarantees, and reference-sensitive operations materialize
+the field through its adapter. A nested aggregate without the built-in
+offset layout materializes that subtree.
 Inline predicates are validated through their resolved calls and callbacks.
 The validator checks standard-library element types and policies, verifies
 visible helper bodies, and reports unverified operations at their source
 locations. Read-only validation tracks possible exceptions and observation
 of external state separately. A `dump` remark explains Raw eligibility and
-index bound extraction. Passing a named predicate uses the ordinary decoded
-entry point.
+index bound extraction. A plain `const auto&` lambda passed to `query()` on a
+named table can use Raw reads when the original instantiated body admits the
+same field rewrites. Generic predicates on that path have no extracted bounds.
+Other generics and named predicates use the decoded entry point.
 
 The rewriter extracts leading index conditions for direct integral
 comparisons, string equality, and `std::string::starts_with`. Operands can be
 literals, integral constant expressions without calls, or owned scalar/string
 captures. Integral comparisons must preserve the stored field order under
 C++ promotions.
+Built-in integral comparisons in an initial `if (condition) return false;`
+can contribute the complementary bound. Later statements retain their
+original evaluation order, and a statement with unavailable effects blocks
+extraction of bounds from the following statements.
 The planner can intersect bounds on the same index and union up to 32
 individually indexed equality terms. Reference-capturing predicates use live
 values and omit extracted bounds. Expressions with a potentially throwing
@@ -4637,16 +4653,20 @@ entry counts, and mean encoded row and key sizes at a local read cut. Run it bet
 operations on that table handle. The samples belong to that handle and can
 be refreshed explicitly as the data distribution changes. They influence
 cost only. The estimated cost includes scan work, random row reads, sorting,
-and the requested row goal. The planner can merge-intersect two covered
-secondary equality streams ordered by primary key. It estimates their overlap
-from their sampled selectivities and still evaluates the entire predicate on
-each result. The planner uses fixed priorities when the needed samples are
-unavailable. `explain()` includes the execution mode, plan selection reason,
-estimates when available, selected index and encoded bounds, and snapshot
+and the requested row goal. The planner can merge-intersect multiple covered
+equality streams ordered by primary key. It estimates overlap by comparing the
+primary keys retained in complete index samples (up to 1,023 entries per
+index) and adds streams when their estimated benefit exceeds their scan cost.
+Each stream holds one current candidate, and the full predicate runs for each
+matching row. With incomplete key samples the planner can select individual
+indexes. It uses fixed priorities when the required samples are unavailable.
+`explain()` includes the execution mode, plan selection reason, estimates when
+available, selected index and encoded bounds, and snapshot
 mode. Snapshot availability and candidate-buffer usage are checked during
 execution. `explainAnalyze()` executes the filters and reports the actual
-access path, candidates, emitted matches, encoded candidate bytes, elapsed
-time, and any runtime snapshot or key-buffer fallback.
+access path, candidates, emitted matches, encoded candidate bytes, attempted
+primary row point lookups, fully decoded entities during predicate evaluation,
+elapsed time, and any runtime snapshot or key-buffer fallback.
 
 Automatic secondary and prefix access, multi-index union, and intersection use a common
 local read snapshot for candidate and row reads. Registering an eligible
@@ -4671,20 +4691,40 @@ Single-table pipelines can select owning C++ values with `select()`.
 Supported inline selectors, including the selectors passed to `sum()`,
 `min()`, `max()`, and `average()`, can use the same raw field readers as
 predicates. Named selectors and builds without the plugin evaluate decoded
-entities. Projection, reduction, distinct, and downstream limits consume a
+entities. An eligible inline table `distinct(key)` selector reads its key
+before entity materialization and only materializes the first row of each key.
+Projection, reduction, distinct, and downstream limits consume a
 single traversal. A limit can propagate a row goal through a one-to-one
 projection. Unfiltered and typed or erased predicate chains use the same
 operators.
 
+In a table `QueryView`, `where()` adds a filter to the source and all filters
+run before the view's offset and limit. For example, `query().limit(10).where(p)`
+selects the first ten matches for `p`. On a typed result pipeline such as
+`query().select(f)` or `query().primaryKeys()`, filters and slices apply
+in call order. JOIN filters and slices also apply in call order.
+
 `orderBy()` and `thenBy()` evaluate keys once in source order and preserve
 source order among equal keys. Sorting keeps each row's persisted immutable
-fields intact. An ordered limit or `topK()` bounds retained
-rows to the requested offset plus limit. Comparators must define a strict
-weak ordering. `groupBy()` emits groups in first-seen key order and preserves
+fields intact. Standard ascending or descending comparisons of integral
+and string keys can use an offset-plus-limit heap. Other comparisons use the
+same full sort for limited and unlimited traversals, so a limit preserves
+comparator calls for a given input. Comparators must define a strict weak
+ordering. `groupBy()` emits groups in first-seen key order and preserves
 each group's row order. `groupReduce()` retains one accumulator per group.
-Ordering, grouping, and distinct support row or key count budgets. Raw
-projection uses owning outputs, and user-defined output types must manage
-the lifetime of their members. A query with no matches returns zero for
+Ordering, grouping, and distinct support row or key count budgets.
+
+Projection outputs, buffered rows, stored sort/group/distinct keys, and
+aggregation states must own their data. The type check follows standard
+containers and wrappers and inspects declared types in simple aggregates of
+up to 16 fields, including nested aggregates. Selectors may return a reference
+to an owning value when the operator copies that value. Stored references,
+pointers, iterators, spans, views, and reference wrappers are rejected.
+An opaque owning class or an aggregate outside the supported inspection
+subset can specialize `akkaradb::query::QueryValueOwnership<T>` to
+`std::true_type`. This is a guarantee by its author that copying or moving
+the value into the query result preserves its lifetime independently of the
+source row. A query with no matches returns zero for
 `count()` and numeric `sum()`, and an empty optional for `min()`, `max()`,
 and `average()`. Integral sums throw on overflow.
 
@@ -4695,6 +4735,17 @@ the same engine. The predicate, subsequent `where()`, and `select()` receive
 both entities as const references. Results own their rows and follow left
 primary-key order, then right primary-key order. Evaluation streams pairs
 and stops when the downstream operator has enough rows.
+
+`left.leftJoin(right, predicate)` uses the same shared read context and
+nested-loop ordering. It emits every matching pair, or emits the left row
+once with an empty `std::optional<Right>` when no right row matches. The
+predicate receives two entities. Downstream JOIN `where()` and `select()`
+receive the left entity and the optional right entity as const references.
+The left-join predicate runs as an ordinary C++ callable.
+Similarly, `semiJoin()` emits each left row with any right match, and
+`antiJoin()` emits each left row without a right match. Both stop testing a
+right input at the first match, preserve left primary-key order, and return
+a single-entity pipeline.
 
 `joinOn<&Left::field, &Right::field>(right)` declares an equality join.
 It can accept an additional residual predicate. Equal-type integral or string
@@ -4707,16 +4758,24 @@ join lambda. Conditions before the first extractable equality retain their
 original evaluation order.
 
 Standalone joins use a shared `GLOBAL_ATOMIC` read snapshot. Supported
-cluster engines use the existing read-only 2PC range and point reservations.
-Queries fail when a consistent join cannot be created. Both input tables
-must outlive their query. Transactions opened separately by callers do not
-contribute staged writes to this API.
+cluster engines acquire read-only 2PC reservations for ranges and points as the
+execution discovers them, and hold those reservations together until the read
+context closes. Repeating the same range in a nested-loop join reuses the
+existing reservation and its budget charge. Conflicting writes and ownership changes are fenced by the
+transaction. This gives successful reads a common cut over the reserved data,
+with reservation conflicts and expiry reported as errors. Queries fail when a
+consistent join cannot be created. Both input tables must outlive their query.
+Transactions opened separately by callers do not contribute staged writes to
+this API.
 
-Resolving a row-bound `Ref<T>` during source traversal uses that same read cut,
+Resolving a row-bound `Ref<T>` inside a query uses the source read context,
 including the row-ID mapping and target row. It loads lazily and caches bounded
 encoded hits and misses for the execution. Missing references retain the usual
-dereference error. An unresolved reference used after materialization or in an
-operator downstream of a buffering stage uses its ordinary binding.
+dereference error. Ordering and grouping keep the context through sorting
+and downstream evaluation, including when the source is a join. Terminal
+results do not retain that context. An unresolved reference in a returned
+result uses its ordinary binding, and a reference already loaded during the
+query retains its loaded value.
 Cross-engine references cannot resolve within a snapshot. The current
 algorithms are nested loop and index nested loop. An extracted left lookup
 key can read a single field of an offset-encoded entity before materializing
@@ -4731,7 +4790,10 @@ existing point routing and range delivery. Where the query has no predicates,
 `primaryKeys()` requests only encoded primary keys from owners, and `count()`
 merges owner counts without fetching candidate values. An unfiltered scan
 in primary-key order can cap each owner at offset plus limit. The coordinator still
-performs the ordered merge and applies the global offset and limit.
+performs the ordered merge, enforces the global cap, and leaves the packed
+table pipeline to apply the offset and limit. A scan releases owner cursors
+at its global cap, normal completion, or an error, including when the caller
+retains the exhausted generator.
 
 The range scan request keeps its existing layout. Older owners ignore the
 optional projection and cap, and the coordinator can consume their full rows.
@@ -4741,30 +4803,76 @@ shared coverage proof across index and primary owners. Arbitrary projections,
 custom partial reductions, and top-K with user-defined ordering currently run
 at the coordinator.
 
-Precompiled remote query deployment is reserved for administrator-installed
-modules. A deployment contract would identify the query, module version, ABI,
-schema fingerprint, target architecture, compatible compiler and standard
-library, capture encoding, and declared capabilities. Every target would have
-to resolve the same identity and compatible fingerprint before execution.
-Current cluster queries transmit bounds and built-in operation parameters.
+Distributed secondary indexes, arbitrary field-slice projections, partial
+aggregation beyond count, and distributed top-K beyond an unfiltered
+primary-key slice are future work. Cluster JOIN currently uses the
+coordinator's read-only transaction path. Owner-side JOIN execution and
+cross-owner index probes would require the same read cut and coverage
+throughout the plan.
 
-JOIN, distributed query planning, compound and collection indexes, batched
-snapshot lookup, covering reads, and variable-width collection streaming
-remain future work.
+#### Proposed distributed operation descriptors
 
-Relational operators can consume typed, filtered row sources. A multi-table
-execution must obtain one read cut for all inputs before choosing an index
-nested-loop, merge, or hash join. Projection can reuse the row source's
-field readers, and materializing operators need explicit memory limits and
-spill behavior. A distributed plan must establish the read cut and index
-coverage on every contributing partition. A remote evaluator would require
-a pre-registered query function and validated schema, ABI, and version.
+A future extension needs owner capability negotiation before the coordinator
+opens a pushed-down scan. Its versioned descriptor would carry the schema
+fingerprint, partition ownership epoch and read-cut identity alongside
+validated index bounds, field paths, aggregate or ordering descriptors,
+resource limits, deadline, and cancellation identity. Owners would validate
+each supported operation and its bounds before admitting the cursor.
+An unsupported owner can use the existing range scan when the coordinator
+can complete the operation under the same read-cut contract. If negotiation
+or a prepared operation fails after a cursor becomes visible, the coordinator
+would close that cursor and propagate the error.
+
+Partial aggregation would admit operations only when merging owner states
+preserves the declared aggregate contract, including empty partitions,
+overflow, and floating-point order. A distributed ordered cap would require
+owners to apply every filter that affects eligibility before they cap results,
+and to use the same ordering and primary-key tie-breaking as the coordinator.
+Capability negotiation and these descriptors remain unimplemented.
+
+#### Proposed precompiled remote module contract
+
+Cluster queries currently transmit bounds and built-in operation parameters.
+The proposed remote module registry is an administrator-controlled deployment
+feature. Its manifest binds the query ID, module version, content hash,
+ABI version, target architecture, compiler and standard-library compatibility,
+schema fingerprint, capture schema, declared operations, and resource ceilings.
+A deployment publishes the verified manifest and its matching artifact to
+permitted owners before it enables requests for that version.
+
+A request would contain an authorized query ID and version, the expected
+manifest identity, and bounded capture bytes. Each owner would check its
+registry, caller access, compatibility, and capture validity before preparing
+execution. Capture decoding would be bounded in size and nesting and require
+complete consumption. The coordinator would select one compatible version
+across owners before opening the remote execution session. Missing or
+incompatible modules would keep a coordinator execution path when one is
+available under the same consistency contract, or fail the request.
+
+The execution interface would restrict storage access to the admitted
+snapshot, schema, and operation descriptors. A separate worker process with
+operating-system memory, CPU, and capability limits is the proposed isolation
+boundary. The supervisor would own the reservation, deadline, result window,
+and cleanup. Owner failures or lease expiration would cancel the session and
+surface an error. Registry and worker support remain unimplemented.
+
+#### Binding boundary
+
+The C++ rewriter emits native predicate and selector calls plus planner
+metadata. BinPack field access, index coverage, snapshot acquisition, storage
+cursors, and cluster delivery belong to the native runtime. A future binding
+can share that runtime by exchanging schema, access bounds, and owned buffers
+at cursor or batch boundaries. Any public C ABI for those descriptors and
+handles should be independently versioned. The C++ row evaluator retains
+its direct templated calls.
 
 The standalone `akkaradb_aot_query_benchmark` target emits CSV for a warm
 MemTable workload. Its arguments are row count, sample count, payload bytes,
 and minimum score (0–99). It compares decoded, typed and erased Raw, cached
 and uncached field reads, string materialization and byte-view operations,
-primary and secondary lookups, ordered unions, and cost-based planning.
+primary and secondary lookups, ordered unions, and cost-based planning. The
+cost-based intersection benchmark uses at most 1,000 rows so every index key
+fits in the statistics sample.
 The benchmark also compares materialized and lazy collection pipelines and
 decoded and raw nested-field access. The executable checks each path's plan and expected match count before
 timing. The named decoded baseline stays decoded in a rewrite build, and

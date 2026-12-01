@@ -16,14 +16,18 @@ install(TARGETS ${AKKARADB_INSTALL_PLUGIN_TARGETS}
 install(TARGETS akkaradb_benchmark RUNTIME DESTINATION bin)
 
 if (NOT BUILD_SHARED_LIBS)
-    install(TARGETS
+    set(AKKARADB_STATIC_SDK_DEPENDENCIES
             libzstd_static
             akkaradb_monocypher
             everest
-            p256m
             mbedtls
             tfpsacrypto
             mbedx509
+    )
+    if (TARGET p256m)
+        list(APPEND AKKARADB_STATIC_SDK_DEPENDENCIES p256m)
+    endif ()
+    install(TARGETS ${AKKARADB_STATIC_SDK_DEPENDENCIES}
             EXPORT AkkaraDBTargets
             LIBRARY DESTINATION lib COMPONENT SDK
             ARCHIVE DESTINATION lib COMPONENT SDK

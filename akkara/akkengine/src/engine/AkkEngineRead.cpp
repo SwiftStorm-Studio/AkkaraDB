@@ -337,7 +337,7 @@ namespace akkaradb::engine {
             scansTotal.fetch_add(1, std::memory_order_relaxed);
             return ArenaGenerator<ScanRecordView>::withArena(
                 arena,
-                [&] { return clusterScanGenerator(arena, std::move(readers), std::move(operation)); }
+                [&] { return clusterScanGenerator(arena, std::move(readers), std::move(operation), maxRows); }
             );
         }
         return scanLocalStorage(arena, startKey, endKey);

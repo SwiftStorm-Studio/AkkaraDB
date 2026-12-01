@@ -16,6 +16,7 @@
 #include <array>
 #include <bitset>
 #include <compare>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -37,24 +38,15 @@ namespace akkaradb::query::detail {
     inline constexpr bool usesQueryOffsets = requires { requires binpack::TypeAdapter<T>::usesAggregateOffsets; };
 
     template <typename T>
-    inline constexpr size_t queryWireWidth = [] {
-        if constexpr (std::is_enum_v<T> && requires { requires binpack::TypeAdapter<T>::hasQueryEnumEncoding; }) {
-            return queryWireWidth<std::underlying_type_t<T>>;
-        }
-        else if constexpr (std::is_same_v<T, bool>) { return size_t{1}; }
-        else if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t> ||
-            std::is_same_v<T, int16_t> || std::is_same_v<T, uint16_t> ||
-            std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
-            std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t> ||
-            std::is_same_v<T, float> || std::is_same_v<T, double>) { return sizeof(T); }
-        else { return size_t{0}; }
-    }();
+    inline constexpr size_t queryWireWidth = binpack::detail::fixedEncodedWidth<T>;
 
     template <typename T>
     [[nodiscard]] T readQueryScalar(const uint8_t* data) {
         static_assert(queryWireWidth<T> != 0);
         std::span<const uint8_t> bytes{data, queryWireWidth<T>};
-        return binpack::TypeAdapter<T>::read(bytes);
+        auto value = binpack::TypeAdapter<T>::read(bytes);
+        if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing BinPack scalar bytes"); }
+        return value;
     }
 
     // The row owns the bytes. Iterators decode by value and never expose a wire
@@ -111,6 +103,71 @@ namespace akkaradb::query::detail {
 
         private:
             std::span<const uint8_t> bytes_;
+    };
+
+    // This range is only used by compiler-proven string observers. Its
+    // iterator values borrow encoded bytes from the current row.
+    template <typename Adapter>
+    class BinPackStringRangeView : public std::ranges::view_interface<BinPackStringRangeView<Adapter>> {
+        public:
+            class Iterator {
+                public:
+                    using value_type = std::string_view;
+                    using difference_type = std::ptrdiff_t;
+                    using iterator_concept = std::forward_iterator_tag;
+                    using iterator_category = std::input_iterator_tag;
+
+                    Iterator() = default;
+                    [[nodiscard]] std::string_view operator*() const { return readCurrent(); }
+
+                    Iterator& operator++() {
+                        (void)readCurrent();
+                        bytes_ = next_;
+                        --remaining_;
+                        current_.reset();
+                        return *this;
+                    }
+                    Iterator operator++(int) { auto saved = *this; ++*this; return saved; }
+
+                    [[nodiscard]] bool operator==(const Iterator& other) const noexcept {
+                        return remaining_ == other.remaining_ && (remaining_ == 0 || bytes_.data() == other.bytes_.data());
+                    }
+
+                private:
+                    friend class BinPackStringRangeView;
+                    Iterator(std::span<const uint8_t> bytes, size_t remaining) : bytes_{bytes}, remaining_{remaining} {}
+
+                    [[nodiscard]] std::string_view readCurrent() const {
+                        if (!current_) {
+                            auto next = bytes_;
+                            const auto text = Adapter::readView(next);
+                            if (remaining_ == 1 && !next.empty()) {
+                                throw std::runtime_error("AkkaraDB query: trailing BinPack collection bytes");
+                            }
+                            next_ = next;
+                            current_.emplace(text);
+                        }
+                        return *current_;
+                    }
+
+                    std::span<const uint8_t> bytes_;
+                    size_t remaining_ = 0;
+                    mutable std::span<const uint8_t> next_;
+                    mutable std::optional<std::string_view> current_;
+            };
+
+            BinPackStringRangeView(std::span<const uint8_t> bytes, size_t count) : bytes_{bytes}, count_{count} {
+                if (count > bytes.size() / Adapter::minimumEncodedWidth || (count == 0 && !bytes.empty())) {
+                    throw std::runtime_error("AkkaraDB query: invalid BinPack collection size");
+                }
+            }
+
+            [[nodiscard]] Iterator begin() const { return {bytes_, count_}; }
+            [[nodiscard]] Iterator end() const noexcept { return {}; }
+
+        private:
+            std::span<const uint8_t> bytes_;
+            size_t count_;
     };
 
     template <typename Entity>
@@ -266,6 +323,7 @@ namespace akkaradb::query::detail {
             return stringView().substr(pos, count);
         }
         [[nodiscard]] decltype(auto) range() const { return field().get(); }
+        [[nodiscard]] decltype(auto) stringRange() const { return field().get(); }
         [[nodiscard]] auto size() const { return field().get().size(); }
         [[nodiscard]] bool empty() const { return size() == 0; }
         [[nodiscard]] bool has_value() const { return field().get().has_value(); }
@@ -282,10 +340,14 @@ namespace akkaradb::query::detail {
         [[nodiscard]] const auto& get() const { return row.template cachedField<Index>(); }
 
         [[nodiscard]] std::string_view stringView() const {
+            using Adapter = binpack::TypeAdapter<typename RawRecord<Entity>::template Field<Index>>;
             auto bytes = row.template fieldBytes<Index>();
-            const auto size = binpack::detail::readU32(bytes);
-            if (bytes.size() != size) { throw std::runtime_error("AkkaraDB query: invalid BinPack string size"); }
-            return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+            if constexpr (requires { { Adapter::readView(bytes) } -> std::same_as<std::string_view>; }) {
+                const auto value = Adapter::readView(bytes);
+                if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing BinPack string bytes"); }
+                return value;
+            }
+            else { return get(); }
         }
 
         [[nodiscard]] std::string_view slice(size_t pos = 0, size_t count = std::string::npos) const {
@@ -297,15 +359,29 @@ namespace akkaradb::query::detail {
         [[nodiscard]] decltype(auto) range() const {
             using Container = typename RawRecord<Entity>::template Field<Index>;
             using Value = typename Container::value_type;
-            if constexpr (queryWireWidth<Value> != 0 &&
+            if constexpr (queryWireWidth<Value> != 0 && binpack::detail::supportsPartialFixedDecode<Value> &&
                 requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
                 auto bytes = row.template fieldBytes<Index>();
                 const auto count = binpack::detail::readU32(bytes);
                 return BinPackRangeView<Value>{bytes, count};
             }
-            else if constexpr (queryWireWidth<Value> != 0 &&
+            else if constexpr (queryWireWidth<Value> != 0 && binpack::detail::supportsPartialFixedDecode<Value> &&
                 requires { requires binpack::TypeAdapter<Container>::hasQueryArrayEncoding; }) {
                 return BinPackRangeView<Value>{row.template fieldBytes<Index>(), std::tuple_size_v<Container>};
+            }
+            else { return get(); }
+        }
+
+        [[nodiscard]] decltype(auto) stringRange() const {
+            using Container = typename RawRecord<Entity>::template Field<Index>;
+            using Adapter = binpack::TypeAdapter<typename Container::value_type>;
+            if constexpr (requires(std::span<const uint8_t>& input) {
+                requires Adapter::minimumEncodedWidth > 0;
+                { Adapter::readView(input) } -> std::same_as<std::string_view>;
+            } && requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
+                auto bytes = row.template fieldBytes<Index>();
+                const auto count = binpack::detail::readU32(bytes);
+                return BinPackStringRangeView<Adapter>{bytes, count};
             }
             else { return get(); }
         }
@@ -327,7 +403,7 @@ namespace akkaradb::query::detail {
                     return false;
                 }
                 using Value = typename Optional::value_type;
-                if constexpr (queryWireWidth<Value> != 0) {
+                if constexpr (queryWireWidth<Value> != 0 && binpack::detail::supportsPartialFixedDecode<Value>) {
                     if (bytes.size() != queryWireWidth<Value>) { throw std::runtime_error("AkkaraDB query: invalid BinPack optional size"); }
                     return true;
                 }
@@ -356,6 +432,7 @@ namespace akkaradb::query::detail {
         [[nodiscard]] std::string_view stringView() const { return leaf().stringView(); }
         [[nodiscard]] std::string_view slice(size_t pos = 0, size_t count = std::string::npos) const { return leaf().slice(pos, count); }
         [[nodiscard]] decltype(auto) range() const { return leaf().range(); }
+        [[nodiscard]] decltype(auto) stringRange() const { return leaf().stringRange(); }
         [[nodiscard]] auto size() const { return leaf().size(); }
         [[nodiscard]] bool empty() const { return leaf().empty(); }
         [[nodiscard]] bool has_value() const { return leaf().has_value(); }

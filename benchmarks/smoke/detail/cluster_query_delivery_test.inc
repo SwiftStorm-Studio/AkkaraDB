@@ -15,6 +15,7 @@ void testQueryDeliverySnapshots(bool streaming, bool global = false) {
     policy.queryConsistencyMode = global ? QueryConsistencyMode::GLOBAL_SNAPSHOT : QueryConsistencyMode::PER_PARTITION;
     policy.queryMaxSpoolBytes = streaming ? 64 : 1024 * 1024;
     policy.queryMaxPinnedSnapshots = 1;
+    policy.queryMaxOpenCursors = 1;
     policy.querySnapshotAdmission = QuerySnapshotAdmission::REJECT;
     // Writer progress is allowed three seconds before consuming the cursor.
     policy.queryCursorIdleTimeoutMs = 5000;
@@ -42,6 +43,11 @@ void testQueryDeliverySnapshots(bool streaming, bool global = false) {
             ++rows;
         }
         AKK_CLUSTER_CHECK(rows == 41);
+        // The exhausted generator is still alive. A new scan must be able
+        // to acquire the owner cursor slot immediately.
+        akkaradb::core::BufferArena nextArena;
+        auto next = engine->scan(nextArena);
+        AKK_CLUSTER_CHECK(next.begin() != std::default_sentinel);
     }
     AKK_CLUSTER_CHECK(engine->count() == 40);
     // No owning history vector in production; a captured history excludes a
@@ -107,5 +113,14 @@ void testPartitionQueryDelivery(bool global = false) {
         AKK_CLUSTER_CHECK(rows == 16);
     }
     AKK_CLUSTER_CHECK(engines[2]->count() == 17);
+    {
+        akkaradb::core::BufferArena arena;
+        std::vector<std::string> keys;
+        for (const auto& record : akkaradb::engine::detail::QueryIndexReader::scanRange(*engines[2], arena, {}, {}, true, 2)) {
+            AKK_CLUSTER_CHECK(record.value.empty());
+            keys.push_back(textOf(record.key));
+        }
+        AKK_CLUSTER_CHECK((keys == std::vector<std::string>{"new", "row-0"}));
+    }
     for (auto& engine : engines) { engine->close(); }
 }

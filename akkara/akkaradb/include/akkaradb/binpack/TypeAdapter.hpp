@@ -38,6 +38,18 @@ namespace akkaradb::binpack {
 
         inline constexpr uint32_t aggregateOffsetTableMagic = 0x314F4B41u; // AKO1
 
+        // Width describes the layout. Skipping reads also requires a codec whose
+        // validation and observable behavior do not depend on reading each value.
+        template <typename T>
+        inline constexpr size_t fixedEncodedWidth = [] {
+            if constexpr (requires { std::integral_constant<size_t, TypeAdapter<T>::fixedEncodedWidth>{}; }) {
+                return TypeAdapter<T>::fixedEncodedWidth;
+            }
+            else { return size_t{0}; }
+        }();
+        template <typename T>
+        inline constexpr bool supportsPartialFixedDecode = requires { requires TypeAdapter<T>::supportsPartialFixedDecode; };
+
         template <typename T>
         void readFieldInto(std::span<const uint8_t>& in, T& out) {
             if constexpr (requires { TypeAdapter<T>::readInto(in, out); }) { TypeAdapter<T>::readInto(in, out); }
@@ -56,7 +68,14 @@ namespace akkaradb::binpack {
 
     template <typename T>
     struct TypeAdapter {
-        static constexpr bool hasQueryEnumEncoding = std::is_enum_v<T>;
+        static constexpr size_t fixedEncodedWidth = [] {
+            if constexpr (std::is_enum_v<T>) { return detail::fixedEncodedWidth<std::underlying_type_t<T>>; }
+            else { return size_t{0}; }
+        }();
+        static constexpr bool supportsPartialFixedDecode = [] {
+            if constexpr (std::is_enum_v<T>) { return detail::supportsPartialFixedDecode<std::underlying_type_t<T>>; }
+            else { return false; }
+        }();
         static constexpr bool usesAggregateOffsets =
             std::is_aggregate_v<T> && !std::is_array_v<T> && !detail::aggregateMemcpyFastPath<T>;
 
@@ -157,7 +176,10 @@ namespace akkaradb::binpack {
 
         public:
         static size_t estimateSize(const T& v) {
-            if constexpr (std::is_enum_v<T>) { return sizeof(std::underlying_type_t<T>); }
+            if constexpr (std::is_enum_v<T>) {
+                using Underlying = std::underlying_type_t<T>;
+                return TypeAdapter<Underlying>::estimateSize(static_cast<Underlying>(v));
+            }
             else if constexpr (detail::aggregateMemcpyFastPath<T>) {
                 (void)v;
                 return sizeof(T);
@@ -208,6 +230,9 @@ namespace akkaradb::binpack {
 
     template <>
     struct TypeAdapter<bool> {
+        static constexpr size_t fixedEncodedWidth = 1;
+        static constexpr bool supportsPartialFixedDecode = true;
+
         template <typename Out>
         static void write(bool v, Out& out) { out.push_back(v ? 1u : 0u); }
 
@@ -223,6 +248,8 @@ namespace akkaradb::binpack {
 
     #define AKKARADB_BINPACK_INT_ADAPTER(Type, WriteFn, ReadFn) \
     template <> struct TypeAdapter<Type> { \
+        static constexpr size_t fixedEncodedWidth = sizeof(Type); \
+        static constexpr bool supportsPartialFixedDecode = true; \
         template <typename Out> \
         static void write(Type v, Out& out) { detail::WriteFn(static_cast<std::make_unsigned_t<Type>>(v), out); } \
         static Type read(std::span<const uint8_t>& in) { return static_cast<Type>(detail::ReadFn(in)); } \
@@ -250,6 +277,9 @@ namespace akkaradb::binpack {
 
     template <>
     struct TypeAdapter<float> {
+        static constexpr size_t fixedEncodedWidth = 4;
+        static constexpr bool supportsPartialFixedDecode = true;
+
         template <typename Out>
         static void write(float v, Out& out) {
             uint32_t bits;
@@ -274,6 +304,9 @@ namespace akkaradb::binpack {
 
     template <>
     struct TypeAdapter<double> {
+        static constexpr size_t fixedEncodedWidth = 8;
+        static constexpr bool supportsPartialFixedDecode = true;
+
         template <typename Out>
         static void write(double v, Out& out) {
             uint64_t bits;
@@ -298,17 +331,23 @@ namespace akkaradb::binpack {
 
     template <>
     struct TypeAdapter<std::string> {
+        static constexpr size_t minimumEncodedWidth = 4;
+
         template <typename Out>
         static void write(const std::string& v, Out& out) {
             detail::writeU32(static_cast<uint32_t>(v.size()), out);
             out.insert(out.end(), reinterpret_cast<const uint8_t*>(v.data()), reinterpret_cast<const uint8_t*>(v.data()) + v.size());
         }
 
+        static std::string_view readView(std::span<const uint8_t>& in) {
+            const auto out = readPayload(in);
+            in = in.subspan(out.size());
+            return out;
+        }
+
         static std::string read(std::span<const uint8_t>& in) {
-            const uint32_t len = detail::readU32(in);
-            if (in.size() < len) { throw std::runtime_error("BinPack: buffer underflow (string)"); }
-            std::string out(reinterpret_cast<const char*>(in.data()), len);
-            in = in.subspan(len);
+            std::string out{readPayload(in)};
+            in = in.subspan(out.size());
             return out;
         }
 
@@ -318,6 +357,13 @@ namespace akkaradb::binpack {
         }
 
         static size_t estimateSize(const std::string& v) { return 4 + v.size(); }
+
+        private:
+            static std::string_view readPayload(std::span<const uint8_t>& in) {
+                const uint32_t len = detail::readU32(in);
+                if (in.size() < len) { throw std::runtime_error("BinPack: buffer underflow (string)"); }
+                return {reinterpret_cast<const char*>(in.data()), len};
+            }
     };
 
     template <>

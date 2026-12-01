@@ -179,33 +179,40 @@ void testClusterTransactionCapacity() {
 void testClusterTransactions(bool partitioned, bool secure = false) {
     using namespace akkaradb::engine;
     std::fprintf(stderr, "[transactions] %s %s\n", partitioned ? "PARTITIONED" : "MIRROR", secure ? "SECURE" : "PLAIN");
-    ClusterTransactionFixture fixture{makeTempDir("cluster-transactions"), partitioned, secure};
+    ClusterTransactionFixture fixture{makeTempDir("cluster-transactions"), partitioned, secure, 300000, false, 0,
+        [](size_t, auto& options) { options.transactions.maxReadSetBytes = 1024; }};
     auto& engine = *fixture.engines[0];
     const auto [left, right] = clusterTransactionKeys(fixture.config, "txn-");
     std::string initialError;
     const bool writeReady = waitUntil([&] { try { engine.put(bytesOf(left), bytesOf("10")); engine.put(bytesOf(right), bytesOf("20")); return true; } catch (const std::exception& error) { initialError = error.what(); return false; } }, std::chrono::seconds{15});
     if (!writeReady) { throw std::runtime_error("Initial transaction fixture write: " + initialError); }
+    const auto isValue = [](const std::optional<std::vector<uint8_t>>& value, std::string_view expected) {
+        return value && textOf(*value) == expected;
+    };
     auto tx = fixture.begin(); const auto id = tx.clusterId(); AKK_CLUSTER_CHECK(id.has_value());
-    AKK_CLUSTER_CHECK(textOf(*tx.get(bytesOf(left))) == "10" && textOf(*tx.get(bytesOf(right))) == "20");
+    AKK_CLUSTER_CHECK(isValue(tx.get(bytesOf(left)), "10"));
+    AKK_CLUSTER_CHECK(isValue(tx.get(bytesOf(right)), "20"));
     bool blocked = false;
     try { engine.put(bytesOf(right), bytesOf("race")); } catch (const ClusterRoutingError& error) {
         if (error.code != ClusterRoutingCode::TRANSACTION_CONFLICT) { throw; } blocked = true;
     }
-    AKK_CLUSTER_CHECK(blocked && textOf(*tx.get(bytesOf(right))) == "20");
+    AKK_CLUSTER_CHECK(blocked && isValue(tx.get(bytesOf(right)), "20"));
     bool overlapping = false;
     try { auto other = fixture.engines[1]->begin(); (void)other.get(bytesOf(left)); } catch (const TransactionConflict&) { overlapping = true; }
     AKK_CLUSTER_CHECK(overlapping);
-    if (textOf(*tx.get(bytesOf(left))) == "10") { tx.put(bytesOf(left), bytesOf("9")); tx.put(bytesOf(right), bytesOf("21")); }
+    if (isValue(tx.get(bytesOf(left)), "10")) { tx.put(bytesOf(left), bytesOf("9")); tx.put(bytesOf(right), bytesOf("21")); }
     tx.put(bytesOf("txn-own"), bytesOf("staged"));
-    AKK_CLUSTER_CHECK(!engine.exists(bytesOf("txn-own")) && textOf(*tx.get(bytesOf("txn-own"))) == "staged");
+    AKK_CLUSTER_CHECK(!engine.exists(bytesOf("txn-own")) && isValue(tx.get(bytesOf("txn-own")), "staged"));
     AKK_CLUSTER_CHECK(tx.count() == 3);
     tx.end(); const auto outcome = engine.transactionOutcome(*id);
     AKK_CLUSTER_CHECK(outcome.status == ClusterTransactionStatus::COMMITTED && outcome.finished);
-    AKK_CLUSTER_CHECK(textOf(*engineGet(engine, left)) == "9" && textOf(*engineGet(engine, right)) == "21");
+    AKK_CLUSTER_CHECK(isValue(engineGet(engine, left), "9"));
+    AKK_CLUSTER_CHECK(isValue(engineGet(engine, right), "21"));
     {
-        auto abandoned = fixture.begin(); const auto abandonedId = *abandoned.clusterId();
+        auto abandoned = fixture.begin(); const auto abandonedId = abandoned.clusterId();
+        AKK_CLUSTER_CHECK(abandonedId.has_value());
         abandoned.remove(bytesOf(left)); abandoned.rollback();
-        AKK_CLUSTER_CHECK(engine.transactionOutcome(abandonedId).status == ClusterTransactionStatus::ABORTED);
+        AKK_CLUSTER_CHECK(engine.transactionOutcome(*abandonedId).status == ClusterTransactionStatus::ABORTED);
     }
     AKK_CLUSTER_CHECK(engine.exists(bytesOf(left)));
     auto snapshot = fixture.begin(TransactionIsolation::SNAPSHOT_ISOLATION);
@@ -215,24 +222,50 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
     snapshot.end(); AKK_CLUSTER_CHECK(engine.get(bytesOf(right)) == large);
     fixture.close(); fixture.open();
     auto reopened = fixture.begin();
-    AKK_CLUSTER_CHECK(textOf(*reopened.get(bytesOf(left))) == "9" && reopened.get(bytesOf(right)) == large && reopened.count() == 2);
+    AKK_CLUSTER_CHECK(isValue(reopened.get(bytesOf(left)), "9"));
+    AKK_CLUSTER_CHECK(reopened.get(bytesOf(right)) == large && reopened.count() == 2);
     reopened.end();
     {
-        struct Author { uint64_t id; int rank; };
-        struct Post { uint64_t id; uint64_t author; };
+        auto repeated = fixture.begin(TransactionIsolation::SNAPSHOT_ISOLATION);
+        const std::string start(480, 'y'), end(480, 'z');
+        // One reservation fills the read-set budget. Rescans reuse it.
+        AKK_CLUSTER_CHECK(repeated.count(bytesOf(start), bytesOf(end)) == 0 &&
+            repeated.count(bytesOf(start), bytesOf(end)) == 0);
+    }
+    {
+        using Author = ClusterQueryAuthor;
+        struct Post { uint64_t id; uint64_t author; akkaradb::Ref<Author> authorRef; };
         auto db = akkaradb::AkkaraDB::fromEngine(std::move(fixture.engines[0]));
         auto authors = db->table<&Author::id>("cluster_aot_authors");
+        auto writer = db->table<&Author::id>("cluster_aot_authors");
         auto posts = db->table<&Post::id>("cluster_aot_posts");
+        posts.bindRef<&Post::authorRef>(authors);
         authors.put({1, 10});
         authors.put({2, 20});
-        posts.put({10, 1});
-        posts.put({20, 2});
-        posts.put({30, 3});
+        posts.put({10, 1, akkaradb::ref<Author>(1)});
+        posts.put({20, 2, akkaradb::ref<Author>(2)});
+        posts.put({30, 3, akkaradb::ref<Author>(1)});
         AKK_CLUSTER_CHECK(posts.query().count() == 3);
         AKK_CLUSTER_CHECK((posts.query().offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{20}));
-        const auto joined = posts.joinOn<&Post::author, &Author::id>(authors)
+        const auto query = posts.joinOn<&Post::author, &Author::id>(authors);
+        const auto joined = query
             .select([](const Post& post, const Author& author) { return std::pair{post.id, author.rank}; }).toVector();
         AKK_CLUSTER_CHECK((joined == std::vector{std::pair{uint64_t{10}, 10}, std::pair{uint64_t{20}, 20}}));
+        const auto buffered = query.orderBy([](const auto& pair) { return pair.first.id; })
+            .select([&](const auto& pair) {
+                bool reserved = false;
+                try { writer.put({pair.second.id, 99}); }
+                catch (const ClusterRoutingError& error) {
+                    if (error.code != ClusterRoutingCode::TRANSACTION_CONFLICT) { throw; }
+                    reserved = true;
+                }
+                AKK_CLUSTER_CHECK(reserved);
+                return std::pair{pair.first.id, pair.first.authorRef->rank};
+            }).toVector();
+        AKK_CLUSTER_CHECK(buffered == joined);
+        writer.put({1, 99});
+        const auto updated = writer.get(1);
+        AKK_CLUSTER_CHECK(updated && updated->rank == 99);
     }
 }
 

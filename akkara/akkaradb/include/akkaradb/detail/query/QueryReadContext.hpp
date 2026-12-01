@@ -9,6 +9,7 @@
 #include "akk/engine/detail/QueryIndexReader.hpp"
 
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -48,12 +49,14 @@ namespace akkaradb::query::detail {
                 public:
                     struct Suspend {};
 
-                    explicit Scope(QueryReadContext* context) {
+                    explicit Scope(const std::shared_ptr<QueryReadContext>& context) {
                         if (context) {
-                            previous_ = std::exchange(current_, context);
+                            previous_ = std::exchange(current_, &context);
                             restore_ = true;
                         }
                     }
+
+                    Scope(std::shared_ptr<QueryReadContext>&&) = delete;
 
                     explicit Scope(Suspend) {
                         if (current_) {
@@ -64,16 +67,23 @@ namespace akkaradb::query::detail {
                     ~Scope() { if (restore_) { current_ = previous_; } }
                     Scope(const Scope&) = delete;
                     Scope& operator=(const Scope&) = delete;
+
+                    // A buffering stage keeps the read cut until it has emitted its last row.
+                    [[nodiscard]] static std::shared_ptr<QueryReadContext> retain() {
+                        return current_ ? *current_ : nullptr;
+                    }
+
                 private:
-                    QueryReadContext* previous_ = nullptr;
+                    const std::shared_ptr<QueryReadContext>* previous_ = nullptr;
                     bool restore_ = false;
             };
 
             [[nodiscard]] static QueryReadContext* active(const engine::AkkEngine& engine) {
-                if (current_ && current_->engine_ != &engine) {
+                auto* context = current_ ? current_->get() : nullptr;
+                if (context && context->engine_ != &engine) {
                     throw std::invalid_argument("AkkaraDB query: Ref target uses a different engine");
                 }
-                return current_;
+                return context;
             }
 
         private:
@@ -83,7 +93,7 @@ namespace akkaradb::query::detail {
 
             static constexpr size_t maxRefBytes = 1024 * 1024;
             static constexpr size_t maxRefEntries = 4096;
-            static inline thread_local QueryReadContext* current_ = nullptr;
+            static inline thread_local const std::shared_ptr<QueryReadContext>* current_ = nullptr;
             engine::AkkEngine* engine_;
             std::optional<engine::detail::QueryIndexReader> snapshot_;
             std::optional<engine::AkkEngine::Transaction> transaction_;

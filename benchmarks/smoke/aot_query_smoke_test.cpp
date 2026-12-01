@@ -80,6 +80,58 @@ struct akkaradb::binpack::TypeAdapter<std::optional<uint16_t>> {
 
 struct CustomAddress { std::string city; };
 
+enum class CompactRating : uint16_t { low = 1, high = 2 };
+enum class TextRating : uint16_t { low = 1, high = 2 };
+enum class CheckedRating : uint16_t { only = 1 };
+
+template <>
+struct akkaradb::binpack::TypeAdapter<CompactRating> {
+    static constexpr size_t fixedEncodedWidth = 1;
+    static constexpr bool supportsPartialFixedDecode = true;
+    static inline size_t reads = 0;
+
+    template <typename Out>
+    static void write(CompactRating value, Out& out) {
+        TypeAdapter<uint8_t>::write(static_cast<uint8_t>(value) + 10, out);
+    }
+
+    static CompactRating read(std::span<const uint8_t>& in) {
+        ++reads;
+        return static_cast<CompactRating>(TypeAdapter<uint8_t>::read(in) - 10);
+    }
+
+    static size_t estimateSize(CompactRating) { return fixedEncodedWidth; }
+};
+
+template <>
+struct akkaradb::binpack::TypeAdapter<TextRating> {
+    template <typename Out>
+    static void write(TextRating value, Out& out) {
+        TypeAdapter<std::string>::write(value == TextRating::low ? "low" : "high", out);
+    }
+
+    static TextRating read(std::span<const uint8_t>& in) {
+        return TypeAdapter<std::string>::read(in) == "low" ? TextRating::low : TextRating::high;
+    }
+
+    static size_t estimateSize(TextRating value) { return 4 + (value == TextRating::low ? 3 : 4); }
+};
+
+template <>
+struct akkaradb::binpack::TypeAdapter<CheckedRating> {
+    static constexpr size_t fixedEncodedWidth = 1;
+
+    template <typename Out>
+    static void write(CheckedRating value, Out& out) { TypeAdapter<uint8_t>::write(static_cast<uint8_t>(value), out); }
+
+    static CheckedRating read(std::span<const uint8_t>& in) {
+        if (TypeAdapter<uint8_t>::read(in) != 1) { throw std::runtime_error("invalid rating"); }
+        return CheckedRating::only;
+    }
+
+    static size_t estimateSize(CheckedRating) { return fixedEncodedWidth; }
+};
+
 struct JoinAuthor { uint64_t id; std::string name; };
 AKKARADB_REF_ENTITY(JoinAuthor, id);
 struct JoinPost { uint64_t id; uint64_t authorId; akkaradb::Ref<JoinAuthor> author; Payload payload; };
@@ -93,7 +145,37 @@ struct akkaradb::binpack::TypeAdapter<CustomAddress> {
     static size_t estimateSize(const CustomAddress& value) { return TypeAdapter<std::string>::estimateSize(value.city); }
 };
 
+class OwnedProjection {
+    public:
+        explicit OwnedProjection(std::string text) : text_{std::move(text)} {}
+    private:
+        std::string text_;
+};
+
+template <>
+struct akkaradb::query::QueryValueOwnership<OwnedProjection> : std::true_type {};
+
 namespace {
+    using akkaradb::query::detail::ownsQueryValue;
+    struct ProjectionWithView { uint64_t id; std::string_view name; };
+    struct ProjectionWithReference { const int& value; };
+    struct ProjectionWithPointer { const int* value; };
+    struct ProjectionWithSpan { std::span<const int> values; };
+    struct ProjectionWithIterator { std::vector<int>::const_iterator iterator; };
+    struct NestedProjection { std::optional<std::pair<int, ProjectionWithView>> payload; };
+    struct RecursiveProjection { std::vector<RecursiveProjection> children; };
+    struct AggregateProjection { uint64_t id; std::string name; };
+
+    static_assert(!ownsQueryValue<ProjectionWithView> && !ownsQueryValue<ProjectionWithReference>);
+    static_assert(!ownsQueryValue<ProjectionWithPointer> && !ownsQueryValue<ProjectionWithSpan>);
+    static_assert(!ownsQueryValue<ProjectionWithIterator> && !ownsQueryValue<NestedProjection>);
+    static_assert(!ownsQueryValue<std::variant<int, std::vector<ProjectionWithView>>>);
+    static_assert(!ownsQueryValue<std::tuple<int, std::reference_wrapper<const int>>>);
+    static_assert(!ownsQueryValue<std::map<int, std::string_view>>);
+    static_assert(ownsQueryValue<AggregateProjection> && ownsQueryValue<OwnedProjection>);
+    static_assert(ownsQueryValue<RecursiveProjection>);
+    static_assert(ownsQueryValue<std::optional<std::vector<std::pair<int, std::string>>>>);
+
     struct AgeView { unsigned age; };
 
     struct Record {
@@ -501,6 +583,11 @@ namespace {
             return row.level.has_value() && ScoreFloor{4} <= scoreOverload(row.level.value()) &&
                 std::ranges::any_of(row.scores, [](const auto& value) { return value >= 4; });
         });
+        const auto typeSensitiveGeneric = table.query([](const auto& row) {
+            return std::is_same_v<decltype(row), const LibraryRecord&> &&
+                row.level.has_value() && ScoreFloor{4} <= scoreOverload(row.level.value()) &&
+                std::ranges::any_of(row.scores, [](const auto& value) { return value >= 4; });
+        });
         const auto nested = table.query([](const LibraryRecord& row) {
             return row.level.has_value() && std::ranges::any_of(row.scores, [&row](int value) {
                 return ScoreFloor{scoreOverload(row.level.value())} <= value;
@@ -508,7 +595,8 @@ namespace {
         });
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(typed.explain().find("predicate=aot_raw") != std::string::npos);
-        AKK_TEST_CHECK(generic.explain().find("predicate=aot_decoded") != std::string::npos);
+        AKK_TEST_CHECK(generic.explain().find("predicate=aot_raw") != std::string::npos);
+        AKK_TEST_CHECK(typeSensitiveGeneric.explain().find("predicate=aot_decoded") != std::string::npos);
         AKK_TEST_CHECK(nested.explain().find("predicate=aot_decoded") != std::string::npos);
 #endif
         const auto checkIds = [&](const auto& query) {
@@ -525,17 +613,31 @@ namespace {
         checkIds(typed);
         checkIds(typed.erase());
         checkIds(generic);
+        checkIds(typeSensitiveGeneric);
         checkIds(nested);
 
         const auto lateGuard = table.query([](const LibraryRecord& row) { return row.level.value() >= 4; })
             .where([](const LibraryRecord& row) { return row.id == 2; });
         const auto earlyGuard = table.query([](const LibraryRecord& row) { return row.id == 2; })
             .where([](const LibraryRecord& row) { return row.level.value() >= 4; });
+        const auto earlyReturnGuard = table.query([id = uint64_t{2}](const LibraryRecord& row) {
+            if (row.id != id) { return false; }
+            const auto level = row.level.value();
+            return level >= 4;
+        });
+        const auto lateReturnGuard = table.query([](const LibraryRecord& row) {
+            const auto level = row.level.value();
+            if (row.id != 2) { return false; }
+            return level >= 4;
+        });
         AKK_TEST_CHECK(lateGuard.explain().starts_with("access=table_scan"));
+        AKK_TEST_CHECK(lateReturnGuard.explain().starts_with("access=table_scan"));
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(earlyGuard.explain().starts_with("access=primary_key_lookup"));
+        AKK_TEST_CHECK(earlyReturnGuard.explain().starts_with("access=primary_key_lookup"));
 #endif
         AKK_TEST_CHECK(earlyGuard.count() == 1 && earlyGuard.erase().count() == 1);
+        AKK_TEST_CHECK(earlyReturnGuard.count() == 1 && earlyReturnGuard.erase().count() == 1);
         const auto runtimeCall = table.query([](const LibraryRecord& row) { return row.id == chooseQueryId(); });
         AKK_TEST_CHECK(runtimeCall.explain().starts_with("access=table_scan"));
         AKK_TEST_CHECK(runtimeCall.first()->id == 2);
@@ -556,6 +658,7 @@ namespace {
         AKK_TEST_CHECK(throws([&] { (void)records.front().level.value(); }));
         AKK_TEST_CHECK(throws([&] { (void)lateGuard.count(); }));
         AKK_TEST_CHECK(throws([&] { (void)lateGuard.erase().count(); }));
+        AKK_TEST_CHECK(throws([&] { (void)lateReturnGuard.count(); }));
 
         const auto explicitThrow = table.query([](const LibraryRecord& row) {
             return row.id == 2 ? true : throw 9;
@@ -673,6 +776,47 @@ namespace {
         addresses.put({2, {"Tokyo"}});
         const auto customNested = addresses.query([](const AddressRow& row) { return row.address.city.starts_with("T"); });
         AKK_TEST_CHECK(customNested.count() == 1 && customNested.first()->id == 2);
+
+        struct RatingRow {
+            uint64_t id;
+            CompactRating scalar;
+            std::vector<CompactRating> compact;
+            std::array<CompactRating, 2> fixed;
+            std::optional<CompactRating> level;
+            std::vector<TextRating> text;
+        };
+        static_assert(akkaradb::query::detail::queryWireWidth<CompactRating> == 1);
+        static_assert(akkaradb::query::detail::queryWireWidth<TextRating> == 0);
+        auto ratings = db->table<&RatingRow::id>("query_custom_enum");
+        ratings.put({1, CompactRating::high, {CompactRating::high, CompactRating::low, CompactRating::low},
+            {CompactRating::low, CompactRating::high}, CompactRating::high, {TextRating::high, TextRating::low}});
+        const auto ratingMatch = ratings.query([](const RatingRow& row) {
+            return std::ranges::any_of(row.compact, [](CompactRating value) { return value == CompactRating::high; }) &&
+                !std::ranges::all_of(row.fixed, [](CompactRating value) { return value != CompactRating::high; }) &&
+                row.level.has_value() && row.scalar == CompactRating::high &&
+                std::ranges::any_of(row.text, [](TextRating value) { return value == TextRating::low; });
+        });
+        akkaradb::binpack::TypeAdapter<CompactRating>::reads = 0;
+        AKK_TEST_CHECK(ratingMatch.count() == 1);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(ratingMatch.explain().find("predicate=aot_raw") != std::string::npos);
+        AKK_TEST_CHECK(akkaradb::binpack::TypeAdapter<CompactRating>::reads == 4);
+#else
+        AKK_TEST_CHECK(akkaradb::binpack::TypeAdapter<CompactRating>::reads == 7);
+#endif
+
+        struct CheckedRow { std::optional<CheckedRating> level; std::vector<CheckedRating> values; };
+        auto bytes = akkaradb::binpack::BinPack::encode(CheckedRow{CheckedRating::only, {CheckedRating::only}});
+        const akkaradb::query::detail::RawRecord<CheckedRow> raw{bytes};
+        bytes[static_cast<size_t>(raw.fieldBytes<0>().data() - bytes.data()) + 1] = 0;
+        bytes[static_cast<size_t>(raw.fieldBytes<1>().data() - bytes.data()) + 4] = 0;
+        const auto rejects = [](const auto& read) {
+            try { read(); }
+            catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        AKK_TEST_CHECK(rejects([&] { (void)akkaradb::query::detail::LazyField<0, CheckedRow>{raw}.has_value(); }));
+        AKK_TEST_CHECK(rejects([&] { (void)akkaradb::query::detail::LazyField<1, CheckedRow>{raw}.size(); }));
     }
 
     enum class Rating : int16_t { low = -3, high = 8 };
@@ -762,6 +906,45 @@ namespace {
         AKK_TEST_CHECK(threw);
     }
 
+    void checkVariableWidthStringRange() {
+        struct Row { uint64_t id; std::vector<std::string> tags; };
+        using namespace akkaradb::query::detail;
+        using View = BinPackStringRangeView<akkaradb::binpack::TypeAdapter<std::string>>;
+        static_assert(std::ranges::forward_range<View> && !std::ranges::random_access_range<View>);
+        const std::array rows{
+            Row{1, {}},
+            Row{2, {"admin:early", "other", "last"}},
+            Row{3, {"other", "admin:middle", "last"}},
+            Row{4, {"other", "first", "admin:late"}},
+            Row{5, {"other", std::string{"ad\0min", 6}}},
+        };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_string_range");
+        for (const auto& row : rows) { table.put(row); }
+        const auto query = table.query([](const Row& row) {
+            return std::ranges::any_of(row.tags, [](const auto& tag) { return tag.starts_with("admin:"); });
+        });
+        const auto reference = [](const Row& row) {
+            return std::ranges::any_of(row.tags, [](const std::string& tag) { return tag.starts_with("admin:"); });
+        };
+        AKK_TEST_CHECK(query.primaryKeys().toVector() == table.query(reference).primaryKeys().toVector());
+        AKK_TEST_CHECK((query.primaryKeys().toVector() == std::vector<uint64_t>{2, 3, 4}));
+
+        auto bytes = akkaradb::binpack::BinPack::encode(rows[1]);
+        const RawRecord<Row> raw{bytes};
+        const auto payload = raw.fieldBytes<1>();
+        const auto nextLength = static_cast<size_t>(payload.data() - bytes.data()) + 4 + 4 + rows[1].tags.front().size();
+        std::fill_n(bytes.begin() + nextLength, 4, uint8_t{0xff});
+        const auto strings = LazyField<1, Row>{raw}.stringRange();
+        const auto first = *strings.begin();
+        AKK_TEST_CHECK(first == "admin:early" && first.data() == reinterpret_cast<const char*>(payload.data() + 8));
+        AKK_TEST_CHECK(std::ranges::any_of(strings, [](std::string_view tag) { return tag.starts_with("admin:"); }));
+        bool invalid = false;
+        try { (void)std::ranges::count_if(strings, [](std::string_view) { return true; }); }
+        catch (const std::runtime_error&) { invalid = true; }
+        AKK_TEST_CHECK(invalid);
+    }
+
     void checkMalformedRawField() {
         auto bytes = akkaradb::binpack::BinPack::encode(Record{1, 2, true, "Name", {1}});
         // The next field starts at UINT32_MAX, outside the payload.
@@ -846,6 +1029,26 @@ namespace {
             std::vector<uint64_t>{10, 20}));
         AKK_TEST_CHECK(posts.query().offset(1).limit(1).count() == 1);
 
+        const auto earlyPosts = [](const JoinAuthor& author, const JoinPost& post) {
+            return author.id == post.authorId && post.id <= 20;
+        };
+        const auto outer = authors.leftJoin(posts, earlyPosts);
+        const auto pairs = outer.select([](const JoinAuthor& author, const std::optional<JoinPost>& post) {
+            return std::pair{author.id, post ? std::optional{post->id} : std::nullopt};
+        }).toVector();
+        using Pair = std::pair<uint64_t, std::optional<uint64_t>>;
+        AKK_TEST_CHECK((pairs == std::vector<Pair>{{1, 10}, {1, 20}, {2, std::nullopt}}));
+        AKK_TEST_CHECK(outer.limit(1).count() == 1);
+        AKK_TEST_CHECK(outer.where([](const JoinAuthor&, const std::optional<JoinPost>& post) {
+            return !post;
+        }).count() == 1);
+        const auto semi = authors.semiJoin(posts, [&](const JoinAuthor& author, const JoinPost& post) {
+            if (author.id == 1 && post.id > 10) { throw std::logic_error("semi Join did not stop at the first match"); }
+            return earlyPosts(author, post);
+        });
+        AKK_TEST_CHECK((semi.select(&JoinAuthor::id).toVector() == std::vector<uint64_t>{1}));
+        AKK_TEST_CHECK((authors.antiJoin(posts, earlyPosts).select(&JoinAuthor::id).toVector() == std::vector<uint64_t>{2}));
+
         // Mutate the target after capture and before any Ref lookup.
         const auto resolve = [&](const JoinPost& post) {
             if (post.id == 10) { writer.put({1, "Changed"}); }
@@ -882,6 +1085,54 @@ namespace {
         }).count() == 3);
     }
 
+    void checkBufferedReferences() {
+        auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto authors = database->table<&JoinAuthor::id>("buffered_authors");
+        auto posts = database->table<&JoinPost::id>("buffered_posts");
+        posts.bindRef<&JoinPost::author>(authors);
+        authors.put({1, "Original"});
+        posts.put({10, 1, akkaradb::ref<JoinAuthor>(1), {1}});
+        posts.put({20, 1, akkaradb::ref<JoinAuthor>(1), {2}});
+
+        const auto update = [&](const JoinPost& post) {
+            if (post.id == 10) { authors.put({1, "Updated"}); }
+            return post.id;
+        };
+        const auto name = [](const JoinPost& post) { return post.author->name; };
+        const auto updateConcurrently = [&](const JoinPost& post) {
+            if (post.id == 10) {
+                std::async(std::launch::async, [&] { authors.put({1, "Updated"}); }).get();
+            }
+            return post.id;
+        };
+        const auto ordered = posts.query().orderBy(updateConcurrently).thenBy(&JoinPost::authorId)
+            .select(name).toVector();
+        AKK_TEST_CHECK((ordered == std::vector<std::string>{"Original", "Original"}));
+
+        authors.put({1, "Original"});
+        const auto grouped = posts.query().topK(2, &JoinPost::id).groupBy(update)
+            .select([&](const auto& group) { return name(group.second.front()); }).distinct().toVector();
+        AKK_TEST_CHECK((grouped == std::vector<std::string>{"Original"}));
+
+        authors.put({1, "Original"});
+        const auto updateOnJoin = [&](const JoinPost& post, const JoinAuthor& author) {
+            (void)update(post);
+            return post.authorId == author.id;
+        };
+        const auto joined = posts.join(authors, updateOnJoin)
+            .orderBy([](const auto& pair) { return pair.first.id; })
+            .reduce(std::vector<std::string>{}, [&](auto names, const auto& pair) {
+                names.push_back(name(pair.first));
+                return names;
+            });
+        AKK_TEST_CHECK((joined == std::vector<std::string>{"Original", "Original"}));
+
+        authors.put({1, "Original"});
+        const auto result = posts.query().topK(1, update).first();
+        AKK_TEST_CHECK(result && !result->author.loaded());
+        AKK_TEST_CHECK(result->author->name == "Updated");
+    }
+
     template <std::integral T>
     constexpr T twice(T value) { return value * 2; }
 
@@ -914,6 +1165,18 @@ namespace {
         });
         AKK_TEST_CHECK(eligible.count() == 2 && eligible.offset(1).first()->id == 3);
         AKK_TEST_CHECK(eligible.limit(1).offset(1).count() == 0 && eligible.erase().offset(1).count() == 1);
+
+        const auto later = [](const LibraryRecord& row) { return row.id >= 2; };
+        // A table view builds filters before slicing, including after type erasure.
+        AKK_TEST_CHECK(table.query().limit(1).where(later).first()->id == 2);
+        AKK_TEST_CHECK(table.query().offset(1).where(later).first()->id == 3);
+        AKK_TEST_CHECK(table.query(later).limit(1).first()->id == 2);
+        const auto ids = table.query().primaryKeys();
+        const auto laterId = [](uint64_t id) { return id >= 2; };
+        // Typed operators apply their transformations in call order.
+        AKK_TEST_CHECK(ids.where(laterId).limit(1).first() == 2);
+        AKK_TEST_CHECK(!ids.limit(1).where(laterId).any());
+        AKK_TEST_CHECK(ids.offset(1).where(laterId).first() == 2);
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(eligible.explain().find("predicate=aot_raw") != std::string::npos);
 #endif
@@ -950,6 +1213,16 @@ namespace {
         AKK_TEST_CHECK(values.reduce(0, [](int total, int value) { return total + value; }) == 18);
         const auto unique = values.distinct().toVector();
         AKK_TEST_CHECK((unique == std::vector{3, 7, 1}));
+        Payload::reads = 0;
+        const auto distinctRows = table.query().distinct([](const LibraryRecord& row) {
+            return row.level.value_or(0);
+        }).toVector();
+        AKK_TEST_CHECK(distinctRows.size() == 3 && distinctRows[0].id == 1 && distinctRows[1].id == 2 && distinctRows[2].id == 4);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 3);
+#else
+        AKK_TEST_CHECK(Payload::reads == 4);
+#endif
 
         const auto ordered = table.query().orderBy([](const LibraryRecord& row) { return row.level.value_or(0); }, std::greater<>{})
             .thenBy([](const LibraryRecord& row) { return row.id; }, std::greater<>{})
@@ -958,6 +1231,14 @@ namespace {
         const auto top = table.query().topK(2, [](const LibraryRecord& row) { return row.level.value_or(0); },
             std::greater<>{}).toVector();
         AKK_TEST_CHECK(top.size() == 2 && top[0].id == 2 && top[1].id == 3);
+        std::vector<std::pair<int, int>> comparisons;
+        const auto observedOrder = values.orderBy(std::identity{}, [&](int a, int b) {
+            comparisons.emplace_back(a, b);
+            return a < b;
+        });
+        const auto sorted = observedOrder.toVector();
+        const auto fullSortComparisons = std::exchange(comparisons, {});
+        AKK_TEST_CHECK(observedOrder.limit(1).first() == sorted.front() && comparisons == fullSortComparisons);
         const auto grouped = projected.groupBy([](const auto& item) { return item.first % 2; }).toVector();
         AKK_TEST_CHECK(grouped.size() == 2 && grouped[0].first == 1 && grouped[0].second[1].second == "gamma");
         const auto counts = values.groupReduce([](int value) { return value > 3; }, size_t{0},
@@ -970,32 +1251,55 @@ namespace {
     }
 
     void checkCostBasedIntersection() {
-        struct Row { uint64_t id; unsigned left; unsigned right; };
+        struct Row { uint64_t id; unsigned left; unsigned right; unsigned third; unsigned correlated; std::string payload; };
         auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = database->table<&Row::id>("query_intersection");
-        table.indexed<&Row::left>().indexed<&Row::right>();
+        table.indexed<&Row::left>().indexed<&Row::right>().indexed<&Row::third>().indexed<&Row::correlated>();
+        const std::string payload(4096, 'x');
         for (uint64_t id = 1; id <= 200; ++id) {
-            table.put({id, id % 4 == 0 ? 1U : 2U, id % 5 == 0 ? 1U : 2U});
+            const unsigned left = id % 4 == 0 ? 1U : 2U;
+            table.put({id, left, id % 5 == 0 ? 1U : 2U, id % 3 == 0 ? 1U : 2U, left, payload});
         }
         table.analyzeQueryStatistics();
         const auto query = table.query([](const Row& row) { return row.left == 1U && row.right == 1U; });
+        const auto threeWay = table.query([](const Row& row) { return row.left == 1U && row.right == 1U && row.third == 1U; });
+        const auto correlated = table.query([](const Row& row) { return row.left == 1U && row.correlated == 1U; });
+        const auto disjoint = table.query([](const Row& row) { return row.left == 1U && row.correlated == 2U; });
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(query.explain().starts_with("access=index_intersection"));
+        const auto plan = threeWay.explain();
+        AKK_TEST_CHECK(plan.starts_with("access=index_intersection"));
+        AKK_TEST_CHECK(plan.find("index=left\n") != std::string::npos && plan.find("index=right\n") != std::string::npos &&
+            plan.find("index=third\n") != std::string::npos);
+        AKK_TEST_CHECK(correlated.explain().starts_with("access=secondary_index"));
+        AKK_TEST_CHECK(disjoint.explain().find("estimated_candidates=1.000000") != std::string::npos);
 #endif
         const auto rows = query.toVector();
         AKK_TEST_CHECK(rows.size() == 10 && query.erase().count() == 10);
         for (size_t index = 0; index < rows.size(); ++index) { AKK_TEST_CHECK(rows[index].id == 20 * (index + 1)); }
-        table.put({201, 1, 1});
+        AKK_TEST_CHECK((threeWay.primaryKeys().toVector() == std::vector<uint64_t>{60, 120, 180}));
+        AKK_TEST_CHECK((threeWay.erase().primaryKeys().toVector() == std::vector<uint64_t>{60, 120, 180}));
+        AKK_TEST_CHECK(correlated.count() == 50);
+        AKK_TEST_CHECK(disjoint.count() == 0);
+        table.put({201, 1, 1, 1, 2, payload});
         AKK_TEST_CHECK(query.count() == 11 && query.any());
+        AKK_TEST_CHECK(threeWay.count() == 4);
+        AKK_TEST_CHECK(disjoint.count() == 1);
         const auto trace = query.explainAnalyze();
         AKK_TEST_CHECK(trace.find("matched_rows=11") != std::string::npos);
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(trace.find("primary_row_lookups=11") != std::string::npos);
+        AKK_TEST_CHECK(trace.find("fully_decoded_entities=0") != std::string::npos);
         AKK_TEST_CHECK(trace.find("actual_access=index_intersection") != std::string::npos &&
             trace.find("actual_candidates=11") != std::string::npos);
 #endif
+        for (uint64_t id = 202; id <= 1024; ++id) { table.put({id, 2, 2, 2, 2, {}}); }
+        table.analyzeQueryStatistics();
+        AKK_TEST_CHECK(!threeWay.explain().starts_with("access=index_intersection") && threeWay.count() == 4);
         auto unindexed = database->table<&Row::id>("query_intersection");
-        unindexed.put({202, 1, 1});
+        unindexed.put({202, 1, 1, 1, 1, payload});
         AKK_TEST_CHECK(query.explain().starts_with("access=table_scan") && query.count() == 12);
+        AKK_TEST_CHECK(threeWay.count() == 5);
     }
 }
 
@@ -1011,9 +1315,11 @@ int main() {
     checkPartialOperations();
     checkCustomContainerAdapters();
     checkStageTwoEvaluation();
+    checkVariableWidthStringRange();
     overloadRegression::check();
     checkImmutableOrdering();
     checkJoinsAndReferences();
+    checkBufferedReferences();
     checkExtendedPredicatesAndRelationalQuery();
     checkCostBasedIntersection();
     checkMalformedRawField();

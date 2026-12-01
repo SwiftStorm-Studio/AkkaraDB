@@ -232,6 +232,21 @@ void addQueryAccess(const query::detail::IndexUnion<Bounds...>& indexUnion, std:
     return std::max(1.0, static_cast<double>(last - first) * static_cast<double>(sample->entries) / static_cast<double>(sample->keys.size()));
 }
 
+[[nodiscard]] static std::optional<std::vector<std::span<const uint8_t>>> completeQueryEqualityKeys(
+    const QueryAccess& access, const QueryStatistics& stats) {
+    const auto sample = std::ranges::find(stats.indexes, access.prefix, &QueryKeySample::prefix);
+    if (sample == stats.indexes.end() || sample->keys.size() != sample->entries) { return std::nullopt; }
+    const auto first = std::ranges::lower_bound(sample->keys, access.start);
+    const auto last = access.end.empty() ? sample->keys.end() : std::ranges::lower_bound(sample->keys, access.end);
+    std::vector<std::span<const uint8_t>> suffixes;
+    suffixes.reserve(static_cast<size_t>(last - first));
+    for (auto it = first; it != last; ++it) {
+        const std::span<const uint8_t> key{*it};
+        if (key.size() > access.pkOffset) { suffixes.push_back(key.subspan(access.pkOffset)); }
+    }
+    return suffixes;
+}
+
 public:
 void analyzeQueryStatistics() {
     const auto stamp = writers_->idleWriteStamp();

@@ -91,6 +91,9 @@ namespace wal = akkaradb::engine::wal;
 
 extern "C" bool akkaradb_cluster_register() noexcept;
 
+struct ClusterQueryAuthor { uint64_t id; int rank; };
+AKKARADB_REF_ENTITY(ClusterQueryAuthor, id);
+
 namespace {
     constexpr uint32_t DATA_AND_COORDINATOR =
         static_cast<uint32_t>(NodeCapability::DATA_BEARING) |

@@ -87,12 +87,16 @@ class AkkEngine::Transaction::Impl {
             if (charge > engine->opts.transactions.maxReadSetBytes - readBytes) { throw std::length_error("AkkEngine: transaction read-set limit exceeded"); }
             reads.emplace(std::move(owned)); readBytes += charge;
         }
-        void trackRange(std::span<const uint8_t> start, std::span<const uint8_t> end) {
+        bool trackRange(std::span<const uint8_t> start, std::span<const uint8_t> end) {
             if (!end.empty() && compareKey(start, end) > 0) { throw std::invalid_argument("AkkEngine: inverted transaction range"); }
-            if ((!distributedId && isolation != TransactionIsolation::SERIALIZABLE) || (!end.empty() && compareKey(start, end) == 0)) { return; }
+            if ((!distributedId && isolation != TransactionIsolation::SERIALIZABLE) || (!end.empty() && compareKey(start, end) == 0)) { return false; }
+            if (std::ranges::any_of(ranges, [&](const Range& range) {
+                return std::ranges::equal(range.start, start) && std::ranges::equal(range.end, end);
+            })) { return false; }
             const auto charge = start.size() + end.size() + 64;
             if (charge > engine->opts.transactions.maxReadSetBytes - readBytes) { throw std::length_error("AkkEngine: transaction read-set limit exceeded"); }
             ranges.push_back({{start.begin(), start.end()}, {end.begin(), end.end()}}); readBytes += charge;
+            return true;
         }
         void enlist(uint16_t participant) {
             check();
@@ -322,15 +326,17 @@ void AkkEngine::Transaction::remove(std::span<const uint8_t> key) {
 core::ArenaGenerator<AkkEngine::ScanRecordView> AkkEngine::Transaction::scan(core::BufferArena& arena,
     std::span<const uint8_t> start, std::span<const uint8_t> end) {
     if (!impl_) { throw std::logic_error("AkkEngine: moved transaction"); }
-    impl_->check(); impl_->trackRange(start, end);
+    impl_->check();
     if (impl_->distributedId) {
         if (start.size() > UINT16_MAX || end.size() > UINT16_MAX) { throw std::length_error("Cluster transaction: oversized range boundary"); }
-        if (!end.empty() && compareKey(start, end) == 0) { return Impl::distributedRows(impl_, impl_->writes, {start.begin(), start.end()}, {end.begin(), end.end()}, arena); }
-        // Hash partitioning cannot exclude a partition from a key range.
-        const auto count = impl_->engine->usesPartitionRaft() ? impl_->engine->clusterConfig.partition().partitionCount : 1;
-        for (uint16_t index = 0; index < count; ++index) { impl_->reserveRange(start, end, index); }
+        if (impl_->trackRange(start, end)) {
+            // Hash partitioning cannot exclude a partition from a key range.
+            const auto count = impl_->engine->usesPartitionRaft() ? impl_->engine->clusterConfig.partition().partitionCount : 1;
+            for (uint16_t index = 0; index < count; ++index) { impl_->reserveRange(start, end, index); }
+        }
         return Impl::distributedRows(impl_, impl_->writes, {start.begin(), start.end()}, {end.begin(), end.end()}, arena);
     }
+    (void)impl_->trackRange(start, end);
     return Impl::scanRows(impl_->snapshot, impl_->writes, {start.begin(), start.end()}, {end.begin(), end.end()}, arena);
 }
 size_t AkkEngine::Transaction::count(std::span<const uint8_t> start, std::span<const uint8_t> end) {
