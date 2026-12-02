@@ -47,6 +47,11 @@ namespace {
         std::vector<unsigned> values;
         std::vector<std::string> tags;
     };
+    struct AggregateCollectionRow {
+        struct Item { unsigned score; std::string payload; };
+        uint64_t id;
+        std::vector<Item> items;
+    };
 
     template <typename Run>
     void measure(std::string_view name, size_t rows, size_t samples, size_t expected, bool fullScan, const Run& run) {
@@ -103,23 +108,36 @@ namespace {
         rows = std::min<size_t>(rows, 1000); // Keep complete index statistics for the overlap estimate.
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&IndexedRow::id>("aot_benchmark_intersection");
+        auto composite = db->table<&IndexedRow::id>("aot_benchmark_composite_prefix");
         table.indexed<&IndexedRow::left>().indexed<&IndexedRow::right>();
+        composite.indexed<&IndexedRow::left, &IndexedRow::right, &IndexedRow::payload>();
         for (uint64_t id = 1; id <= rows; ++id) {
-            table.put({id, id % 4 == 0 ? 1U : 0U, id % 5 == 0 ? 1U : 0U, payload});
+            IndexedRow row{id, id % 4 == 0 ? 1U : 0U, id % 5 == 0 ? 1U : 0U, payload};
+            table.put(row);
+            composite.put(row);
         }
-        const auto query = table.query(akkaradb::query::detail::makeIndexedAotPredicate<IndexedRow>([](const auto& row) {
+        const auto predicate = akkaradb::query::detail::makeIndexedAotPredicate<IndexedRow>([](const auto& row) {
             using namespace akkaradb::query::detail;
             if constexpr (isIndexProbe<decltype(row)>) {
                 return std::tuple{makeIndexBound<&IndexedRow::left>(IndexOp::equal, 1U),
                     makeIndexBound<&IndexedRow::right>(IndexOp::equal, 1U)};
             }
             else { return row.template field<1>() == 1U && row.template field<2>() == 1U; }
-        }, true));
+        }, true);
+        const auto query = table.query(predicate);
         requirePlan("intersection_fixed", query.explain(), "secondary_index", "aot_raw", "typed");
         measure("intersection_fixed", rows, samples, rows / 20, false, [&] { return query.count(); });
         table.analyzeQueryStatistics();
         requirePlan("intersection_sampled", query.explain(), "index_intersection", "aot_raw", "typed");
         measure("intersection_sampled", rows, samples, rows / 20, false, [&] { return query.count(); });
+        const auto prefix = composite.query(predicate);
+#ifdef AKKARADB_QUERY_BASELINE_BENCHMARK
+        requirePlan("composite_prefix", prefix.explain(), "table_scan", "aot_raw", "typed");
+#else
+        requirePlan("composite_prefix", prefix.explain(), "composite_index", "aot_raw", "typed");
+#endif
+        std::cerr << prefix.explainAnalyze() << '\n';
+        measure("composite_prefix", rows, samples, rows / 20, false, [&] { return prefix.count(); });
     }
 
     void measureJoin(size_t rows, size_t samples, const std::string& payload) {
@@ -140,6 +158,13 @@ namespace {
         measure("join_nested", size, samples, matches, false, [&] { return nested.count(); });
         measure("join_primary", size, samples, matches, false, [&] { return primary.count(); });
         measure("join_secondary", size, samples, matches, false, [&] { return secondary.count(); });
+        const auto decodedResidual = left.joinOn<&JoinedRow::lookup, &JoinedRow::lookup>(right,
+            [](const JoinedRow&, const JoinedRow& rhs) { return rhs.id % 2 == 0; });
+        const auto inlineResidual = left.join(right, [](const JoinedRow& lhs, const JoinedRow& rhs) {
+            return lhs.lookup == rhs.lookup && rhs.id % 2 == 0;
+        });
+        measure("join_secondary_decoded_residual", size, samples, matches / 2, false, [&] { return decodedResidual.count(); });
+        measure("join_secondary_inline_residual", size, samples, matches / 2, false, [&] { return inlineResidual.count(); });
     }
 
     void measureCollectionMatches(size_t rows, size_t samples, size_t elements) {
@@ -187,6 +212,45 @@ namespace {
             run("range_string_materialized", materialized);
             run("range_string", variable);
         }
+    }
+
+    void measureAutomaticCollection(size_t rows, size_t samples, size_t elements, const std::string& payload) {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto indexed = db->table<&CollectionRow::id>("aot_automatic_collection_index");
+        auto scan = db->table<&CollectionRow::id>("aot_automatic_collection_scan");
+        auto aggregates = db->table<&AggregateCollectionRow::id>("aot_recursive_collection");
+        indexed.collectionIndexed<&CollectionRow::values>();
+        for (uint64_t id = 1; id <= rows; ++id) {
+            std::vector<unsigned> values(elements, 0U);
+            std::vector<AggregateCollectionRow::Item> items(elements, {0U, payload});
+            if (id % 20 == 0) {
+                values.back() = 42U;
+                items.back().score = 42U;
+            }
+            indexed.put({id, values, {}});
+            scan.put({id, std::move(values), {}});
+            aggregates.put({id, std::move(items)});
+        }
+        const auto indexedQuery = indexed.query([](const CollectionRow& row) {
+            return std::ranges::any_of(row.values, [](unsigned value) { return value == 42U; });
+        });
+        const auto scanQuery = scan.query([](const CollectionRow& row) {
+            return std::ranges::any_of(row.values, [](unsigned value) { return value == 42U; });
+        });
+        const auto aggregateQuery = aggregates.query([](const AggregateCollectionRow& row) {
+            return std::ranges::any_of(row.items, [](const AggregateCollectionRow::Item& item) { return item.score == 42U; });
+        });
+#if defined(AKKARADB_EXPECT_AOT_REWRITE) && !defined(AKKARADB_QUERY_BASELINE_BENCHMARK)
+        requirePlan("automatic_collection_index", indexedQuery.explain(), "collection_index", "aot_raw", "typed");
+#elif defined(AKKARADB_EXPECT_AOT_REWRITE)
+        requirePlan("automatic_collection_index", indexedQuery.explain(), "table_scan", "aot_raw", "typed");
+#else
+        requirePlan("automatic_collection_index", indexedQuery.explain(), "table_scan", "aot_decoded", "typed");
+#endif
+        std::cerr << indexedQuery.explainAnalyze() << '\n' << aggregateQuery.explainAnalyze() << '\n';
+        measure("automatic_collection_index", rows, samples, rows / 20, false, [&] { return indexedQuery.count(); });
+        measure("automatic_collection_scan", rows, samples, rows / 20, true, [&] { return scanQuery.count(); });
+        measure("aggregate_collection_fields", rows, samples, rows / 20, true, [&] { return aggregateQuery.count(); });
     }
 
     template <typename Run, typename Validate>
@@ -258,6 +322,8 @@ int main(int argc, char** argv) {
         measureIntersection(rows, samples, name);
         measureJoin(rows, samples, name);
         measureCollectionMatches(rows, samples, std::clamp(payload / 4, size_t{3}, size_t{32}));
+        measureAutomaticCollection(std::min<size_t>(rows, 10'000), samples,
+            std::clamp(payload / 4, size_t{3}, size_t{32}), name);
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Row::id>("aot_benchmark");
         table.indexed<&Row::score>();
@@ -437,6 +503,12 @@ int main(int argc, char** argv) {
         const auto top = projected.topK(16, key, std::greater<>{});
         measureStage("full_sort_prefix_16", samples, [&] { return collectPrefix(sorted); }, validateTop);
         measureStage("top_16", samples, [&] { return collectPrefix(top); }, validateTop);
+        const auto scoreKey = [](const Row& row) { return row.score; };
+        const auto decodedTableTop = table.query().topK(16, scoreKey, std::greater<>{}).select(decodedFields);
+        const auto inlineTableTop = table.query().topK(16, [](const Row& row) { return row.score; },
+            std::greater<>{}).select(decodedFields);
+        measureStage("table_top_16_decoded_key", samples, [&] { return decodedTableTop.toVector(); }, validateTop);
+        measureStage("table_top_16_inline_key", samples, [&] { return inlineTableTop.toVector(); }, validateTop);
         const auto groups = projected.groupReduce([](const auto& item) { return item.second / 10; }, size_t{0},
             [](size_t& count, const auto&) { ++count; });
         measureStage("streaming_group_count", samples, [&] { return groups.toVector(); }, [&](const auto& entries) {

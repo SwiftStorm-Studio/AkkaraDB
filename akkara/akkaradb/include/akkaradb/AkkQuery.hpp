@@ -10,6 +10,7 @@
 #pragma once
 
 #include "binpack/TypeAdapter.hpp"
+#include "binpack/detail/MemberPtrTraits.hpp"
 #include "akk/core/buffer/BufferArena.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -177,7 +179,9 @@ namespace akkaradb::query::detail {
         else if constexpr (queryWireWidth<T> != 0 && binpack::detail::supportsPartialFixedDecode<T>) {
             return queryWireWidth<T>;
         }
-        else if constexpr (std::is_same_v<T, std::string>) { return Adapter::minimumEncodedWidth; }
+        else if constexpr (std::is_same_v<T, std::string> && requires { Adapter::minimumEncodedWidth; }) {
+            return Adapter::minimumEncodedWidth;
+        }
         else if constexpr (requires { requires Adapter::hasQueryCountPrefix; }) {
             return queryElementMinimumWidth<typename T::value_type, Depth - 1>() != 0 ? 4 : 0;
         }
@@ -194,8 +198,8 @@ namespace akkaradb::query::detail {
         else { return 0; }
     }
 
-    template <typename T>
-    class BinPackElementRangeView : public std::ranges::view_interface<BinPackElementRangeView<T>> {
+    template <typename T, typename Reader = binpack::TypeAdapter<T>>
+    class BinPackElementRangeView : public std::ranges::view_interface<BinPackElementRangeView<T, Reader>> {
         public:
             class Iterator {
                 public:
@@ -208,7 +212,7 @@ namespace akkaradb::query::detail {
                     [[nodiscard]] const T& operator*() const {
                         if (!value_) {
                             auto next = bytes_;
-                            auto value = binpack::TypeAdapter<T>::read(next);
+                            auto value = Reader::read(next);
                             if (remaining_ == 1 && !next.empty()) {
                                 throw std::runtime_error("AkkaraDB query: trailing BinPack collection bytes");
                             }
@@ -237,7 +241,10 @@ namespace akkaradb::query::detail {
             };
 
             BinPackElementRangeView(std::span<const uint8_t> bytes, size_t count) : bytes_{bytes}, count_{count} {
-                constexpr auto width = queryElementMinimumWidth<T>();
+                constexpr auto width = [] {
+                    if constexpr (requires { Reader::minimumEncodedWidth; }) { return Reader::minimumEncodedWidth; }
+                    else { return queryElementMinimumWidth<T>(); }
+                }();
                 static_assert(width > 0);
                 if (count > bytes.size() / width || (count == 0 && !bytes.empty())) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack collection size");
@@ -249,6 +256,27 @@ namespace akkaradb::query::detail {
         private:
             std::span<const uint8_t> bytes_;
             size_t count_;
+    };
+
+    template <typename Entity>
+    struct EncodedAggregateElement {
+        std::span<const uint8_t> bytes;
+        static constexpr size_t minimumEncodedWidth = 8 + 4 * boost::pfr::tuple_size_v<Entity>;
+
+        [[nodiscard]] static EncodedAggregateElement read(std::span<const uint8_t>& input) {
+            auto header = input;
+            if (binpack::detail::readU32(header) != binpack::detail::aggregateOffsetTableMagic) {
+                throw std::runtime_error("AkkaraDB query: invalid BinPack element aggregate magic");
+            }
+            const auto payload = binpack::detail::readU32(header);
+            if (input.size() < minimumEncodedWidth || payload > input.size() - minimumEncodedWidth) {
+                throw std::runtime_error("AkkaraDB query: invalid BinPack element aggregate size");
+            }
+            const auto size = minimumEncodedWidth + payload;
+            const auto element = input.first(size);
+            input = input.subspan(size);
+            return {element};
+        }
     };
 
     template <typename Entity>
@@ -396,6 +424,17 @@ namespace akkaradb::query::detail {
             mutable std::optional<core::BufferArena> ownedArena_;
     };
 
+    template <typename Entity, typename Callback>
+    [[nodiscard]] bool withAotElement(const EncodedAggregateElement<Entity>& element, Callback&& callback) {
+        const RawRecord<Entity> record{element.bytes};
+        return std::invoke(std::forward<Callback>(callback), record);
+    }
+
+    template <typename Entity, typename Callback>
+    [[nodiscard]] bool withAotElement(const Entity& entity, Callback&& callback) {
+        return std::invoke(std::forward<Callback>(callback), entity);
+    }
+
     template <typename Field>
     struct DecodedFieldOperations {
         [[nodiscard]] std::string_view stringView() const { return field().get(); }
@@ -406,6 +445,7 @@ namespace akkaradb::query::detail {
         [[nodiscard]] decltype(auto) range() const { return field().get(); }
         [[nodiscard]] decltype(auto) stringRange() const { return field().get(); }
         [[nodiscard]] decltype(auto) elementRange() const { return field().get(); }
+        [[nodiscard]] decltype(auto) elementRecordRange() const { return field().get(); }
         [[nodiscard]] auto size() const { return field().get().size(); }
         [[nodiscard]] bool empty() const { return size() == 0; }
         [[nodiscard]] bool has_value() const { return field().get().has_value(); }
@@ -480,6 +520,20 @@ namespace akkaradb::query::detail {
             else { return get(); }
         }
 
+        [[nodiscard]] decltype(auto) elementRecordRange() const {
+            using Container = typename RawRecord<Entity>::template Field<Index>;
+            using Element = typename Container::value_type;
+            if constexpr (requires { requires binpack::TypeAdapter<Element>::hasQueryAggregateElementEncoding; } &&
+                usesQueryOffsets<Element> && queryElementMinimumWidth<Element>() != 0 &&
+                requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
+                auto bytes = row.template fieldBytes<Index>();
+                const auto count = binpack::detail::readU32(bytes);
+                using Slice = EncodedAggregateElement<Element>;
+                return BinPackElementRangeView<Slice, Slice>{bytes, count};
+            }
+            else { return elementRange(); }
+        }
+
         [[nodiscard]] auto size() const {
             using Container = std::remove_cvref_t<decltype(get())>;
             return static_cast<typename Container::size_type>(range().size());
@@ -528,6 +582,7 @@ namespace akkaradb::query::detail {
         [[nodiscard]] decltype(auto) range() const { return leaf().range(); }
         [[nodiscard]] decltype(auto) stringRange() const { return leaf().stringRange(); }
         [[nodiscard]] decltype(auto) elementRange() const { return leaf().elementRange(); }
+        [[nodiscard]] decltype(auto) elementRecordRange() const { return leaf().elementRecordRange(); }
         [[nodiscard]] auto size() const { return leaf().size(); }
         [[nodiscard]] bool empty() const { return leaf().empty(); }
         [[nodiscard]] bool has_value() const { return leaf().has_value(); }
@@ -569,6 +624,20 @@ namespace akkaradb::query::detail {
 
     struct IndexProbe {};
 
+    template <auto LeftField, auto RightField, typename Function>
+    struct AotJoinPredicate { Function evaluate; };
+
+    template <auto LeftField, auto RightField, typename Function>
+    [[nodiscard]] auto makeAotJoinPredicate(Function function) {
+        return AotJoinPredicate<LeftField, RightField, Function>{std::move(function)};
+    }
+
+    template <auto LeftField, auto RightField, typename Predicate>
+    inline constexpr bool hasAotJoinGuard = false;
+
+    template <auto LeftField, auto RightField, typename Function>
+    inline constexpr bool hasAotJoinGuard<LeftField, RightField, AotJoinPredicate<LeftField, RightField, Function>> = true;
+
     template <typename T>
     inline constexpr bool isIndexProbe = std::is_same_v<std::remove_cvref_t<T>, IndexProbe>;
 
@@ -585,6 +654,31 @@ namespace akkaradb::query::detail {
             return IndexBound<Field, std::string>{op, std::string{value}};
         }
         else { return IndexBound<Field, Value>{op, value}; }
+    }
+
+    template <auto Field>
+    using CollectionElement = typename binpack::detail::memberOf<Field>::value_type;
+
+    template <auto ElementMember, typename Element>
+    [[nodiscard]] decltype(auto) indexElement(const Element& element) {
+        if constexpr (ElementMember == nullptr) { return (element); }
+        else { return (element.*ElementMember); }
+    }
+
+    template <auto Field, typename Value, auto ElementMember = nullptr>
+    struct CollectionIndexBound {
+        static constexpr auto collection = Field;
+        static constexpr auto elementMember = ElementMember;
+        IndexOp op;
+        Value value;
+    };
+
+    template <auto Field, auto ElementMember = nullptr, typename Value>
+    [[nodiscard]] auto makeCollectionIndexBound(IndexOp op, const Value& value) {
+        if constexpr (std::is_array_v<Value>) {
+            return CollectionIndexBound<Field, std::string, ElementMember>{op, std::string{value}};
+        }
+        else { return CollectionIndexBound<Field, Value, ElementMember>{op, value}; }
     }
 
     template <typename... Bounds>
@@ -616,7 +710,11 @@ namespace akkaradb::query::detail {
     }
 
     template <typename Entity, typename Function>
-    struct AotSelector { Function evaluate; };
+    struct AotSelector {
+        Function evaluate;
+
+        [[nodiscard]] decltype(auto) operator()(const Entity& entity) const { return std::invoke(evaluate, entity); }
+    };
 
     template <typename Entity, typename Function>
     [[nodiscard]] auto makeAotSelector(Function function) {

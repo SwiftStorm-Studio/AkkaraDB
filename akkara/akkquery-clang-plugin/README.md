@@ -64,11 +64,14 @@ reads each string up to the first match. Typed string callbacks and callbacks
 depending on reference identity, overloads, or multiple observations use the
 regular container field.
 
-Direct `any_of`, `all_of`, `none_of`, and `count_if` can also read one
-aggregate or nested-vector element at a time. This path uses the original
-element type and supports simple inline const-reference observers. Callbacks
-that require container identity or custom projections use the materialized
-field.
+Direct `any_of`, `all_of`, `none_of`, and `count_if` can read just the
+accessed fields of each visited aggregate element. The plugin uses each
+inline typed or eligible generic const-reference callback as a separate
+scope, including quantifiers nested inside another callback. Element
+slices require the adapter's aggregate-offset layout. Unsupported element
+layouts, callbacks that use the original entity or container identity, and
+custom projections retain materialized paths. Nested-vector observers can
+still read one original inner vector at a time.
 
 Nested aggregate members can use the offset table for each level of the
 path. When an intermediate aggregate has a custom adapter, that subtree is
@@ -145,18 +148,24 @@ std::pair{row.id, row.name}; }).limit(10).toVector()` materializes only the
 requested pairs.
 An eligible table `distinct()` selector materializes a row only after its key
 passes duplicate suppression.
+Eligible table `orderBy()`, `thenBy()`, and `topK()` selectors can buffer
+encoded rows and decode the final rows on output. `groupBy()` and
+`groupReduce()` can read grouping keys directly. Reducers and custom
+comparators remain ordinary C++ callables.
 
 ## Join predicates
 
 An inline `left.join(right, [](const Left& lhs, const Right& rhs) { ... })`
 predicate can use native C++ code. For a single return expression that starts
 with a direct equality between same-type integral fields, the plugin selects
-the `joinOn` entry point and preserves the original lambda for residual
-evaluation. Inherited and mutable members are ineligible as extracted join
+the `joinOn` entry point. An eligible typed predicate uses separate raw
+field scopes for both rows and retains the original comparison and
+short-circuit order. The evaluator also works if the index lookup falls
+back to a nested loop. Entity-dependent predicates use decoded rows.
+Inherited and mutable members are ineligible as extracted join
 keys. Inline generic JOIN predicates are validated and evaluated on decoded
-entities. JOIN `where()` and `select()`, ordering or grouping selectors,
-comparators, reducers, and named JOIN predicates execute as ordinary C++
-callables. Without the plugin, `joinOn<&Left::field, &Right::field>(right)`
+entities. JOIN `where()` and `select()` and named JOIN predicates execute
+as ordinary C++ callables. Without the plugin, `joinOn<&Left::field, &Right::field>(right)`
 declares the same index opportunity explicitly. The join uses a shared read
 cut for both tables and any references resolved during evaluation.
 
@@ -170,8 +179,8 @@ available.
 
 ## Automatic indexes
 
-Rewritten predicates can select the primary key, a registered secondary
-index, or a prefix index. Leading integral comparisons, string equality,
+Rewritten predicates can select the primary key or a registered secondary,
+prefix, composite, or collection index. Leading integral comparisons, string equality,
 and `std::string::starts_with` provide bounds. Bounds use owned values or
 stable literal and integral constant expressions. Calls in a bound
 expression stay in the predicate. Signedness-changing comparisons that
@@ -188,6 +197,41 @@ mode, selected bounds, snapshot mode, and available cost estimates.
 `analyzeQueryStatistics()` enables sample-based estimates on one local table
 handle. Planning uses fixed priorities when the relevant statistics are
 unavailable.
+
+For a direct vector field, a leading `std::ranges::any_of` can contribute
+string equality or integral comparison bounds. An inline callback may
+compare against a literal, an integral constant expression, or a compatible
+value capture that can be probed without invoking the callback. Same-type
+`std::ranges::find` compared with `!=` to that field's end iterator and
+same-type `std::ranges::contains` are also eligible when the library provides
+them. Collection bounds narrow candidates only. The original quantifier
+evaluates on each candidate, and subsequent guards cannot skip evaluation
+of the quantifier. `all_of`, `none_of`, and reference captures on the query
+do not provide collection bounds. Range candidates are sorted by primary
+key and deduplicated within the key budget.
+
+Register an aggregate element member with
+`users.collectionIndexed<&User::orders, &Order::price>()`. A leading
+`any_of(user.orders, [](const Order& order) { return order.price >= 100; })`
+can then use that index. Later conditions inside the callback still run on
+the same element during residual evaluation.
+
+```cpp
+users.collectionIndexed<&User::tags>();
+auto matches = users.query([target](const User& user) {
+    return std::ranges::any_of(user.tags, [&target](const auto& tag) {
+        return tag == target;
+    });
+});
+```
+
+The outer lambda owns `target`. The callback borrows that owned value for
+the algorithm invocation. A nested copy of an owning `std::string` can
+allocate on each row and therefore keeps the ordinary evaluation path.
+
+Composite scans can use a leading equality prefix and an integral range or
+string prefix on the first remaining segment. Unconstrained trailing fields
+can be skipped using the index key encoding.
 
 Secondary and prefix access uses a common local snapshot for index and row
 reads. An incomplete index or an unavailable snapshot causes another safe

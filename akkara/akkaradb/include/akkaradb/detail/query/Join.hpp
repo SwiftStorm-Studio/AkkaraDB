@@ -25,19 +25,55 @@ bool visitJoinRows(query::detail::QueryReadContext& snapshot, std::span<const ui
     return true;
 }
 
-enum class QueryJoinKind { inner, leftOuter, semi, anti };
+enum class QueryJoinKind { inner, leftOuter, rightOuter, fullOuter, semi, anti };
+
+struct JoinKeyLess {
+    using is_transparent = void;
+    bool operator()(std::span<const uint8_t> left, std::span<const uint8_t> right) const {
+        return std::ranges::lexicographical_compare(left, right);
+    }
+};
+
+template <typename Row, typename Evaluate>
+static bool withJoinInput(Row& row, Evaluate&& evaluate) {
+    if constexpr (query::detail::usesQueryOffsets<typename Row::EntityType>) {
+        if (!row.decodedIfAvailable()) { return evaluate(row.raw()); }
+    }
+    return evaluate(row.decoded());
+}
+
+template <typename Predicate, typename RightRow>
+static bool evaluateJoin(const Predicate& predicate, QueryRow& left, RightRow& right) {
+    const auto& lhs = left.decoded();
+    const auto& rhs = right.decoded();
+    return !static_cast<bool>(!std::invoke(predicate, lhs, rhs));
+}
+
+template <auto LeftField, auto RightField, typename Function, typename RightRow>
+static bool evaluateJoin(const query::detail::AotJoinPredicate<LeftField, RightField, Function>& predicate,
+    QueryRow& left, RightRow& right) {
+    return withJoinInput(left, [&](const auto& lhs) {
+        return withJoinInput(right, [&](const auto& rhs) {
+            return static_cast<bool>(std::invoke(predicate.evaluate, lhs, rhs));
+        });
+    });
+}
 
 template <QueryJoinKind Kind = QueryJoinKind::inner, auto RightKey, typename Predicate, typename VisitRight>
 [[nodiscard]] auto makeJoin(const PackedTable<RightKey>& right, Predicate&& predicate, VisitRight visitRight,
-    std::optional<std::array<uint8_t, 8>> index = {}) const {
+    std::optional<std::array<uint8_t, 8>> index = {}, size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
     using Right = typename PackedTable<RightKey>::Entity;
     constexpr bool existenceOnly = Kind == QueryJoinKind::semi || Kind == QueryJoinKind::anti;
-    using Value = std::conditional_t<existenceOnly, Entity,
-        std::pair<Entity, std::conditional_t<Kind == QueryJoinKind::leftOuter, std::optional<Right>, Right>>>;
+    constexpr bool keepsUnmatchedLeft = Kind == QueryJoinKind::leftOuter || Kind == QueryJoinKind::fullOuter;
+    constexpr bool keepsUnmatchedRight = Kind == QueryJoinKind::rightOuter || Kind == QueryJoinKind::fullOuter;
+    using LeftValue = std::conditional_t<keepsUnmatchedRight, std::optional<Entity>, Entity>;
+    using RightValue = std::conditional_t<keepsUnmatchedLeft, std::optional<Right>, Right>;
+    using Value = std::conditional_t<existenceOnly, Entity, std::pair<LeftValue, RightValue>>;
     static_assert(query::detail::ownsQueryValue<Value>, "JOIN rows must own their values");
     if (engine_ != right.engine_) { throw std::invalid_argument("AkkaraDB query: both join tables must use the same engine"); }
     auto visit = [this, other = &right, test = keepQueryCallable(std::forward<Predicate>(predicate)),
-        visitRight = std::move(visitRight), index](auto&& yield) {
+        visitRight = std::move(visitRight), index, unmatchedKeyBudget](auto&& yield) {
+        [[maybe_unused]] const size_t budget = unmatchedKeyBudget;
         const auto stamp = index ? other->writers_->idleWriteStamp() : std::nullopt;
         const auto* coverage = stamp ? other->writers_->findQueryIndex(*index) : nullptr;
         const bool wasCovered = coverage && coverage->covered();
@@ -48,36 +84,59 @@ template <QueryJoinKind Kind = QueryJoinKind::inner, auto RightKey, typename Pre
         else if (engine::detail::QueryIndexReader::supportsClusterTransactions(*engine_)) { snapshot->useTransaction(); }
         else { throw engine::TransactionSnapshotUnavailable("AkkaraDB query: consistent join is unavailable"); }
         const query::detail::QueryReadContext::Scope refs{snapshot};
+        [[maybe_unused]] std::conditional_t<keepsUnmatchedRight,
+            std::set<std::vector<uint8_t>, JoinKeyLess>, std::tuple<>> matchedRight;
+        [[maybe_unused]] size_t keyBytes = 0;
         const auto bounds = tableAccess();
-        return visitJoinRows(*snapshot, bounds.start, bounds.end, [&](QueryRow& left) {
+        const bool finished = visitJoinRows(*snapshot, bounds.start, bounds.end, [&](QueryRow& left) {
             [[maybe_unused]] bool matched = false;
             [[maybe_unused]] const bool completed = visitRight(*other, *snapshot, useIndex ? index : std::nullopt, left, [&](auto& candidate) {
-                const auto& lhs = left.decoded();
-                const auto& rhs = candidate.decoded();
-                if (!std::invoke(queryCallable(test), lhs, rhs)) { return true; }
+                if (!evaluateJoin(queryCallable(test), left, candidate)) { return true; }
                 if constexpr (Kind != QueryJoinKind::inner) { matched = true; }
+                if constexpr (keepsUnmatchedRight) {
+                    const auto key = candidate.encodedKey();
+                    const auto at = matchedRight.lower_bound(key);
+                    if (at == matchedRight.end() || !std::ranges::equal(*at, key)) {
+                        constexpr size_t nodeOverhead = sizeof(std::vector<uint8_t>) + 4 * sizeof(void*);
+                        const auto available = budget - keyBytes;
+                        if (available < nodeOverhead || key.size() > available - nodeOverhead) {
+                            throw std::length_error("AkkaraDB query: outer JOIN key budget exceeded");
+                        }
+                        keyBytes += nodeOverhead + key.size();
+                        matchedRight.emplace_hint(at, key.begin(), key.end());
+                    }
+                }
                 if constexpr (existenceOnly) { return false; }
-                else { return yield(Value{lhs, rhs}); }
+                else { return yield(Value{left.decoded(), candidate.decoded()}); }
             });
             if constexpr (existenceOnly) {
                 return matched != (Kind == QueryJoinKind::semi) || yield(left.decoded());
             }
-            else if constexpr (Kind == QueryJoinKind::leftOuter) {
+            else if constexpr (keepsUnmatchedLeft) {
                 return completed && (matched || yield(Value{left.decoded(), std::nullopt}));
             }
             else { return completed; }
         });
+        if constexpr (keepsUnmatchedRight) {
+            if (!finished) { return false; }
+            const auto rightBounds = other->tableAccess();
+            return other->visitJoinRows(*snapshot, rightBounds.start, rightBounds.end, [&](auto& candidate) {
+                return matchedRight.contains(candidate.encodedKey()) || yield(Value{std::nullopt, candidate.decoded()});
+            });
+        }
+        else { return finished; }
     };
     if constexpr (existenceOnly) { return query::detail::makeQueryPipeline<Value>(std::move(visit)); }
     else { return query::detail::JoinQuery<Value, decltype(visit)>{std::move(visit)}; }
 }
 
 template <QueryJoinKind Kind, auto RightKey, typename Predicate>
-[[nodiscard]] auto makeScanJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+[[nodiscard]] auto makeScanJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
+    size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
     return makeJoin<Kind>(right, std::forward<Predicate>(predicate), [](const auto& table, auto& snapshot, const auto&, QueryRow&, auto&& yield) {
         const auto bounds = table.tableAccess();
         return table.visitJoinRows(snapshot, bounds.start, bounds.end, yield);
-    });
+    }, std::nullopt, unmatchedKeyBudget);
 }
 
 public:
@@ -89,6 +148,18 @@ template <auto RightKey, typename Predicate>
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto leftJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     return makeScanJoin<QueryJoinKind::leftOuter>(right, std::forward<Predicate>(predicate));
+}
+
+template <auto RightKey, typename Predicate>
+[[nodiscard]] auto rightJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
+    size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
+    return makeScanJoin<QueryJoinKind::rightOuter>(right, std::forward<Predicate>(predicate), unmatchedKeyBudget);
+}
+
+template <auto RightKey, typename Predicate>
+[[nodiscard]] auto fullJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
+    size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
+    return makeScanJoin<QueryJoinKind::fullOuter>(right, std::forward<Predicate>(predicate), unmatchedKeyBudget);
 }
 
 template <auto RightKey, typename Predicate>
@@ -157,9 +228,17 @@ template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unli
     using Right = typename PackedTable<RightKey>::Entity;
     static_assert(std::is_same_v<binpack::detail::classOf<LeftField>, Entity> &&
         std::is_same_v<binpack::detail::classOf<RightField>, Right>, "Join fields must belong to their tables");
-    auto matches = [test = keepQueryCallable(std::forward<Predicate>(predicate))](const Entity& lhs, const Right& rhs) {
-        return (lhs.*LeftField == rhs.*RightField) && std::invoke(queryCallable(test), lhs, rhs);
-    };
+    auto matches = [&] {
+        if constexpr (query::detail::hasAotJoinGuard<LeftField, RightField, std::remove_cvref_t<Predicate>>) {
+            // The generated callable still begins with this equality.
+            return std::forward<Predicate>(predicate);
+        }
+        else {
+            return [test = keepQueryCallable(std::forward<Predicate>(predicate))](const Entity& lhs, const Right& rhs) {
+                return (lhs.*LeftField == rhs.*RightField) && std::invoke(queryCallable(test), lhs, rhs);
+            };
+        }
+    }();
     constexpr bool indexable = std::is_same_v<LeftValue, RightValue> &&
         ((std::is_integral_v<LeftValue> && sizeof(LeftValue) <= 8) || std::is_same_v<LeftValue, std::string>);
     if constexpr (indexable && std::is_same_v<decltype(RightField), decltype(RightKey)>) {

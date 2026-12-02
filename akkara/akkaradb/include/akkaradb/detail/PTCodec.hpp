@@ -38,9 +38,14 @@ static void encodeIndexFieldValue(const Field& value, Out& out) {
     else { binpack::BinPack::encodeInto(value, out); }
 }
 
-template <auto FieldPtr>
+template <auto FieldPtr, auto ElementMember = nullptr>
 [[nodiscard]] static std::string collectionIndexName() {
-    return "collection-index:" + std::string(binpack::detail::memberName<FieldPtr>());
+    auto name = "collection-index:" + std::string(binpack::detail::memberName<FieldPtr>());
+    if constexpr (ElementMember != nullptr) {
+        name += '.';
+        name += binpack::detail::memberName<ElementMember>();
+    }
+    return name;
 }
 
 template <typename Visit>

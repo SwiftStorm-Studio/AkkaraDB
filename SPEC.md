@@ -4619,13 +4619,15 @@ For count-prefixed string vectors, selected standard algorithms can consume
 a forward range of borrowed string slices. This path requires a generic
 const-reference callback with one supported string observation. It validates
 each visited string's length and payload bounds and preserves short-circuit
-evaluation. Direct quantifiers with simple const-reference observers can
-consume vectors of supported aggregates and nested vectors one element at
-a time. These readers materialize the current element using its original
-adapter and type. The reference is usable while evaluating that element.
+evaluation. Direct quantifiers with eligible inline const-reference callbacks
+can use checked aggregate element slices. Each callback has an independent
+entity scope and reads fields through the element's offset table. Nested
+quantifiers over collection fields can repeat this process. Element slices
+and raw field caches live only for the callback invocation. A simple observer
+of a nested vector can still materialize one original element at a time.
 Custom adapters without the declared layout guarantees and callbacks that
-need the original container use the materialized field. A nested aggregate
-without the built-in offset layout materializes that subtree.
+need the original container use the existing materialized paths. A nested
+aggregate without the built-in offset layout materializes that subtree.
 Inline predicates are validated through their resolved calls and callbacks.
 The validator checks standard-library element types and policies, verifies
 visible helper bodies, and reports unverified operations at their source
@@ -4693,22 +4695,50 @@ at the same read cut. Automatic secondary selection currently requires a
 standalone engine with global sequence allocation.
 
 `indexed<&Row::country, &Row::score>()` registers a composite index using
-lexicographically ordered segments for integral and string fields. The
-planner can apply bounds from one rewritten predicate when each leading
-segment has equality and the final segment has equality or uses a fixed-width
-integral encoding. The trailing integral segment may use a bounded range.
-Range results retain primary-key order through the key buffer. An incomplete
-index or an over-budget range falls back to another safe access path.
+lexicographically ordered segments for integral and string fields. From one
+rewritten predicate, the planner can use an arbitrary leading equality
+prefix, followed by integral bounds or a string prefix on the next segment.
+Trailing unconstrained segments are allowed. The reader locates the primary
+key using fixed widths and checked escaped-string terminators. Range results
+retain primary-key order through the key buffer. An incomplete index removes
+that access path. An over-budget range falls back to a scan at the same read
+cut.
 
 `collectionIndexed<&Row::tags>()` indexes distinct values in a standard
 vector of integral or string elements. `queryElement<&Row::tags>(value)`
 searches for one element with equality and returns each matching row once.
+`collectionIndexed<&Row::orders, &Order::price>()` indexes one direct
+integral or string member per aggregate element. Use
+`queryElement<&Row::orders, &Order::price>(value)` for explicit equality,
+or an inline `any_of` whose leading comparison reads that member. Multiple
+conditions on one element are verified together by the original callback.
+The nested index uses the same atomic maintenance and coverage checks as
+the scalar collection index.
+An inline typed query predicate can automatically select a registered
+collection index for a leading direct `std::ranges::any_of` with a verified
+element comparison, a same-type `std::ranges::contains`, or a same-type
+`std::ranges::find` compared for inequality with the end of the same field.
+Integral comparisons must preserve element ordering after promotions, and
+the bound must fit the stored element type. A leading comparison within an
+`any_of` callback can narrow candidates while the full callback checks all
+remaining conditions on that element. Separate quantifiers retain their
+independent element semantics. Range scans buffer, sort, and deduplicate
+candidate primary keys under the existing key budget. Automatic access
+always evaluates the original predicate on candidates and uses the same
+standalone snapshot and coverage checks as secondary access. Named
+callables, reference captures on the query, and unsupported quantifiers
+retain their existing evaluation paths.
+With complete key samples, collection range costing estimates matching index
+entries and distinct primary candidates separately. Incomplete samples cap
+the candidate estimate by the sampled table cardinality.
 Without current index coverage it evaluates membership on the loaded rows.
-For this query's `primaryKeys()`, a certificate checks both missing and
-extra entries. On the certified snapshot, keys can be emitted from index
-entries, including offset and limit, without opening primary rows. A further
-`where()` requires normal row evaluation. Other projections and aggregates
-continue to consume primary rows.
+Explicit `queryElement(...)` can answer `primaryKeys()`, `count()`, and
+`any()` from index entries under a certificate that checks both missing and
+extra entries. This preserves offset and limit. A single elidable predicate
+on a built-in integral primary key can also use a key-only primary scan for
+these terminals on a supported standalone engine. A further `where()`
+requires normal row evaluation. `explain()` reports covering eligibility as
+`covering_terminals`; `explainAnalyze()` profiles the row-producing path.
 
 For table handles eligible for grouped standalone mutations, inserts use
 the existing atomic group. Updates, primary-key moves, and deletes commit
@@ -4745,6 +4775,13 @@ comparator calls for a given input. Comparators must define a strict weak
 ordering. `groupBy()` emits groups in first-seen key order and preserves
 each group's row order. `groupReduce()` retains one accumulator per group.
 Ordering, grouping, and distinct support row or key count budgets.
+Rewritten table `orderBy()`, `thenBy()`, and `topK()` can read keys
+directly from BinPack. The sorter stores owned encoded bytes for retained
+rows that have yet to be decoded and materializes those rows on output
+within the source query's reference context. A selector requiring the
+entity loads it in source order, and subsequent keys reuse that entity.
+Eligible table grouping selectors also read raw keys. Group rows and native
+reducers still receive entities, loaded after the group's budget check.
 
 Projection outputs, buffered rows, stored sort/group/distinct keys, and
 aggregation states must own their data. The type check follows standard
@@ -4779,6 +4816,15 @@ Similarly, `semiJoin()` emits each left row with any right match, and
 right input at the first match, preserve left primary-key order, and return
 a single-entity pipeline.
 
+`rightJoin()` emits matched pairs and then unmatched right rows.
+`fullJoin()` also emits unmatched left rows in left primary-key order.
+The right-join result holds `std::optional<Left>` and `Right`; the full-join
+result holds two optionals. Inner matches are left-major with right
+primary-key order within each left row. The unmatched right tail follows
+right primary-key order and uses the same query read cut. These two
+nested-loop joins accept a third argument for the matched-right-key byte
+budget, with an 8 MiB default. Exceeding it throws `std::length_error`.
+
 `joinOn<&Left::field, &Right::field>(right)` declares an equality join.
 It can accept an additional residual predicate. Equal-type integral or string
 keys use a right primary-key lookup or a registered, covered secondary index.
@@ -4788,6 +4834,12 @@ lambda cannot prove a leading equality, the join scans the right table.
 The plugin can extract a leading same-type integral equality from an inline
 join lambda. Conditions before the first extractable equality retain their
 original evaluation order.
+For an eligible typed indexed JOIN lambda, the predicate evaluates through
+independent raw field scopes for both inputs, including eligible nested
+collection quantifiers. This works with the right index lookup and its
+nested-loop fallback. Whole-entity and reference-sensitive uses keep the
+decoded predicate path. Matching pairs still materialize owned rows before
+downstream operations.
 
 Standalone joins use a shared `GLOBAL_ATOMIC` read snapshot. Supported
 cluster engines acquire read-only 2PC reservations for ranges and points as the

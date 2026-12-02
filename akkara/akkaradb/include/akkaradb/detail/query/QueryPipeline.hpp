@@ -30,7 +30,7 @@ namespace akkaradb::query::detail {
     inline constexpr size_t unlimitedQueryRows = std::numeric_limits<size_t>::max();
 
     template <typename Value, typename Visit> class QueryPipeline;
-    template <typename Source, typename Value, typename Terms> class OrderedQuery;
+    template <typename Source, typename Value, typename Terms, typename RowAccess = void> class OrderedQuery;
 
     template <typename Value, typename Visit>
     [[nodiscard]] auto makeQueryPipeline(Visit visit) { return QueryPipeline<Value, Visit>{std::move(visit)}; }
@@ -45,6 +45,33 @@ namespace akkaradb::query::detail {
                 if (seen.size() > maxKeys) { throw std::length_error("AkkaraDB query: distinct key budget exceeded"); }
                 return yield(std::invoke(readValue));
             });
+        });
+    }
+
+    template <typename Key, typename State, typename Scan, typename Reducer, typename Compare>
+    [[nodiscard]] auto makeGroupReduceQuery(Scan scan, State initial, Reducer reducer, Compare compare, size_t maxGroups) {
+        static_assert(ownsQueryValue<State>, "Query aggregation state must own its values");
+        static_assert(ownsQueryValue<Key>, "Group keys must own their returned values");
+        return makeQueryPipeline<std::pair<Key, State>>([scan = std::move(scan), initial = std::move(initial),
+            reducer = std::move(reducer), compare = std::move(compare), maxGroups](auto&& yield) {
+            std::map<Key, size_t, Compare> positions(compare);
+            std::vector<std::pair<Key, State>> groups;
+            std::shared_ptr<QueryReadContext> readContext;
+            scan([&](Key current, auto&& readValue) {
+                if (!readContext) { readContext = QueryReadContext::Scope::retain(); }
+                const auto [position, inserted] = positions.try_emplace(current, groups.size());
+                if (inserted) {
+                    if (groups.size() == maxGroups) { throw std::length_error("AkkaraDB query: group budget exceeded"); }
+                    groups.emplace_back(std::move(current), initial);
+                }
+                std::invoke(reducer, groups[position->second].second, std::invoke(readValue));
+                return true;
+            });
+            const QueryReadContext::Scope refs{readContext};
+            for (auto& group : groups) {
+                if (!yield(std::move(group))) { return false; }
+            }
+            return true;
         });
     }
 
@@ -187,32 +214,12 @@ namespace akkaradb::query::detail {
             template <typename Key, typename State, typename Reducer, typename Compare = std::less<>>
             [[nodiscard]] auto groupReduce(Key key, State initial, Reducer reducer,
                 Compare compare = {}, size_t maxGroups = unlimitedQueryRows) const {
-                static_assert(ownsQueryValue<State>, "Query aggregation state must own its values");
                 using K = std::remove_cvref_t<std::invoke_result_t<const Key&, const Value&>>;
-                static_assert(ownsQueryValue<K>, "Group keys must own their returned values");
-                return makeQueryPipeline<std::pair<K, State>>(
-                    [input = self(), key = std::move(key), initial = std::move(initial), reducer = std::move(reducer),
-                        compare = std::move(compare), maxGroups](auto&& yield) {
-                        std::map<K, size_t, Compare> positions(compare);
-                        std::vector<std::pair<K, State>> groups;
-                        std::shared_ptr<QueryReadContext> readContext;
-                        input.visitWhile([&](const Value& value) {
-                            if (!readContext) { readContext = QueryReadContext::Scope::retain(); }
-                            K current(std::invoke(key, value));
-                            const auto [position, inserted] = positions.try_emplace(current, groups.size());
-                            if (inserted) {
-                                if (groups.size() == maxGroups) { throw std::length_error("AkkaraDB query: group budget exceeded"); }
-                                groups.emplace_back(std::move(current), initial);
-                            }
-                            std::invoke(reducer, groups[position->second].second, value);
-                            return true;
-                        });
-                        const QueryReadContext::Scope refs{readContext};
-                        for (auto& group : groups) {
-                            if (!yield(std::move(group))) { return false; }
-                        }
-                        return true;
+                return makeGroupReduceQuery<K>([input = self(), key = std::move(key)](auto&& emit) {
+                    input.visitWhile([&](const Value& value) {
+                        return emit(K(std::invoke(key, value)), [&]() -> const Value& { return value; });
                     });
+                }, std::move(initial), std::move(reducer), std::move(compare), maxGroups);
             }
 
             template <typename Key, typename Compare = std::less<>>
@@ -318,8 +325,18 @@ namespace akkaradb::query::detail {
             size_t limit_;
     };
 
-    template <typename Source, typename Value, typename Terms>
-    class OrderedQuery : public QueryPipelineOperations<OrderedQuery<Source, Value, Terms>, Value> {
+    template <typename Source, typename Value, typename Terms, typename RowAccess>
+    class OrderedQuery : public QueryPipelineOperations<OrderedQuery<Source, Value, Terms, RowAccess>, Value> {
+        struct DecodedRows {
+            using Input = Value;
+            using Stored = Value;
+            static void visit(const Source& source, auto&& yield) { source.visitWhile(yield); }
+            static decltype(auto) key(const auto& selector, const Value& value) { return std::invoke(selector, value); }
+            static decltype(auto) store(auto&& value) { return std::forward<decltype(value)>(value); }
+            static bool emit(const Source&, auto&& yield, Value& value) { return yield(std::move(value)); }
+        };
+        using Access = std::conditional_t<std::is_void_v<RowAccess>, DecodedRows, RowAccess>;
+
         public:
             OrderedQuery(Source source, Terms terms, size_t offset = 0, size_t limit = unlimitedQueryRows,
                 size_t budget = unlimitedQueryRows)
@@ -328,7 +345,7 @@ namespace akkaradb::query::detail {
             template <typename Key, typename Compare = std::less<>>
             [[nodiscard]] auto thenBy(Key key, Compare compare = {}) const {
                 auto terms = std::tuple_cat(terms_, std::make_tuple(std::pair{std::move(key), std::move(compare)}));
-                return OrderedQuery<Source, Value, decltype(terms)>{source_, std::move(terms), offset_, limit_, budget_};
+                return OrderedQuery<Source, Value, decltype(terms), RowAccess>{source_, std::move(terms), offset_, limit_, budget_};
             }
 
             [[nodiscard]] OrderedQuery limit(size_t count) const {
@@ -351,17 +368,17 @@ namespace akkaradb::query::detail {
             bool visitWhile(Yield&& yield, size_t goal = unlimitedQueryRows) const {
                 const auto limit = std::min(limit_, goal);
                 if (limit == 0) { return true; }
-                const auto keysOf = [&](const Value& value) {
+                const auto keysOf = [&](auto& value) {
                     return std::apply([&](const auto&... term) {
-                        static_assert((ownsQueryValue<std::remove_cvref_t<decltype(std::invoke(term.first, value))>> && ...),
+                        static_assert((ownsQueryValue<std::remove_cvref_t<decltype(Access::key(term.first, value))>> && ...),
                             "Ordering keys must own their returned values");
-                        return std::tuple<std::remove_cvref_t<decltype(std::invoke(term.first, value))>...>{
-                            std::invoke(term.first, value)...};
+                        return std::tuple<std::remove_cvref_t<decltype(Access::key(term.first, value))>...>{
+                            Access::key(term.first, value)...};
                     }, terms_);
                 };
-                using Keys = decltype(keysOf(std::declval<const Value&>()));
+                using Keys = decltype(keysOf(std::declval<typename Access::Input&>()));
                 static_assert(ownsQueryValue<Value>, "Ordering rows must own their values");
-                struct Row { Value value; Keys keys; size_t position; };
+                struct Row { typename Access::Stored value; Keys keys; size_t position; };
                 // Reorder slot indices so sorting never assigns a persisted field.
                 std::vector<std::optional<Row>> rows;
                 std::vector<size_t> order;
@@ -378,18 +395,18 @@ namespace akkaradb::query::detail {
                     offset_ + std::min(limit, unlimitedQueryRows - offset_) : unlimitedQueryRows;
                 size_t position = 0;
                 std::shared_ptr<QueryReadContext> readContext;
-                source_.visitWhile([&](auto&& value) {
+                Access::visit(source_, [&](auto&& value) {
                     if (!readContext) { readContext = QueryReadContext::Scope::retain(); }
                     auto keys = keysOf(value);
                     if (rows.size() < keep) {
                         if (rows.size() == budget_) { throw std::length_error("AkkaraDB query: ordering row budget exceeded"); }
                         order.push_back(rows.size());
-                        rows.emplace_back(std::in_place, std::forward<decltype(value)>(value), std::move(keys), position);
+                        rows.emplace_back(std::in_place, Access::store(std::forward<decltype(value)>(value)), std::move(keys), position);
                         if (keep != unlimitedQueryRows) { std::push_heap(order.begin(), order.end(), before); }
                     }
                     else if (compareKeys(keys, rows[order.front()]->keys, false)) {
                         std::pop_heap(order.begin(), order.end(), before);
-                        rows[order.back()].emplace(std::forward<decltype(value)>(value), std::move(keys), position);
+                        rows[order.back()].emplace(Access::store(std::forward<decltype(value)>(value)), std::move(keys), position);
                         std::push_heap(order.begin(), order.end(), before);
                     }
                     ++position;
@@ -401,7 +418,7 @@ namespace akkaradb::query::detail {
                 const auto first = std::min(offset_, order.size());
                 const auto end = first + std::min(limit, order.size() - first);
                 for (size_t index = first; index < end; ++index) {
-                    if (!yield(std::move(rows[order[index]]->value))) { return false; }
+                    if (!Access::emit(source_, yield, rows[order[index]]->value)) { return false; }
                 }
                 return true;
             }

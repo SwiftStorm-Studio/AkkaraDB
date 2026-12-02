@@ -22,7 +22,7 @@ struct PrefixIndexDef {
     std::string fieldName;
     void (*encodeField)(const Entity&, ArenaByteBuffer&);
     std::vector<std::string> compositeFields{};
-    size_t trailingCompositeWidth = 0;
+    std::vector<size_t> compositeWidths{};
 };
 
 struct RefFieldDef {
