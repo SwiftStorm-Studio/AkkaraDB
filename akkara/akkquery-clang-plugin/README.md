@@ -130,8 +130,11 @@ atomic operations, I/O, `const_cast`, and unverified calls, conversions,
 and destructors. Supported standard-library calls also require known
 element operations, allocators, comparators, and callbacks. Standard
 operations that can implicitly compare enum values or sum them via
-`std::accumulate` or `std::reduce` are rejected. An explicit operation in a
-checked callback lets the plugin verify the resolved operator. Standard-library algorithms and
+`std::accumulate` or `std::reduce` are rejected. This includes `at()` and
+element-taking constructors on associative containers when the key contains
+an enum. Sequence positions use integer indices, and associative lookup
+compares only keys. An explicit operation in a checked callback lets the
+plugin verify the resolved operator. Standard-library algorithms and
 views are available when the configured library supplies them. Generic lambda
 validation examines instantiated bodies. Named predicates passed directly
 to `query()` or `where()` execute as ordinary decoded C++ predicates.

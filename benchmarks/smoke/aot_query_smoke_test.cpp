@@ -1066,6 +1066,95 @@ namespace {
         AKK_TEST_CHECK(max.count() == 1 && max.first()->id == 3);
     }
 
+    constexpr uint64_t lastExactlyRepresentableConsecutiveInteger = uint64_t{1} << 53;
+
+    bool passesParityResidual(uint64_t id, uint64_t wide, uint8_t byte, double real, const std::optional<int>& level) {
+        if (wide <= lastExactlyRepresentableConsecutiveInteger || byte + 1 != 256 ||
+            !(std::signbit(real) || std::isnan(real) || std::isinf(real))) { return false; }
+        if (!level.has_value()) { throw id; }
+        return ScoreFloor{4} <= scoreOverload(level.value());
+    }
+
+    void checkEvaluationPathParity() {
+        struct Row { uint64_t id; unsigned bucket; uint64_t wide; uint8_t byte; double real; std::optional<int> level; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto indexed = db->table<&Row::id>("query_path_parity_indexed");
+        auto scan = db->table<&Row::id>("query_path_parity_scan");
+        indexed.indexed<&Row::bucket>();
+        constexpr auto boundary = lastExactlyRepresentableConsecutiveInteger;
+        const std::array records{
+            Row{1, 3, boundary + 1, 255, -0.0, {}},
+            Row{2, 7, boundary + 1, 255, -0.0, 4},
+            Row{3, 7, boundary, 255, -0.0, {}},
+            Row{4, 7, UINT64_MAX, 255, std::numeric_limits<double>::quiet_NaN(), 8},
+            Row{5, 7, boundary + 1, 255, std::numeric_limits<double>::infinity(), {}},
+            Row{6, 7, boundary + 1, 255, 0.0, {}},
+        };
+        for (const auto& row : records) {
+            indexed.put(row);
+            scan.put(row);
+        }
+
+        const auto reference = [](const Row& row) {
+            return row.bucket == 7U && passesParityResidual(row.id, row.wide, row.byte, row.real, row.level);
+        };
+        const auto query = [](decltype(indexed)& table, unsigned bucket) {
+            return table.query([bucket](const Row& row) {
+                return row.bucket == bucket && passesParityResidual(row.id, row.wide, row.byte, row.real, row.level);
+            });
+        };
+        const auto decoded = scan.query(reference);
+        const auto raw = query(scan, 7U);
+        const auto byIndex = query(indexed, 7U);
+        AKK_TEST_CHECK(decoded.explain().find("predicate=aot_decoded") != std::string::npos);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(raw.explain().starts_with("access=table_scan\npredicate=aot_raw"));
+        AKK_TEST_CHECK(byIndex.explain().starts_with("access=secondary_index\npredicate=aot_raw"));
+#endif
+
+        std::vector<uint64_t> expected;
+        for (const auto& row : records) {
+            if (reference(row)) { expected.push_back(row.id); }
+            if (expected.size() == 2) { break; }
+        }
+        AKK_TEST_CHECK((expected == std::vector<uint64_t>{2, 4}));
+        const auto check = [&](const auto& view) {
+            AKK_TEST_CHECK(view.limit(2).primaryKeys().toVector() == expected);
+            AKK_TEST_CHECK((view.offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{4}));
+        };
+        check(decoded);
+        check(raw);
+        check(byIndex);
+        check(byIndex.erase());
+
+        const auto firstFailure = [](auto&& run) -> std::optional<uint64_t> {
+            try { run(); }
+            catch (uint64_t id) { return id; }
+            return std::nullopt;
+        };
+        const auto expectedFailure = firstFailure([&] { for (const auto& row : records) { (void)reference(row); } });
+        AKK_TEST_CHECK(expectedFailure == 5);
+        AKK_TEST_CHECK(firstFailure([&] { (void)decoded.count(); }) == expectedFailure);
+        AKK_TEST_CHECK(firstFailure([&] { (void)raw.count(); }) == expectedFailure);
+        AKK_TEST_CHECK(firstFailure([&] { (void)byIndex.count(); }) == expectedFailure);
+        AKK_TEST_CHECK(firstFailure([&] { (void)byIndex.erase().count(); }) == expectedFailure);
+
+        const auto lateGuard = indexed.query([](const Row& row) {
+            return passesParityResidual(row.id, row.wide, row.byte, row.real, row.level);
+        }).where([](const Row& row) { return row.bucket == 7U; });
+        AKK_TEST_CHECK(lateGuard.explain().starts_with("access=table_scan"));
+        AKK_TEST_CHECK(firstFailure([&] { (void)lateGuard.count(); }) == 1);
+
+        unsigned selectedBucket = 3;
+        const auto live = indexed.query([&selectedBucket](const Row& row) {
+            return row.bucket == selectedBucket && row.wide > (uint64_t{1} << 53);
+        });
+        AKK_TEST_CHECK(live.explain().starts_with("access=table_scan"));
+        AKK_TEST_CHECK((live.primaryKeys().toVector() == std::vector<uint64_t>{1}));
+        selectedBucket = 7;
+        AKK_TEST_CHECK((live.primaryKeys().toVector() == std::vector<uint64_t>{2, 4, 5, 6}));
+    }
+
     void checkPartialOperations() {
         auto bytes = akkaradb::binpack::BinPack::encode(LibraryRecord{
             1, std::string{"a\0b", 3}, {7, 8, 9}, 2, 0., {1}
@@ -2192,6 +2281,7 @@ int main() {
     checkDifferential();
     checkNumericSemantics();
     checkPredicateEffects();
+    checkEvaluationPathParity();
     checkPartialOperations();
     checkCustomContainerAdapters();
     checkStageTwoEvaluation();

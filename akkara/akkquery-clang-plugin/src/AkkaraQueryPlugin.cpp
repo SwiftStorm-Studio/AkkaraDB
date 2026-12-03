@@ -785,6 +785,14 @@ namespace akkara::query_plugin {
                     return std::ranges::any_of(spec->getTemplateArgs().asArray(), [&](const auto& argument) { return check(check, argument); });
                 }
 
+                [[nodiscard]] static bool hasAssociativeEnumKey(clang::QualType type) {
+                    const auto* record = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+                        type.getNonReferenceType()->getAsCXXRecordDecl());
+                    return record != nullptr && isStandardRecord(record) &&
+                        oneOf(record->getName(), {"map", "unordered_map", "set", "unordered_set"}) &&
+                        containsEnum(record->getTemplateArgs().get(0).getAsType());
+                }
+
                 [[nodiscard]] static bool usesImplicitComparison(const clang::CallExpr& call) {
                     auto name = call.getDirectCallee()->getNameAsString();
                     if (const auto* op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(&call);
@@ -817,6 +825,9 @@ namespace akkara::query_plugin {
                         if (receiver != nullptr && !(op != nullptr && isRangeOperation(op)) && !trustedLibraryArgument(receiver)) {
                             return fail(call.getExprLoc(), "standard-library receiver has unverified element types or policies");
                         }
+                        if (receiver != nullptr && callee->getNameAsString() == "at" && hasAssociativeEnumKey(receiver->getType())) {
+                            return fail(call.getExprLoc(), "implicit standard comparison of enum keys cannot be verified");
+                        }
                         const auto slice = op ? queryViewStep(op) : std::nullopt;
                         for (size_t index = 0; index < args.size(); ++index) {
                             const auto* arg = args[index];
@@ -843,7 +854,10 @@ namespace akkara::query_plugin {
                         const auto* type = callee->getType()->getAs<clang::FunctionProtoType>();
                         effects.mayThrow |= type == nullptr || !type->isNothrow();
                         // Math calls can depend on the floating-point environment and update errno or FP flags.
-                        effects.observesExternalState |= callee->getReturnType()->isRealFloatingType();
+                        effects.observesExternalState |= callee->getReturnType().getNonReferenceType()->isRealFloatingType() ||
+                            std::ranges::any_of(args, [](const auto* arg) {
+                                return arg->getType()->isRealFloatingType();
+                            });
                     }
                     else if (isRefObserver(method) || isRefField(callee)) {
                         effects.mayThrow = true;
@@ -866,6 +880,18 @@ namespace akkara::query_plugin {
                     if (expr->getType().isVolatileQualified()) { return fail(where, "volatile access is unsupported"); }
                     if (llvm::isa<clang::CXXNoexceptExpr, clang::UnaryExprOrTypeTraitExpr>(expr)) { return true; }
                     if (llvm::isa<clang::CXXConstCastExpr>(expr)) { return fail(where, "const_cast is unsupported"); }
+                    if (const auto* cast = llvm::dyn_cast<clang::CXXDynamicCastExpr>(expr)) {
+                        effects.mayThrow |= cast->getTypeAsWritten()->isReferenceType();
+                    }
+                    if (const auto* cast = llvm::dyn_cast<clang::CastExpr>(expr)) {
+                        switch (cast->getCastKind()) {
+                            case clang::CK_FloatingCast: case clang::CK_FloatingToIntegral:
+                            case clang::CK_IntegralToFloating: case clang::CK_FloatingToBoolean:
+                                effects.observesExternalState = true;
+                                break;
+                            default: break;
+                        }
+                    }
                     if (llvm::isa<clang::AtomicExpr>(expr)) { return fail(where, "atomic operation is unsupported"); }
                     if (const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(expr)) { return validateLambda(*lambda, effects, true); }
                     if (const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
@@ -906,6 +932,9 @@ namespace akkara::query_plugin {
                         return fail(where, "expression may modify state or cannot be verified");
                     }
                     if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) {
+                        if (!ctor->getConstructor()->isDefaultConstructor() && hasAssociativeEnumKey(ctor->getType())) {
+                            return fail(where, "implicit standard comparison of enum keys cannot be verified in container construction");
+                        }
                         if (!ctor->getConstructor()->isTrivial() &&
                             !std::all_of(ctor->arg_begin(), ctor->arg_end(), trustedLibraryArgument)) {
                             return fail(where, "standard-library constructor has unverified arguments");

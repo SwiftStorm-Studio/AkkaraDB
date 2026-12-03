@@ -22,6 +22,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace akkaradb {
@@ -260,6 +261,10 @@ struct NestedContractRow {
 };
 enum class ObservedEnum { a, b };
 inline bool operator==(ObservedEnum, ObservedEnum) { ++globalState; return true; }
+inline bool operator<(ObservedEnum lhs, ObservedEnum rhs) {
+    ++globalState;
+    return static_cast<int>(lhs) < static_cast<int>(rhs);
+}
 inline ObservedEnum operator+(ObservedEnum lhs, ObservedEnum) { ++globalState; return lhs; }
 struct EnumRow { std::vector<ObservedEnum> values; };
 struct JoinBase { int id; };
@@ -675,5 +680,39 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
         return std::ranges::all_of(row.items | std::views::take(2), [](const ArrayItem& item) { return item.score > 0; }) &&
             std::ranges::any_of(std::views::drop(row.tags, 1), [](const auto& tag) { return tag.starts_with("ok"); });
     });
+#elif CONTRACT_CASE == 81
+    const std::map<ObservedEnum, int> values{{ObservedEnum::a, 1}};
+    table.query([&values](const ContractRow& row) { return values.at(ObservedEnum::a) == row.id; });
+#elif CONTRACT_CASE == 82
+    const std::vector<std::pair<ObservedEnum, int>> items{{ObservedEnum::a, 1}, {ObservedEnum::b, 2}};
+    table.query([&items](const ContractRow& row) {
+        const std::map<ObservedEnum, int> values{items.begin(), items.end()};
+        return values.size() == static_cast<unsigned>(row.id);
+    });
+#elif CONTRACT_CASE == 83
+    const std::vector<ObservedEnum> values{ObservedEnum::a};
+    const std::map<int, ObservedEnum> mapped{{0, ObservedEnum::a}};
+    table.query([&values](const ContractRow& row) {
+        return static_cast<int>(values.at(0)) == row.id;
+    });
+    table.query([&mapped](const ContractRow& row) {
+        return static_cast<int>(mapped.at(0)) == row.id;
+    });
+#elif CONTRACT_CASE == 84
+    const std::unordered_map<ObservedEnum, int> values{{ObservedEnum::a, 1}};
+    table.query([&values](const ContractRow& row) { return values.at(ObservedEnum::a) == row.id; });
+#elif CONTRACT_CASE == 85
+    struct Base { virtual ~Base() = default; };
+    struct Derived : Base { int id = 1; };
+    const Derived object;
+    const Base* base = &object;
+    table.query([base](const ContractRow& row) {
+        return row.id == 1 && dynamic_cast<const Derived&>(*base).id == row.id;
+    });
+#elif CONTRACT_CASE == 86
+    struct FloatingRow { double value; };
+    const akkaradb::PackedTable<FloatingRow> floats;
+    floats.query([](const FloatingRow& row) { return std::isnan(row.value); });
+    floats.query([](const FloatingRow& row) { return static_cast<bool>(row.value); });
 #endif
 }
