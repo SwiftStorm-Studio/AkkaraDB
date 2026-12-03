@@ -1,3 +1,12 @@
+/*
+ * AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
+ * Copyright (C) 2026 Swift Storm Studio
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
 // Included inside AkkEngine::Impl: cluster read authority, snapshots and cursors.
 enum class QueryAction : uint8_t { SCAN, COUNT, HISTORY, GET_AT, NEXT, CLOSE, PIN, KEEP_ALIVE,
     SNAPSHOT_SCAN, SNAPSHOT_COUNT, VALIDATE, ACTIVATE, STRIPE_REVISIONS };

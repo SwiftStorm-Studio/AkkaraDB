@@ -1,3 +1,12 @@
+/*
+ * AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
+ * Copyright (C) 2026 Swift Storm Studio
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
 akkaradb::engine::AkkEngineOptions retainedHistorySnapshotOptions(const std::filesystem::path& dir, uint64_t id) {
     const ClusterConfig config{{node(1, 28601, 28611), node(2, 28602, 28612), node(3, 28603, 28613)},
         ReplicationMode::MIRROR, {}, {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 2000}, {}, {}, 0, testClusterId(9567)};

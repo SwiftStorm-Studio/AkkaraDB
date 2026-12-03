@@ -1,3 +1,10 @@
+# AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
+# Copyright (C) 2026 Swift Storm Studio
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
 cmake_minimum_required(VERSION 4.1)
 
 set(AKKARADB_VERSION_PROPERTIES_FILE "${CMAKE_CURRENT_SOURCE_DIR}/version.properties" CACHE FILEPATH "AkkaraDB root version properties file")

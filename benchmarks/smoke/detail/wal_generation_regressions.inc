@@ -1,5 +1,11 @@
-/* AkkaraDB - Copyright (C) 2026 Swift Storm Studio
- * SPDX-License-Identifier: MPL-2.0 */
+/*
+ * AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
+ * Copyright (C) 2026 Swift Storm Studio
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
 
 wal::WalOptions generationOptions(uint16_t count, wal::WalExecutionMode execution = wal::WalExecutionMode::INLINE) {
     wal::WalOptions options;
