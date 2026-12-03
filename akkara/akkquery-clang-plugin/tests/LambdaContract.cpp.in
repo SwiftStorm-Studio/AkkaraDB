@@ -69,6 +69,11 @@ namespace akkaradb {
             auto size() const { return get().size(); }
             bool empty() const { return get().empty(); }
             bool has_value() const { return get().has_value(); }
+            template <size_t Part> auto component() const { return std::get<Part>(get()); }
+            template <bool Checked> auto optionalValue() const {
+                if constexpr (Checked) { return get().value(); }
+                else { return *get(); }
+            }
         };
 
         template <unsigned Index, unsigned... Rest, typename Row, typename Getter>
@@ -256,6 +261,11 @@ struct JoinStringTraits : std::char_traits<char> {};
 using JoinCustomString = std::basic_string<char, JoinStringTraits>;
 bool operator==(const JoinCustomString&, const JoinCustomString&) { return true; }
 struct JoinCustomStringRow { JoinCustomString key; };
+struct StringComparisonRow { int id; std::string first; std::string second; };
+
+struct StringComparisonToken {};
+bool operator==(const std::string& value, StringComparisonToken) { return value.size() == 3; }
+bool operator==(std::string_view, StringComparisonToken) { return false; }
 struct StringCollectionRow { std::vector<std::string> tags; };
 template <>
 struct akkaradb::Ref<CustomTarget> {
@@ -582,7 +592,79 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
     table.semiJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id < rhs.id; });
     table.antiJoin(table, [](const auto& lhs, const auto& rhs) { return lhs.id > rhs.id; });
     table.leftJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id < rhs.id && ++globalState > 0; });
+#elif CONTRACT_CASE == 80
+    struct Components {
+        std::pair<int, std::string> pair;
+        std::tuple<std::string, long, bool> tuple;
+        std::optional<int> optional;
+    };
+    struct ComponentRow { Components parts; };
+    akkaradb::PackedTable<ComponentRow> components;
+    components.query([](const ComponentRow& row) {
+        return row.parts.pair.first == 5 && std::get<0>(row.parts.pair) == 5 &&
+            std::get<1>(row.parts.tuple) >= 6 && row.parts.optional.has_value() &&
+            row.parts.optional.value() < 7 && *row.parts.optional != 8;
+    });
+    components.query([](const ComponentRow& row) {
+        const int& value = row.parts.pair.first;
+        const long& other = std::get<1>(row.parts.tuple);
+        return value > other && row.parts.optional.value_or(-1) > 0;
+    });
 #elif CONTRACT_CASE == 64
     table.query([](const ContractRow& row) { return akkaradb::query::refField<&Contact::name>(row.contact).starts_with("x"); });
+#elif CONTRACT_CASE == 70
+    akkaradb::PackedTable<StringComparisonRow> strings;
+    const std::string target{"a\0b", 3};
+    strings.query([target](const StringComparisonRow& row) {
+        return row.first == target && row.first != row.second &&
+            row.second < row.first && "a\0b" <= row.second &&
+            row.first > "a" && target >= row.second;
+    });
+#elif CONTRACT_CASE == 71
+    akkaradb::PackedTable<StringComparisonRow> strings;
+    strings.query([](const StringComparisonRow& row) { return row.first == StringComparisonToken{}; });
+#elif CONTRACT_CASE == 72
+    table.query([](const ContractRow& row) { return row.label.compare(100, 3, "abc") == 0; });
+#elif CONTRACT_CASE == 75
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores | std::views::drop_while([](int score) { return score <= 0; }) |
+            std::views::take_while([](int score) { return score < 99; }), [](int score) { return score == 90; });
+    });
+    table.query([](const ContractRow& row) {
+        return std::ranges::count(std::views::take(std::views::filter(row.scores, [](int score) { return score > 0; }), 3),
+            90) == 1;
+    });
+#elif CONTRACT_CASE == 76
+    table.query([](const ContractRow& row) {
+        return std::ranges::any_of(row.scores | std::views::take_while([](const int& score) { return score < 99; }),
+            [](int score) { return score == 90; });
+    });
+    table.query([](const ContractRow& row) {
+        return std::ranges::count(std::views::drop_while(row.scores,
+            [](auto&& score) { return std::is_lvalue_reference_v<decltype(score)>; }), 90) == 1;
+    });
+#elif CONTRACT_CASE == 77
+    const akkaradb::PackedTable<StringCollectionRow> strings;
+    strings.query([](const StringCollectionRow& row) {
+        return std::ranges::any_of(row.tags | std::views::drop(1) | std::views::take(2),
+            [](const auto& tag) { return tag.starts_with("admin:"); });
+    });
+    strings.query([](const StringCollectionRow& row) {
+        return std::ranges::none_of(std::views::take(row.tags, 2), [](const auto& tag) { return tag.empty(); });
+    });
+#elif CONTRACT_CASE == 78
+    const akkaradb::PackedTable<ContractCollection> collections;
+    collections.query([](const ContractCollection& row) {
+        return std::ranges::any_of(std::views::take(row.groups | std::views::drop(1), row.id),
+            [](const ContractGroup& group) { return group.level > 50; });
+    });
+#elif CONTRACT_CASE == 79
+    struct ArrayItem { int score; double weight; };
+    struct ArrayCollections { std::array<ArrayItem, 3> items; std::array<std::string, 3> tags; };
+    const akkaradb::PackedTable<ArrayCollections> arrays;
+    arrays.query([](const ArrayCollections& row) {
+        return std::ranges::all_of(row.items | std::views::take(2), [](const ArrayItem& item) { return item.score > 0; }) &&
+            std::ranges::any_of(std::views::drop(row.tags, 1), [](const auto& tag) { return tag.starts_with("ok"); });
+    });
 #endif
 }

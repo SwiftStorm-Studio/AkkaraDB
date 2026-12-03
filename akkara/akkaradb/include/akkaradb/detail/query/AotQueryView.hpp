@@ -18,7 +18,7 @@ class QueryRow {
 
         [[nodiscard]] const Entity& decoded() {
             if (!entity_) {
-                entity_.emplace(binpack::BinPack::decode<Entity>(record_.value));
+                entity_.emplace(raw_ ? raw_->decode() : binpack::BinPack::decode<Entity>(record_.value));
                 table_->attachRefBindings(*entity_);
                 table_->sealImmutableFields(*entity_);
             }

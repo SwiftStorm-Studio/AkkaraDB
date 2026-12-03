@@ -51,6 +51,24 @@ namespace akkaradb::binpack {
         inline constexpr bool supportsPartialFixedDecode = requires { requires TypeAdapter<T>::supportsPartialFixedDecode; };
 
         template <typename T>
+        inline constexpr bool isWireInteger = [] {
+            if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+                return sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8;
+            }
+            else { return false; }
+        }();
+
+        template <size_t Width>
+        using WireUnsigned = std::tuple_element_t<Width == 1 ? 0 : Width == 2 ? 1 : Width == 4 ? 2 : 3,
+            std::tuple<uint8_t, uint16_t, uint32_t, uint64_t>>;
+
+        // Assigning a previously read scalar must match readInto with no observable codec effects.
+        template <typename T>
+        inline constexpr bool canReuseQueryScalar = requires { requires TypeAdapter<T>::canReuseQueryScalar; };
+
+        struct NoCachedFields {};
+
+        template <typename T>
         void readFieldInto(std::span<const uint8_t>& in, T& out) {
             if constexpr (requires { TypeAdapter<T>::readInto(in, out); }) { TypeAdapter<T>::readInto(in, out); }
             else { out = TypeAdapter<T>::read(in); }
@@ -70,11 +88,16 @@ namespace akkaradb::binpack {
     struct TypeAdapter {
         static constexpr size_t fixedEncodedWidth = [] {
             if constexpr (std::is_enum_v<T>) { return detail::fixedEncodedWidth<std::underlying_type_t<T>>; }
+            else if constexpr (detail::isWireInteger<T>) { return sizeof(T); }
             else { return size_t{0}; }
         }();
         static constexpr bool supportsPartialFixedDecode = [] {
             if constexpr (std::is_enum_v<T>) { return detail::supportsPartialFixedDecode<std::underlying_type_t<T>>; }
-            else { return false; }
+            else { return detail::isWireInteger<T>; }
+        }();
+        static constexpr bool canReuseQueryScalar = [] {
+            if constexpr (std::is_enum_v<T>) { return detail::canReuseQueryScalar<std::underlying_type_t<T>>; }
+            else { return detail::isWireInteger<T>; }
         }();
         static constexpr bool usesAggregateOffsets =
             std::is_aggregate_v<T> && !std::is_array_v<T> && !detail::aggregateMemcpyFastPath<T>;
@@ -84,6 +107,10 @@ namespace akkaradb::binpack {
         static void write(const T& v, Out& out) {
             if constexpr (std::is_enum_v<T>) {
                 TypeAdapter<std::underlying_type_t<T>>::write(static_cast<std::underlying_type_t<T>>(v), out);
+            }
+            else if constexpr (detail::isWireInteger<T>) {
+                using Wire = detail::WireUnsigned<sizeof(T)>;
+                TypeAdapter<Wire>::write(static_cast<Wire>(v), out);
             }
             else if constexpr (detail::aggregateMemcpyFastPath<T>) {
                 const auto* p = reinterpret_cast<const uint8_t*>(&v);
@@ -113,6 +140,9 @@ namespace akkaradb::binpack {
 
         static T read(std::span<const uint8_t>& in) {
             if constexpr (std::is_enum_v<T>) { return static_cast<T>(TypeAdapter<std::underlying_type_t<T>>::read(in)); }
+            else if constexpr (detail::isWireInteger<T>) {
+                return static_cast<T>(TypeAdapter<detail::WireUnsigned<sizeof(T)>>::read(in));
+            }
             else if constexpr (detail::aggregateMemcpyFastPath<T>) {
                 if (in.size() < sizeof(T)) { throw std::runtime_error("BinPack: buffer underflow (trivial aggregate)"); }
                 T out;
@@ -146,8 +176,15 @@ namespace akkaradb::binpack {
             }
         }
 
+        // A query may supply values it has already decoded from this exact payload.
+        static void readWithCachedFields(std::span<const uint8_t>& in, T& out, const auto& cached)
+            requires usesAggregateOffsets {
+            readAggregateInto(in, out, cached);
+        }
+
         private:
-            static void readAggregateInto(std::span<const uint8_t>& in, T& out) {
+            template <typename Cached = detail::NoCachedFields>
+            static void readAggregateInto(std::span<const uint8_t>& in, T& out, const Cached& cached = {}) {
                 constexpr size_t fieldCount = boost::pfr::tuple_size_v<T>;
                 const uint32_t magic = detail::readU32(in);
                 if (magic != detail::aggregateOffsetTableMagic) {
@@ -160,17 +197,19 @@ namespace akkaradb::binpack {
                 const std::span<const uint8_t> payload{in.data(), payloadSize};
                 in = in.subspan(payloadSize);
 
-                size_t fieldIndex = 0;
                 boost::pfr::for_each_field(
                     out,
-                    [&](auto& field) {
+                    [&](auto& field, auto index) {
+                        constexpr size_t fieldIndex = decltype(index)::value;
                         const uint32_t begin = offsets[fieldIndex];
                         const uint32_t end = fieldIndex + 1 < fieldCount ? offsets[fieldIndex + 1] : payloadSize;
                         if (begin > end || end > payloadSize) { throw std::runtime_error("BinPack: invalid aggregate field offset"); }
+                        if constexpr (!std::is_same_v<Cached, detail::NoCachedFields>) {
+                            if (cached(field, index)) { return; }
+                        }
                         std::span<const uint8_t> fieldBytes{payload.data() + begin, end - begin};
                         detail::readFieldInto(fieldBytes, field);
                         if (!fieldBytes.empty()) { throw std::runtime_error("BinPack: aggregate field decoder left trailing bytes"); }
-                        ++fieldIndex;
                     }
                 );
             }
@@ -181,6 +220,7 @@ namespace akkaradb::binpack {
                 using Underlying = std::underlying_type_t<T>;
                 return TypeAdapter<Underlying>::estimateSize(static_cast<Underlying>(v));
             }
+            else if constexpr (detail::isWireInteger<T>) { return sizeof(T); }
             else if constexpr (detail::aggregateMemcpyFastPath<T>) {
                 (void)v;
                 return sizeof(T);
@@ -233,6 +273,7 @@ namespace akkaradb::binpack {
     struct TypeAdapter<bool> {
         static constexpr size_t fixedEncodedWidth = 1;
         static constexpr bool supportsPartialFixedDecode = true;
+        static constexpr bool canReuseQueryScalar = true;
 
         template <typename Out>
         static void write(bool v, Out& out) { out.push_back(v ? 1u : 0u); }
@@ -251,6 +292,7 @@ namespace akkaradb::binpack {
     template <> struct TypeAdapter<Type> { \
         static constexpr size_t fixedEncodedWidth = sizeof(Type); \
         static constexpr bool supportsPartialFixedDecode = true; \
+        static constexpr bool canReuseQueryScalar = true; \
         template <typename Out> \
         static void write(Type v, Out& out) { detail::WriteFn(static_cast<std::make_unsigned_t<Type>>(v), out); } \
         static Type read(std::span<const uint8_t>& in) { return static_cast<Type>(detail::ReadFn(in)); } \
@@ -280,6 +322,7 @@ namespace akkaradb::binpack {
     struct TypeAdapter<float> {
         static constexpr size_t fixedEncodedWidth = 4;
         static constexpr bool supportsPartialFixedDecode = true;
+        static constexpr bool canReuseQueryScalar = true;
 
         template <typename Out>
         static void write(float v, Out& out) {
@@ -307,6 +350,7 @@ namespace akkaradb::binpack {
     struct TypeAdapter<double> {
         static constexpr size_t fixedEncodedWidth = 8;
         static constexpr bool supportsPartialFixedDecode = true;
+        static constexpr bool canReuseQueryScalar = true;
 
         template <typename Out>
         static void write(double v, Out& out) {
@@ -469,6 +513,14 @@ namespace akkaradb::binpack {
             return true;
         }
 
+        static void assignCachedQueryValue(std::vector<T>& out, const std::vector<T>& cached)
+            requires (detail::canReuseQueryScalar<T> && !std::is_same_v<T, bool>) {
+            std::vector<T> value;
+            value.reserve(cached.size());
+            value.insert(value.end(), cached.begin(), cached.end());
+            out = std::move(value);
+        }
+
         static size_t estimateSize(const std::vector<T>& v) {
             size_t total = 4;
             for (const auto& e : v) { total += TypeAdapter<T>::estimateSize(e); }
@@ -572,6 +624,8 @@ namespace akkaradb::binpack {
 
     template <typename A, typename B>
     struct TypeAdapter<std::pair<A, B>> {
+        static constexpr bool hasQueryProductEncoding = true;
+
         template <typename Out>
         static void write(const std::pair<A, B>& v, Out& out) {
             TypeAdapter<A>::write(v.first, out);
@@ -598,6 +652,7 @@ namespace akkaradb::binpack {
     template <typename... Ts>
     struct TypeAdapter<std::tuple<Ts...>> {
         using Tuple = std::tuple<Ts...>;
+        static constexpr bool hasQueryProductEncoding = true;
 
         template <typename Out>
         static void write(const Tuple& v, Out& out) {

@@ -304,15 +304,15 @@ namespace akkaradb::query::detail {
             using Field = std::remove_cvref_t<boost::pfr::tuple_element_t<Index, Entity>>;
 
             explicit RawRecord(std::span<const uint8_t> bytes, core::BufferArena* cacheArena = nullptr)
-                : offsets_{bytes}, cacheArena_{cacheArena} {
-                if (binpack::detail::readU32(offsets_) != binpack::detail::aggregateOffsetTableMagic) {
+                : encoded_{bytes}, cacheArena_{cacheArena} {
+                if (binpack::detail::readU32(bytes) != binpack::detail::aggregateOffsetTableMagic) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack aggregate magic");
                 }
-                const auto payloadSize = binpack::detail::readU32(offsets_);
-                if (offsets_.size() < offsetBytes || offsets_.size() - offsetBytes != payloadSize) {
+                const auto payloadSize = binpack::detail::readU32(bytes);
+                if (bytes.size() < offsetBytes || bytes.size() - offsetBytes != payloadSize) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack aggregate size");
                 }
-                payload_ = offsets_.subspan(offsetBytes);
+                payload_ = bytes.subspan(offsetBytes);
             }
 
             RawRecord(const RawRecord&) = delete;
@@ -329,9 +329,10 @@ namespace akkaradb::query::detail {
             template <size_t Index>
             [[nodiscard]] std::span<const uint8_t> fieldBytes() const {
                 static_assert(Index < fieldCount);
-                const size_t start = binpack::detail::readU32At(offsets_.data() + Index * 4);
+                const auto* offsets = encoded_.data() + 2 * sizeof(uint32_t);
+                const size_t start = binpack::detail::readU32At(offsets + Index * 4);
                 const size_t end = Index + 1 == fieldCount ? payload_.size() :
-                    binpack::detail::readU32At(offsets_.data() + (Index + 1) * 4);
+                    binpack::detail::readU32At(offsets + (Index + 1) * 4);
                 if (start > end || end > payload_.size()) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack field offsets");
                 }
@@ -385,6 +386,22 @@ namespace akkaradb::query::detail {
                 return *static_cast<const Nested*>(nested);
             }
 
+            [[nodiscard]] Entity decode() const {
+                using Adapter = binpack::TypeAdapter<Entity>;
+                auto bytes = encoded_;
+                const auto cached = [this](auto& field, auto index) {
+                    return this->template reuseField<decltype(index)::value>(field);
+                };
+                if constexpr (requires (Entity& value) { Adapter::readWithCachedFields(bytes, value, cached); }) {
+                    if (cached_.any() || std::ranges::any_of(nested_, [](const void* child) { return child != nullptr; })) {
+                        Entity entity{};
+                        Adapter::readWithCachedFields(bytes, entity, cached);
+                        return entity;
+                    }
+                }
+                return Adapter::read(bytes);
+            }
+
         private:
             static constexpr size_t fieldCount = [] {
                 if constexpr (usesQueryOffsets<Entity>) {
@@ -398,6 +415,44 @@ namespace akkaradb::query::detail {
             static consteval size_t nestedCount(std::index_sequence<Index...>) {
                 return (size_t{0} + ... + static_cast<size_t>(usesQueryOffsets<Field<Index>>));
             }
+
+            template <size_t Index, typename Value>
+            [[nodiscard]] bool reuseField(Value& field) const {
+                using FieldType = Field<Index>;
+                using Adapter = binpack::TypeAdapter<FieldType>;
+                if constexpr (binpack::detail::canReuseQueryScalar<FieldType> &&
+                    std::is_same_v<Value, FieldType> && std::is_nothrow_copy_assignable_v<Value>) {
+                    if (cached_[Index]) {
+                        field = cachedField<Index>();
+                        return true;
+                    }
+                }
+                else if constexpr (requires (const FieldType& value) { Adapter::assignCachedQueryValue(field, value); }) {
+                    if (cached_[Index]) {
+                        Adapter::assignCachedQueryValue(field, cachedField<Index>());
+                        return true;
+                    }
+                }
+                else if constexpr (usesQueryOffsets<FieldType>) {
+                    const auto* child = static_cast<const RawRecord<FieldType>*>(
+                        nested_[nestedCount(std::make_index_sequence<Index>{})]);
+                    if (child) {
+                        auto bytes = fieldBytes<Index>();
+                        const auto cached = [child](auto& value, auto index) {
+                            return child->template reuseField<decltype(index)::value>(value);
+                        };
+                        if constexpr (requires { Adapter::readWithCachedFields(bytes, field, cached); }) {
+                            Adapter::readWithCachedFields(bytes, field, cached);
+                            if (!bytes.empty()) { throw std::runtime_error("BinPack: aggregate field decoder left trailing bytes"); }
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            template <typename>
+            friend class RawRecord;
 
             struct Slot {
                 alignas(uint64_t) alignas(void*) std::byte storage[std::max(sizeof(uint64_t), sizeof(void*))];
@@ -432,7 +487,7 @@ namespace akkaradb::query::detail {
                 return node->value;
             }
 
-            std::span<const uint8_t> offsets_;
+            std::span<const uint8_t> encoded_;
             std::span<const uint8_t> payload_;
             mutable std::array<Slot, fieldCount> cache_;
             mutable std::bitset<fieldCount> cached_;
@@ -467,10 +522,21 @@ namespace akkaradb::query::detail {
         [[nodiscard]] auto size() const { return field().get().size(); }
         [[nodiscard]] bool empty() const { return size() == 0; }
         [[nodiscard]] bool has_value() const { return field().get().has_value(); }
+        template <size_t Part>
+        [[nodiscard]] auto component() const { return std::get<Part>(field().get()); }
+        template <bool Checked>
+        [[nodiscard]] auto optionalValue() const {
+            if constexpr (Checked) { return field().get().value(); }
+            else { return *field().get(); }
+        }
 
         private:
             [[nodiscard]] const Field& field() const { return static_cast<const Field&>(*this); }
     };
+
+    template <typename T>
+    inline constexpr bool querySkippableProductComponent = std::same_as<T, std::string> ||
+        (queryWireWidth<T> != 0 && binpack::detail::supportsPartialFixedDecode<T>);
 
     template <size_t Index, typename Entity>
     struct LazyField {
@@ -478,6 +544,54 @@ namespace akkaradb::query::detail {
         const RawRecord<Entity>& row;
 
         [[nodiscard]] const auto& get() const { return row.template cachedField<Index>(); }
+
+        template <size_t Part>
+        [[nodiscard]] auto component() const {
+            using Product = typename RawRecord<Entity>::template Field<Index>;
+            using Value = std::tuple_element_t<Part, Product>;
+            if constexpr (queryWireWidth<Value> != 0 &&
+                requires { requires binpack::TypeAdapter<Product>::hasQueryProductEncoding; }) {
+                return [&]<size_t... I>(std::index_sequence<I...>) {
+                    if constexpr ((querySkippableProductComponent<std::tuple_element_t<I, Product>> && ...)) {
+                        auto bytes = row.template fieldBytes<Index>();
+                        Value result{};
+                        const auto consume = [&]<size_t Position>() {
+                            using Component = std::tuple_element_t<Position, Product>;
+                            if constexpr (std::same_as<Component, std::string>) {
+                                (void)binpack::TypeAdapter<Component>::readView(bytes);
+                            }
+                            else {
+                                constexpr auto width = queryWireWidth<Component>;
+                                if (bytes.size() < width) { throw std::runtime_error("AkkaraDB query: truncated BinPack product field"); }
+                                if constexpr (Position == Part) { result = readQueryScalar<Value>(bytes.data()); }
+                                bytes = bytes.subspan(width);
+                            }
+                        };
+                        (consume.template operator()<I>(), ...);
+                        if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing BinPack product bytes"); }
+                        return result;
+                    }
+                    else { return std::get<Part>(get()); }
+                }(std::make_index_sequence<std::tuple_size_v<Product>>{});
+            }
+            else { return std::get<Part>(get()); }
+        }
+
+        template <bool Checked>
+        [[nodiscard]] auto optionalValue() const {
+            using Optional = typename RawRecord<Entity>::template Field<Index>;
+            using Value = typename Optional::value_type;
+            if constexpr (queryWireWidth<Value> != 0 && binpack::detail::supportsPartialFixedDecode<Value> &&
+                requires { requires binpack::TypeAdapter<Optional>::hasQueryPresenceFlag; }) {
+                auto bytes = row.template fieldBytes<Index>();
+                if (binpack::detail::readU8(bytes) != 0) {
+                    if (bytes.size() != queryWireWidth<Value>) { throw std::runtime_error("AkkaraDB query: invalid BinPack optional size"); }
+                    return readQueryScalar<Value>(bytes.data());
+                }
+            }
+            if constexpr (Checked) { return get().value(); }
+            else { return *get(); }
+        }
 
         [[nodiscard]] std::string_view stringView() const {
             using Adapter = binpack::TypeAdapter<typename RawRecord<Entity>::template Field<Index>>;
@@ -514,14 +628,14 @@ namespace akkaradb::query::detail {
 
         [[nodiscard]] decltype(auto) stringRange() const {
             using Container = typename RawRecord<Entity>::template Field<Index>;
+            using Sequence = binpack::TypeAdapter<Container>;
             using Adapter = binpack::TypeAdapter<typename Container::value_type>;
             if constexpr (requires(std::span<const uint8_t>& input) {
                 requires Adapter::minimumEncodedWidth > 0;
                 { Adapter::readView(input) } -> std::same_as<std::string_view>;
-            } && requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
-                auto bytes = row.template fieldBytes<Index>();
-                const auto count = binpack::detail::readU32(bytes);
-                return BinPackStringRangeView<Adapter>{bytes, count};
+            } && (requires { requires Sequence::hasQueryCountPrefix; } ||
+                  requires { requires Sequence::hasQueryArrayEncoding; })) {
+                return sequenceRange<Container, BinPackStringRangeView<Adapter>>();
             }
             else { return get(); }
         }
@@ -540,14 +654,17 @@ namespace akkaradb::query::detail {
 
         [[nodiscard]] decltype(auto) elementRecordRange() const {
             using Container = typename RawRecord<Entity>::template Field<Index>;
+            using Sequence = binpack::TypeAdapter<Container>;
             using Element = typename Container::value_type;
+            // The array decoder initializes its elements and assigns data into them.
+            // Preserve those operations when they can have observable effects.
+            constexpr bool passiveArray = requires { requires Sequence::hasQueryArrayEncoding; } &&
+                std::is_trivially_default_constructible_v<Element> && std::is_trivially_move_assignable_v<Element>;
             if constexpr (requires { requires binpack::TypeAdapter<Element>::hasQueryAggregateElementEncoding; } &&
                 usesQueryOffsets<Element> && queryElementMinimumWidth<Element>() != 0 &&
-                requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
-                auto bytes = row.template fieldBytes<Index>();
-                const auto count = binpack::detail::readU32(bytes);
+                (requires { requires Sequence::hasQueryCountPrefix; } || passiveArray)) {
                 using Slice = EncodedAggregateElement<Element>;
-                return BinPackElementRangeView<Slice, Slice>{bytes, count};
+                return sequenceRange<Container, BinPackElementRangeView<Slice, Slice>>();
             }
             else { return elementRange(); }
         }
@@ -576,6 +693,17 @@ namespace akkaradb::query::detail {
             }
             return get().has_value();
         }
+
+        private:
+            template <typename Container, typename Range>
+            [[nodiscard]] Range sequenceRange() const {
+                auto bytes = row.template fieldBytes<Index>();
+                if constexpr (requires { requires binpack::TypeAdapter<Container>::hasQueryCountPrefix; }) {
+                    const auto count = binpack::detail::readU32(bytes);
+                    return Range{bytes, count};
+                }
+                else { return Range{bytes, std::tuple_size_v<Container>}; }
+            }
     };
 
     template <typename Value>
@@ -604,6 +732,10 @@ namespace akkaradb::query::detail {
         [[nodiscard]] auto size() const { return leaf().size(); }
         [[nodiscard]] bool empty() const { return leaf().empty(); }
         [[nodiscard]] bool has_value() const { return leaf().has_value(); }
+        template <size_t Part>
+        [[nodiscard]] auto component() const { return leaf().template component<Part>(); }
+        template <bool Checked>
+        [[nodiscard]] auto optionalValue() const { return leaf().template optionalValue<Checked>(); }
 
         private:
             [[nodiscard]] auto leaf() const {

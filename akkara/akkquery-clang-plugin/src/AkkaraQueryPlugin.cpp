@@ -261,6 +261,21 @@ namespace akkara::query_plugin {
             return decl->getASTContext().getSourceManager().isInSystemHeader(decl->getLocation());
         }
 
+        [[nodiscard]] bool isDefaultNarrowString(clang::QualType type, bool allowView = false) {
+            const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+            if (!isStandardString(spec) || !isSystemDeclaration(spec)) { return false; }
+            const auto args = spec->getTemplateArgs().asArray();
+            const auto character = args[0].getAsType().getCanonicalType();
+            if (!clang::ASTContext::hasSameType(character, spec->getASTContext().CharTy)) { return false; }
+            const auto standardPolicy = [&](clang::QualType policyType, llvm::StringRef name) {
+                const auto* policy = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(policyType->getAsCXXRecordDecl());
+                return policy && policy->getName() == name && policy->isInStdNamespace() && isSystemDeclaration(policy) &&
+                    policy->getTemplateArgs().get(0).getAsType().getCanonicalType() == character;
+            };
+            return standardPolicy(args[1].getAsType(), "char_traits") &&
+                (spec->getName() == "basic_string_view" ? allowView : standardPolicy(args[2].getAsType(), "allocator"));
+        }
+
         [[nodiscard]] bool trustedLibraryType(clang::QualType type);
 
         [[nodiscard]] bool trustedTemplateArgument(const clang::TemplateArgument& arg) {
@@ -306,11 +321,18 @@ namespace akkara::query_plugin {
                 allocator->getName() == "allocator" ? vector : nullptr;
         }
 
+        [[nodiscard]] const clang::ClassTemplateSpecializationDecl* querySequence(clang::QualType type) {
+            if (const auto* vector = defaultVector(type)) { return vector; }
+            const auto* array = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+            return array && array->getName() == "array" && isSystemDeclaration(array) &&
+                isStandardRecord(array) ? array : nullptr;
+        }
+
         [[nodiscard]] bool passiveAggregate(clang::QualType type, unsigned depth = 8) {
             if (trustedLibraryType(type)) { return true; }
             if (depth == 0) { return false; }
-            if (const auto* vector = defaultVector(type)) {
-                return passiveAggregate(vector->getTemplateArgs().get(0).getAsType(), depth - 1);
+            if (const auto* sequence = querySequence(type)) {
+                return passiveAggregate(sequence->getTemplateArgs().get(0).getAsType(), depth - 1);
             }
             const auto* record = type->getAsCXXRecordDecl();
             return record && record->isAggregate() && !record->isUnion() && record->getNumBases() == 0 &&
@@ -329,6 +351,51 @@ namespace akkara::query_plugin {
                 std::all_of(call.arg_begin() + 3, call.arg_end(), [](const clang::Expr* arg) {
                     return llvm::isa<clang::CXXDefaultArgExpr>(arg);
                 });
+        }
+
+        [[nodiscard]] llvm::StringRef rangeName(const clang::Expr* expr) {
+            expr = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
+            const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+            const auto* var = ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
+            return var && isSystemDeclaration(var) ? var->getName() : llvm::StringRef{};
+        }
+
+        struct QueryViewStep {
+            llvm::StringRef name;
+            const clang::Expr* source;
+            const clang::Expr* argument;
+        };
+
+        [[nodiscard]] std::optional<QueryViewStep> queryViewStep(const clang::Expr* expression) {
+            const auto* call = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expression->IgnoreUnlessSpelledInSource()->IgnoreParens());
+            if (!call || !call->getDirectCallee() || !isSystemDeclaration(call->getDirectCallee()) || !isRangeOperation(call)) {
+                return std::nullopt;
+            }
+            if (call->getOperator() == clang::OO_Pipe && call->getNumArgs() == 2) {
+                const auto* closure = call->getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                if (rangeName(closure) == "reverse") { return QueryViewStep{"reverse", call->getArg(0), nullptr}; }
+                const auto* adaptor = llvm::dyn_cast<clang::CXXOperatorCallExpr>(closure);
+                if (!adaptor || adaptor->getOperator() != clang::OO_Call || !adaptor->getDirectCallee() ||
+                    !isSystemDeclaration(adaptor->getDirectCallee()) || !isRangeOperation(adaptor) ||
+                    adaptor->getNumArgs() != 2) { return std::nullopt; }
+                return QueryViewStep{rangeName(adaptor->getArg(0)), call->getArg(0), adaptor->getArg(1)};
+            }
+            if (call->getOperator() != clang::OO_Call || call->getNumArgs() < 2 || call->getNumArgs() > 3) {
+                return std::nullopt;
+            }
+            // A direct CPO call must come from the views namespace, distinct
+            // from similarly named range algorithms.
+            const auto* callee = llvm::dyn_cast<clang::DeclRefExpr>(call->getArg(0)->IgnoreParenImpCasts());
+            if (!callee || !withinNamespace(callee->getDecl()->getDeclContext(), "std::ranges::views")) {
+                return std::nullopt;
+            }
+            return QueryViewStep{rangeName(call->getArg(0)), call->getArg(1),
+                call->getNumArgs() == 3 ? call->getArg(2) : nullptr};
+        }
+
+        [[nodiscard]] bool isQuerySlice(const QueryViewStep& step) {
+            return oneOf(step.name, {"take", "drop"}) && step.argument &&
+                step.argument->getType()->isIntegerType();
         }
 
         [[nodiscard]] const clang::FunctionDecl* namedFunction(const clang::Expr* expr) {
@@ -750,10 +817,12 @@ namespace akkara::query_plugin {
                         if (receiver != nullptr && !(op != nullptr && isRangeOperation(op)) && !trustedLibraryArgument(receiver)) {
                             return fail(call.getExprLoc(), "standard-library receiver has unverified element types or policies");
                         }
+                        const auto slice = op ? queryViewStep(op) : std::nullopt;
                         for (size_t index = 0; index < args.size(); ++index) {
                             const auto* arg = args[index];
-                            const bool passiveRange = index == 0 && op && isDirectQuantifier(*op) &&
-                                defaultVector(arg->getType()) && passiveAggregate(arg->getType());
+                            const bool passiveRange = index == 0 && op &&
+                                (isDirectQuantifier(*op) || (slice && isQuerySlice(*slice) && arg == slice->source)) &&
+                                querySequence(arg->getType()) && passiveAggregate(arg->getType());
                             if (!trustedLibraryArgument(arg) &&
                                 !passiveRange &&
                                 !(unknownCallable(arg, ast_) && callbackSlot(call, args, index))) {
@@ -1104,8 +1173,7 @@ namespace akkara::query_plugin {
                 }
 
                 [[nodiscard]] static bool narrowString(clang::QualType type) {
-                    const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
-                    return isStandardString(spec) && spec->getName() == "basic_string" && spec->getTemplateArgs().get(0).getAsType()->isCharType();
+                    return isDefaultNarrowString(type);
                 }
 
                 [[nodiscard]] bool ownedCapture(const clang::Expr* expr) const {
@@ -1337,10 +1405,14 @@ namespace akkara::query_plugin {
                     return FieldPath{std::move(path), base};
                 }
 
-                bool rewriteField(const clang::Expr& source, const FieldPath& field, std::string_view suffix) {
+                [[nodiscard]] std::string fieldAccess(const FieldPath& field, std::string_view suffix) {
                     if (std::ranges::find(fields_, field.fields) == fields_.end()) { fields_.push_back(field.fields); }
                     rewrittenUses_.insert(field.root->getLocation().getRawEncoding());
-                    return addEdit(fileRange(source.getSourceRange()), slotName(field.fields) + std::string{suffix});
+                    return slotName(field.fields) + std::string{suffix};
+                }
+
+                bool rewriteField(const clang::Expr& source, const FieldPath& field, std::string_view suffix) {
+                    return addEdit(fileRange(source.getSourceRange()), fieldAccess(field, suffix));
                 }
 
                 [[nodiscard]] static bool plainStringArgument(const clang::Expr* argument) {
@@ -1351,8 +1423,7 @@ namespace akkara::query_plugin {
                     if (const auto* array = llvm::dyn_cast<clang::ConstantArrayType>(input.getCanonicalType().getTypePtr())) {
                         return array->getElementType()->isCharType();
                     }
-                    const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(input->getAsCXXRecordDecl());
-                    return isStandardString(spec) && spec->getTemplateArgs().get(0).getAsType()->isCharType();
+                    return isDefaultNarrowString(input, true);
                 }
 
                 [[nodiscard]] static bool equivalentStringObserver(const clang::CXXMemberCallExpr& call, bool signOnly) {
@@ -1361,10 +1432,80 @@ namespace akkara::query_plugin {
                         return false;
                     }
                     const auto name = method->getNameAsString();
-                    return ((name == "compare" && signOnly) ||
+                    // Positional compare overloads can throw a string-specific out_of_range.
+                    return ((name == "compare" && signOnly && call.getNumArgs() == 1) ||
                         oneOf(name, {"size", "length", "empty", "starts_with", "ends_with", "contains",
                             "find", "rfind", "find_first_of", "find_first_not_of", "find_last_of", "find_last_not_of"})) &&
                         std::all_of(call.arg_begin(), call.arg_end(), plainStringArgument);
+                }
+
+                [[nodiscard]] std::optional<bool> rewriteBorrowedStringComparison(const clang::Expr& expr) {
+                    const auto systemOperator = [](const clang::CXXOperatorCallExpr* call) {
+                        const auto* callee = call ? call->getDirectCallee() : nullptr;
+                        return callee && callee->isInStdNamespace() && isSystemDeclaration(callee) && callee->getNumParams() == 2;
+                    };
+                    const auto* operation = llvm::dyn_cast<clang::CXXOperatorCallExpr>(&expr);
+                    clang::BinaryOperatorKind opcode;
+                    const clang::Expr* operands[2];
+                    if (const auto* rewritten = llvm::dyn_cast<clang::CXXRewrittenBinaryOperator>(&expr)) {
+                        const auto form = rewritten->getDecomposedForm();
+                        if (clang::BinaryOperator::isRelationalOp(form.Opcode) &&
+                            !systemOperator(llvm::dyn_cast<clang::CXXOperatorCallExpr>(
+                                rewritten->getSemanticForm()->IgnoreParenImpCasts()))) { return std::nullopt; }
+                        operation = llvm::dyn_cast<clang::CXXOperatorCallExpr>(form.InnerBinOp->IgnoreParenImpCasts());
+                        opcode = form.Opcode;
+                        operands[0] = form.LHS;
+                        operands[1] = form.RHS;
+                    }
+                    else {
+                        if (!operation || operation->getNumArgs() != 2 || !operation->isComparisonOp()) { return std::nullopt; }
+                        opcode = clang::BinaryOperator::getOverloadedOpcode(operation->getOperator());
+                        operands[0] = operation->getArg(0);
+                        operands[1] = operation->getArg(1);
+                    }
+                    constexpr auto allowed = [](clang::BinaryOperatorKind op) {
+                        return op == clang::BO_EQ || op == clang::BO_NE || op == clang::BO_Cmp ||
+                            clang::BinaryOperator::isRelationalOp(op);
+                    };
+                    if (!allowed(opcode) || !systemOperator(operation) || operation->getOperatorLoc().isMacroID()) { return std::nullopt; }
+
+                    std::optional<FieldPath> paths[2];
+                    std::string inputs[2];
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const auto* operand = operands[i]->IgnoreParenImpCasts();
+                        if (isDefaultNarrowString(operand->getType())) { paths[i] = memberPath(operand); }
+                        if (paths[i]) { continue; }
+                        const auto* literal = llvm::dyn_cast<clang::StringLiteral>(operand);
+                        const auto* name = llvm::dyn_cast<clang::DeclRefExpr>(operand);
+                        if ((!literal || !literal->isOrdinary()) &&
+                            (!name || !llvm::isa<clang::VarDecl>(name->getDecl()) ||
+                                !isDefaultNarrowString(operand->getType()) || operand->getType().isVolatileQualified())) {
+                            return std::nullopt;
+                        }
+                        const auto range = fileRange(operands[i]->getSourceRange());
+                        if (range.isInvalid()) { return std::nullopt; }
+                        inputs[i] = "::std::string_view{" +
+                            clang::Lexer::getSourceText(range, ast_.getSourceManager(), ast_.getLangOpts()).str() + "}";
+                    }
+                    if (!paths[0] && !paths[1]) { return std::nullopt; }
+                    const auto range = fileRange(expr.getSourceRange());
+                    if (range.isInvalid()) { return std::nullopt; }
+                    for (unsigned i = 0; i < 2; ++i) {
+                        if (paths[i]) { inputs[i] = fieldAccess(*paths[i], ".stringView()"); }
+                    }
+                    // Qualify the comparison and its ordering check to keep user overloads out.
+                    const bool equality = opcode == clang::BO_EQ || opcode == clang::BO_NE;
+                    std::string result = equality ? "::std::operator==(" : "::std::operator<=>(";
+                    result += inputs[0] + ", " + inputs[1] + ")";
+                    switch (opcode) {
+                        case clang::BO_NE: result = "!" + result; break;
+                        case clang::BO_LT: result = "::std::is_lt(" + result + ")"; break;
+                        case clang::BO_LE: result = "::std::is_lteq(" + result + ")"; break;
+                        case clang::BO_GT: result = "::std::is_gt(" + result + ")"; break;
+                        case clang::BO_GE: result = "::std::is_gteq(" + result + ")"; break;
+                        default: break;
+                    }
+                    return addEdit(range, "(" + result + ")");
                 }
 
                 [[nodiscard]] static clang::QualType collectionElement(clang::QualType type) {
@@ -1373,13 +1514,6 @@ namespace akkara::query_plugin {
                         !oneOf(spec->getName(), {"vector", "array"})) { return {}; }
                     const auto element = spec->getTemplateArgs().get(0).getAsType();
                     return element->isArithmeticType() || element->isEnumeralType() ? element : clang::QualType{};
-                }
-
-                [[nodiscard]] static llvm::StringRef rangeName(const clang::Expr* expr) {
-                    expr = expr->IgnoreUnlessSpelledInSource()->IgnoreParens();
-                    const auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
-                    const auto* var = ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
-                    return var != nullptr && isSystemDeclaration(var) ? var->getName() : llvm::StringRef{};
                 }
 
                 [[nodiscard]] static size_t suppliedArgs(const clang::CallExpr& call) {
@@ -1538,28 +1672,17 @@ namespace akkara::query_plugin {
                         const auto element = collectionElement(expr->getType());
                         if (!element.isNull()) { return ScalarRange{expr, std::move(*path), element}; }
                     }
-                    const auto* pipe = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expr);
-                    if (pipe == nullptr || pipe->getOperator() != clang::OO_Pipe || pipe->getDirectCallee() == nullptr ||
-                        !isSystemDeclaration(pipe->getDirectCallee()) || !isRangeOperation(pipe)) { return std::nullopt; }
-                    auto range = scalarRange(pipe->getArg(0));
+                    const auto step = queryViewStep(expr);
+                    if (!step || (!isQuerySlice(*step) &&
+                        !oneOf(step->name, {"reverse", "filter", "transform", "take_while", "drop_while"}))) { return std::nullopt; }
+                    auto range = scalarRange(step->source);
                     if (!range) { return std::nullopt; }
-                    const auto* adaptorExpr = pipe->getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens();
-                    if (rangeName(adaptorExpr) == "reverse") { return range; }
-                    const auto* adaptor = llvm::dyn_cast<clang::CXXOperatorCallExpr>(adaptorExpr);
-                    if (adaptor == nullptr || adaptor->getDirectCallee() == nullptr || !isSystemDeclaration(adaptor->getDirectCallee()) ||
-                        adaptor->getOperator() != clang::OO_Call || !isRangeOperation(adaptor) ||
-                        suppliedArgs(*adaptor) != 2) { return std::nullopt; }
-                    const auto name = rangeName(adaptor->getArg(0));
-                    if (oneOf(name, {"take", "drop"})) {
-                        return adaptor->getArg(1)->getType()->isIntegerType() ? range : std::nullopt;
-                    }
-                    if (oneOf(name, {"filter", "transform"})) {
-                        const auto result = scalarCallbackResult(adaptor->getArg(1), range->element);
-                        if (result.isNull()) { return std::nullopt; }
-                        if (name == "transform") { range->element = result; }
-                        return range;
-                    }
-                    return std::nullopt;
+                    if (isQuerySlice(*step) || (step->name == "reverse" && !step->argument)) { return range; }
+                    if (!step->argument) { return std::nullopt; }
+                    const auto result = scalarCallbackResult(step->argument, range->element);
+                    if (result.isNull()) { return std::nullopt; }
+                    if (step->name == "transform") { range->element = result; }
+                    return range;
                 }
 
                 [[nodiscard]] std::optional<ScalarRange> consumedRange(const clang::CXXOperatorCallExpr& call) const {
@@ -1588,14 +1711,36 @@ namespace akkara::query_plugin {
                     return range;
                 }
 
-                [[nodiscard]] std::optional<FieldPath> consumedStringField(const clang::CXXOperatorCallExpr& call) const {
+                [[nodiscard]] static const clang::Expr* querySliceSource(const clang::Expr* expression) {
+                    auto step = queryViewStep(expression);
+                    while (step && isQuerySlice(*step)) {
+                        expression = step->source;
+                        step = queryViewStep(expression);
+                    }
+                    return expression->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                }
+
+                struct SliceRead {
+                    const clang::Expr* source;
+                    FieldPath path;
+                };
+
+                bool rewriteSlice(const clang::Expr* expression, const SliceRead& slice, std::string_view accessor) {
+                    auto step = queryViewStep(expression);
+                    while (step && isQuerySlice(*step)) {
+                        if (!collect(step->argument)) { return false; }
+                        step = queryViewStep(step->source);
+                    }
+                    return rewriteField(*slice.source, slice.path, accessor);
+                }
+
+                [[nodiscard]] std::optional<SliceRead> consumedStringField(const clang::CXXOperatorCallExpr& call) const {
                     if (call.getOperator() != clang::OO_Call || call.getDirectCallee() == nullptr ||
                         !isSystemDeclaration(call.getDirectCallee()) || !isRangeOperation(&call) || suppliedArgs(call) != 3 ||
                         !oneOf(rangeName(call.getArg(0)), {"any_of", "all_of", "none_of", "count_if"})) { return std::nullopt; }
-                    const auto* source = call.getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens();
-                    const auto* collection = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(source->getType()->getAsCXXRecordDecl());
-                    if (collection == nullptr || !isStandardRecord(collection) || !isSystemDeclaration(collection) ||
-                        collection->getName() != "vector" || !narrowString(collection->getTemplateArgs().get(0).getAsType())) {
+                    const auto* source = querySliceSource(call.getArg(1));
+                    const auto* collection = querySequence(source->getType());
+                    if (!collection || !narrowString(collection->getTemplateArgs().get(0).getAsType())) {
                         return std::nullopt;
                     }
                     auto path = memberPath(source);
@@ -1627,7 +1772,7 @@ namespace akkara::query_plugin {
                         }
                         checked = true;
                     }
-                    return checked ? std::move(path) : std::nullopt;
+                    return checked ? std::optional{SliceRead{source, std::move(*path)}} : std::nullopt;
                 }
 
                 [[nodiscard]] bool safeElementExpression(const clang::Expr* expression, const clang::ParmVarDecl& parameter) const {
@@ -1655,9 +1800,9 @@ namespace akkara::query_plugin {
                          isStandardRecord(method->getParent()) && oneOf(method->getNameAsString(), {"empty", "size", "has_value"}));
                 }
 
-                [[nodiscard]] std::optional<FieldPath> consumedElementField(const clang::CXXOperatorCallExpr& call) const {
+                [[nodiscard]] std::optional<SliceRead> consumedElementField(const clang::CXXOperatorCallExpr& call) const {
                     if (!isDirectQuantifier(call) || suppliedArgs(call) != 3) { return std::nullopt; }
-                    const auto* source = call.getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens();
+                    const auto* source = querySliceSource(call.getArg(1));
                     const auto* container = defaultVector(source->getType());
                     const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(call.getArg(2)->IgnoreUnlessSpelledInSource()->IgnoreParens());
                     if (!container || !lambda || !trivialCallbackTransfer(*lambda)) { return std::nullopt; }
@@ -1678,13 +1823,14 @@ namespace akkara::query_plugin {
                             !std::ranges::all_of(pattern->specializations(), read)) { return std::nullopt; }
                     }
                     else if (!read(lambda->getCallOperator())) { return std::nullopt; }
-                    return memberPath(source, true);
+                    auto path = memberPath(source, true);
+                    return path ? std::optional{SliceRead{source, std::move(*path)}} : std::nullopt;
                 }
 
                 [[nodiscard]] std::optional<bool> rewriteElementRecord(const clang::CXXOperatorCallExpr& call) {
                     if (!isDirectQuantifier(call) || suppliedArgs(call) != 3) { return std::nullopt; }
-                    const auto* source = call.getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens();
-                    const auto* container = defaultVector(source->getType());
+                    const auto* source = querySliceSource(call.getArg(1));
+                    const auto* container = querySequence(source->getType());
                     const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(call.getArg(2)->IgnoreUnlessSpelledInSource()->IgnoreParens());
                     if (!container || !lambda || !trivialCallbackTransfer(*lambda) || referencesParameter(lambda)) { return std::nullopt; }
                     const auto element = container->getTemplateArgs().get(0).getAsType();
@@ -1721,11 +1867,57 @@ namespace akkara::query_plugin {
                         if (edit.range.getBegin() == parameter.getBegin() && edit.range.getEnd() == parameter.getEnd()) { continue; }
                         if (!addEdit(edit.range, std::move(edit.text))) { return false; }
                     }
-                    return rewriteField(*source, *path, ".elementRecordRange()") &&
+                    return rewriteSlice(call.getArg(1), SliceRead{source, std::move(*path)}, ".elementRecordRange()") &&
                         addEdit(parameter, "const auto& __akkara_aot_element") &&
                         addEdit(begin, "{ return ::akkaradb::query::detail::withAotElement(__akkara_aot_element, "
                             "[&](const auto& " + child.parameter_->getNameAsString() + ") { " + child.fieldDeclarations()) &&
                         addEdit(end, " }); }");
+                }
+
+                [[nodiscard]] static bool standardComponentOwner(const clang::Expr& object,
+                    std::initializer_list<llvm::StringRef> names) {
+                    const auto* record = object.getType()->getAsCXXRecordDecl();
+                    return record && isSystemDeclaration(record) && isStandardRecord(record) && oneOf(record->getName(), names);
+                }
+
+                std::optional<bool> rewriteScalarComponent(const clang::Expr& expression) {
+                    const auto apply = [&](const clang::Expr* object, std::string suffix) -> std::optional<bool> {
+                        if (auto path = memberPath(object)) { return rewriteField(expression, *path, suffix); }
+                        return std::nullopt;
+                    };
+                    if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(&expression)) {
+                        const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+                        if (field && !member->isArrow() && isSystemDeclaration(field) &&
+                            standardComponentOwner(*member->getBase(), {"pair"}) &&
+                            oneOf(field->getName(), {"first", "second"})) {
+                            return apply(member->getBase(), field->getName() == "first" ?
+                                ".template component<0>()" : ".template component<1>()");
+                        }
+                    }
+                    const auto* call = llvm::dyn_cast<clang::CallExpr>(&expression);
+                    if (!call || !call->getDirectCallee() || !isSystemDeclaration(call->getDirectCallee())) {
+                        return std::nullopt;
+                    }
+                    if (const auto* method = llvm::dyn_cast<clang::CXXMemberCallExpr>(call);
+                        method && method->getNumArgs() == 0 && method->getMethodDecl()->getNameAsString() == "value" &&
+                        standardComponentOwner(*method->getImplicitObjectArgument(), {"optional"})) {
+                        return apply(method->getImplicitObjectArgument(), ".template optionalValue<true>()");
+                    }
+                    if (const auto* operation = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call);
+                        operation && operation->getOperator() == clang::OO_Star && operation->getNumArgs() == 1 &&
+                        standardComponentOwner(*operation->getArg(0), {"optional"})) {
+                        return apply(operation->getArg(0), ".template optionalValue<false>()");
+                    }
+                    const auto* callee = call->getDirectCallee();
+                    const auto* args = callee->getTemplateSpecializationArgs();
+                    if (callee->getIdentifier() && callee->getName() == "get" && callee->isInStdNamespace() &&
+                        call->getNumArgs() == 1 && args && args->size() > 0 &&
+                        args->get(0).getKind() == clang::TemplateArgument::Integral &&
+                        standardComponentOwner(*call->getArg(0), {"pair", "tuple"})) {
+                        return apply(call->getArg(0), ".template component<" +
+                            std::to_string(args->get(0).getAsIntegral().getLimitedValue()) + ">()");
+                    }
+                    return std::nullopt;
                 }
 
                 [[nodiscard]] std::optional<FieldPath> subscriptedField(const clang::CXXOperatorCallExpr& call) const {
@@ -1795,6 +1987,7 @@ namespace akkara::query_plugin {
                     if (const auto* unary = llvm::dyn_cast<clang::UnaryOperator>(expr)) {
                         if (unary->getOpcode() == clang::UO_AddrOf) { return !referencesParameter(expr); }
                     }
+                    if (const auto comparison = rewriteBorrowedStringComparison(*expr)) { return *comparison; }
                     if (const auto* comparison = llvm::dyn_cast<clang::BinaryOperator>(expr);
                         comparison != nullptr && comparison->isComparisonOp()) {
                         // String compare() guarantees the sign of its result. Keep
@@ -1812,6 +2005,9 @@ namespace akkara::query_plugin {
                     if (const auto* cast = llvm::dyn_cast<clang::ImplicitCastExpr>(expr);
                         builtinScalarOperand && cast != nullptr && cast->getCastKind() == clang::CK_LValueToRValue &&
                             cast->getType()->isArithmeticType()) {
+                        if (const auto component = rewriteScalarComponent(*cast->getSubExpr()->IgnoreParens())) {
+                            return *component;
+                        }
                         if (const auto* slot = llvm::dyn_cast<clang::CXXOperatorCallExpr>(cast->getSubExpr()->IgnoreParens())) {
                             if (auto path = subscriptedField(*slot)) {
                                 return rewriteField(*slot->getArg(0)->IgnoreUnlessSpelledInSource(), *path, ".range()") &&
@@ -1854,13 +2050,11 @@ namespace akkara::query_plugin {
                                 (suppliedArgs(*call) == 2 || collect(call->getArg(2)));
                         }
                         if (const auto strings = consumedStringField(*call)) {
-                            return rewriteField(*call->getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens(),
-                                *strings, ".stringRange()") && collect(call->getArg(2));
+                            return rewriteSlice(call->getArg(1), *strings, ".stringRange()") && collect(call->getArg(2));
                         }
                         if (const auto rawElements = rewriteElementRecord(*call)) { return *rawElements; }
                         if (const auto elements = consumedElementField(*call)) {
-                            return rewriteField(*call->getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens(),
-                                *elements, ".elementRange()") && collect(call->getArg(2));
+                            return rewriteSlice(call->getArg(1), *elements, ".elementRange()") && collect(call->getArg(2));
                         }
                         if (call->isPRValue()) {
                             if (auto path = subscriptedField(*call)) {
@@ -1868,8 +2062,6 @@ namespace akkara::query_plugin {
                                     collect(call->getArg(1));
                             }
                         }
-                        // Keep the original string operands in operator expressions so lookup
-                        // cannot select an overload that accepts string_view instead.
                     }
                     if (const auto* member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
                         if (auto path = memberPath(member)) {
@@ -2099,21 +2291,8 @@ namespace akkara::query_plugin {
                     if (!operation || operation->getOperator() != opcode || operation->getNumArgs() != 2) { return {}; }
                     const auto* callee = operation->getDirectCallee();
                     if (!callee || !callee->isInStdNamespace() || !isSystemDeclaration(callee)) { return {}; }
-                    const auto narrowString = [](const clang::Expr* operand) {
-                        const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
-                            operand->getType()->getAsCXXRecordDecl());
-                        if (!isStandardString(spec) || spec->getName() != "basic_string" || !isSystemDeclaration(spec)) { return false; }
-                        const auto args = spec->getTemplateArgs().asArray();
-                        const auto character = args[0].getAsType().getCanonicalType();
-                        if (!clang::ASTContext::hasSameType(character, spec->getASTContext().CharTy)) { return false; }
-                        const auto standardPolicy = [&](clang::QualType type, llvm::StringRef name) {
-                            const auto* policy = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
-                            return policy && policy->getName() == name && policy->isInStdNamespace() && isSystemDeclaration(policy) &&
-                                policy->getTemplateArgs().get(0).getAsType().getCanonicalType() == character;
-                        };
-                        return standardPolicy(args[1].getAsType(), "char_traits") && standardPolicy(args[2].getAsType(), "allocator");
-                    };
-                    return narrowString(operation->getArg(0)) && narrowString(operation->getArg(1)) ?
+                    return isDefaultNarrowString(operation->getArg(0)->getType()) &&
+                        isDefaultNarrowString(operation->getArg(1)->getType()) ?
                         std::pair{operation->getArg(0), operation->getArg(1)} : std::pair<const clang::Expr*, const clang::Expr*>{};
                 }
 

@@ -384,6 +384,10 @@ int main(int argc, char** argv) {
         const auto borrowedString = table.query(akkaradb::query::detail::makeAotPredicate<Row>([](const auto& row) {
             return akkaradb::query::detail::LazyField<2, Row>{row}.stringView().starts_with("xx");
         }));
+        const auto materializedEquality = table.query(akkaradb::query::detail::makeAotPredicate<Row>([name](const auto& row) {
+            return row.template field<2>() == name;
+        }));
+        const auto inlineEquality = table.query([name](const Row& row) { return row.name == name; });
         const auto repeatedString = materializedString.where(akkaradb::query::detail::makeAotPredicate<Row>([](const auto& row) {
             return row.template field<2>().ends_with("xx");
         }));
@@ -446,6 +450,8 @@ int main(int argc, char** argv) {
         measure("raw_cached_erased", rows, samples, expected, true, [&] { return erased.count(); });
         measure("string_materialized", rows, samples, rows, true, [&] { return materializedString.count(); });
         measure("string_zero_copy", rows, samples, rows, true, [&] { return borrowedString.count(); });
+        measure("string_equality_materialized", rows, samples, rows, true, [&] { return materializedEquality.count(); });
+        measure("string_equality_inline", rows, samples, rows, true, [&] { return inlineEquality.count(); });
         measure("string_redecoded_fused", rows, samples, rows, true, [&] { return repeatedString.count(); });
         measure("string_cached_fused", rows, samples, rows, true, [&] { return cachedString.count(); });
         measure("primary", rows, samples, 1, false, [&] { return primary.count(); });
@@ -469,6 +475,11 @@ int main(int argc, char** argv) {
         const auto rangeLazy = table.query(akkaradb::query::detail::makeAotPredicate<Row>([rangeCondition](const auto& row) {
             return rangeCondition(akkaradb::query::detail::LazyField<3, Row>{row}.range());
         }));
+        const auto decodedRangeObserver = [](const Row& row) { return !row.values.empty(); };
+        const auto uncachedRangeThenDecoded = rangeMaterialized.where(decodedRangeObserver);
+        const auto cachedRangeThenDecoded = table.query(akkaradb::query::detail::makeAotPredicate<Row>([rangeCondition](const auto& row) {
+            return rangeCondition(akkaradb::query::detail::LazyField<3, Row>{row}.get());
+        })).where(decodedRangeObserver);
         const auto rangeInline = table.query([](const Row& row) {
             return std::ranges::any_of(row.values | std::views::filter([](unsigned value) { return value > 0; }) |
                 std::views::transform([](unsigned value) { return value * 2; }) | std::views::take(3),
@@ -483,6 +494,8 @@ int main(int argc, char** argv) {
         check("range_inline", rangeInline, "table_scan", "typed", inlineRangeRaw ? "aot_raw" : "aot_decoded");
         measure("range_materialized", rows, samples, rows, true, [&] { return rangeMaterialized.count(); });
         measure("range_lazy", rows, samples, rows, true, [&] { return rangeLazy.count(); });
+        measure("range_uncached_then_decoded", rows, samples, rows, true, [&] { return uncachedRangeThenDecoded.count(); });
+        measure("range_cached_then_decoded", rows, samples, rows, true, [&] { return cachedRangeThenDecoded.count(); });
         measure(inlineRangeRaw ? "range_inline_raw" : "range_inline_decoded", rows, samples, rows, true,
             [&] { return rangeInline.count(); });
 

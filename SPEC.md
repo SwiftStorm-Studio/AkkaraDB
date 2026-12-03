@@ -4595,32 +4595,43 @@ fields and nested aggregate paths to lazy, typed BinPack reads. The generated C+
 original operators, capture initialization, and recognized standard-library
 calls, including read-only string, numeric, container, and range operations.
 Raw predicates share a typed field cache and lazily opened nested aggregate
-offset tables for the current candidate. A full decode uses the entity
-adapter and performs reference binding and immutable field setup. Later
-rewritten predicates can use that decoded entity.
+offset tables for the current candidate. The default aggregate decoder can
+reuse cached standard scalars and eligible materialized vectors, including
+cached fields in nested aggregates. It still validates field offsets, uses
+custom adapters for their fields, and performs reference binding and
+immutable field setup on completion. Later rewritten predicates can use
+that decoded entity.
 
 Fixed-width scalars are checked against the adapter's declared encoded width.
+Built-in integer types with widths of one, two, four, or eight bytes use
+the corresponding little-endian encoding.
 Operations that can skip individual payloads also require the adapter's
 `supportsPartialFixedDecode` guarantee.
-Supported string observers and immediately observed
-substrings can borrow checked byte ranges. Operator comparisons use the
-original string type to preserve overload resolution. Native vector and array
+Supported string observers and immediately observed substrings can borrow
+checked byte ranges. Resolved standard string comparisons can also borrow
+when the operands are supported fields, exact string variables, or narrow
+string literals. Other comparisons use the original string values and
+overloads. Native vector and array
 layouts can supply subscripts that preserve overload resolution and random-access
 ranges of fixed-width arithmetic and enum elements. Selected standard
 algorithms consume these ranges directly, including pipelines with
-`filter`, `transform`, `take`, `drop`, and `reverse`. The rewriter
+`filter`, `transform`, `take`, `drop`, `take_while`, `drop_while`, and
+`reverse`. The rewriter
 requires a matching scalar value parameter for each callback. A numeric
 `find()` and eligible `find_if()` or `find_if_not()` calls can use a lazy
 range when the result is compared directly to the end of the same field.
 Integral `contains()`, `min()`, and `max()` can read a direct fixed-width
 field range with their default comparison and projection. Other iterator
 uses keep the original container.
-For count-prefixed string vectors, selected standard algorithms can consume
-a forward range of borrowed string slices. This path requires a generic
+For string vectors and arrays, selected standard algorithms can consume a
+forward range of borrowed string slices. This path requires a generic
 const-reference callback with one supported string observation. It validates
 each visited string's length and payload bounds and preserves short-circuit
-evaluation. Direct quantifiers with eligible inline const-reference callbacks
-can use checked aggregate element slices. Each callback has an independent
+evaluation. Supported string and aggregate element quantifiers can apply
+`take` and `drop` to these lazy ranges. Quantifiers with eligible inline
+const-reference callbacks can use checked aggregate element slices from
+vectors. Arrays use the same slices when element initialization and
+assignment are trivial. Each callback has an independent
 entity scope and reads fields through the element's offset table. Nested
 quantifiers over collection fields can repeat this process. Element slices
 and raw field caches live only for the callback invocation. A simple observer
@@ -4628,6 +4639,10 @@ of a nested vector can still materialize one original element at a time.
 Custom adapters without the declared layout guarantees and callbacks that
 need the original container use the existing materialized paths. A nested
 aggregate without the built-in offset layout materializes that subtree.
+Built-in scalar comparisons can read an optional value or a pair or tuple
+component directly. Product reads walk checked string lengths and
+fixed-width components from compatible adapters. References and components
+with unsupported codecs keep the corresponding field materialized.
 Inline predicates are validated through their resolved calls and callbacks.
 The validator checks standard-library element types and policies, verifies
 visible helper bodies, and reports unverified operations at their source

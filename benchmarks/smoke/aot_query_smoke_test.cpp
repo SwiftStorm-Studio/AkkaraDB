@@ -808,6 +808,44 @@ namespace {
         AKK_TEST_CHECK(cursor != moveOnly.end() && (*cursor).id == 2);
     }
 
+    void checkScalarCacheMaterialization() {
+        struct Fields { long lower; unsigned long upper; char16_t symbol; double zero; };
+        struct Row { uint64_t id; Fields fields; Payload payload; std::vector<long> numbers; };
+        using akkaradb::query::detail::makeAotPredicate;
+        constexpr auto minimum = std::numeric_limits<long>::min();
+        constexpr auto maximum = std::numeric_limits<unsigned long>::max();
+        const Row input{1, {minimum, maximum, u'東', -0.0}, {17}, {minimum, 0, 7}};
+        const auto bytes = akkaradb::binpack::BinPack::encode(input);
+        const akkaradb::query::detail::RawRecord<Row> raw{bytes};
+        AKK_TEST_CHECK(raw.nested<1>().cachedField<0>() == minimum);
+        AKK_TEST_CHECK(raw.nested<1>().cachedField<1>() == maximum);
+        AKK_TEST_CHECK(raw.nested<1>().cachedField<2>() == input.fields.symbol);
+        AKK_TEST_CHECK(std::signbit(raw.nested<1>().cachedField<3>()));
+        Payload::reads = 0;
+        AKK_TEST_CHECK(raw.cachedField<2>().number == 17);
+        const auto& cachedNumbers = raw.cachedField<3>();
+        const auto decoded = raw.decode();
+        AKK_TEST_CHECK(decoded.fields.lower == minimum && decoded.fields.upper == maximum);
+        AKK_TEST_CHECK(decoded.fields.symbol == input.fields.symbol && std::signbit(decoded.fields.zero));
+        AKK_TEST_CHECK(decoded.payload.number == 17 && Payload::reads == 2);
+        AKK_TEST_CHECK(decoded.numbers == cachedNumbers && decoded.numbers.data() != cachedNumbers.data());
+
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_scalar_cache_materialization");
+        table.put(input);
+        const auto rawFilter = table.query(makeAotPredicate<Row>([](const auto& row) {
+            const auto value = akkaradb::query::detail::makeAotField<1, 0>(row,
+                [](const Row& decodedRow) -> const long& { return decodedRow.fields.lower; });
+            return value.get() == minimum;
+        }));
+        const auto decodedFilter = [](const Row& row) {
+            return row.fields.upper == maximum && std::signbit(row.fields.zero) && row.payload.number == 17;
+        };
+        Payload::reads = 0;
+        const auto result = rawFilter.where(decodedFilter).first();
+        AKK_TEST_CHECK(result && result->value.fields.lower == minimum && Payload::reads == 1);
+    }
+
     void checkDifferential() {
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Record::id>("query_differential");
@@ -1179,6 +1217,12 @@ namespace {
             return std::ranges::any_of(row.values, [](const int& value) { return value == 20; });
         });
         AKK_TEST_CHECK(materialized.count() == 1);
+        const auto boundedPipeline = table.query([](const RangeRow& row) {
+            return std::ranges::any_of(std::views::take_while(
+                row.values | std::views::drop_while([](int value) { return value < 0; }),
+                [](int value) { return value < 20; }), [](int value) { return value == 7; });
+        });
+        AKK_TEST_CHECK((boundedPipeline.primaryKeys().toVector() == std::vector<uint64_t>{1}));
         const auto found = table.query([](const RangeRow& row) {
             return std::ranges::find(row.values, 20) != row.values.cend();
         });
@@ -1208,6 +1252,61 @@ namespace {
         AKK_TEST_CHECK(threw);
     }
 
+    void checkBorrowedStringComparisons() {
+        struct Row { uint64_t id; std::string left; std::string right; Payload payload; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_borrowed_string_comparisons");
+        const std::string binary{"a\0b", 3};
+        table.put({1, binary, binary, {1}});
+        table.put({2, "a", binary, {2}});
+        table.put({3, std::string(1, static_cast<char>(0x80)), "z", {3}});
+        const auto sameField = table.query([binary](const Row& row) {
+            return row.left == row.right && row.left == binary;
+        });
+        const auto literal = table.query([](const Row& row) {
+            return "a\0different" == row.left && row.left != row.right;
+        });
+        const auto ordering = table.query([](const Row& row) {
+            return row.right < row.left && row.left >= "z";
+        });
+        Payload::reads = 0;
+        AKK_TEST_CHECK((sameField.primaryKeys().toVector() == std::vector<uint64_t>{1}));
+        AKK_TEST_CHECK((literal.primaryKeys().toVector() == std::vector<uint64_t>{2}));
+        AKK_TEST_CHECK((ordering.primaryKeys().toVector() == std::vector<uint64_t>{3}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 0);
+#endif
+    }
+
+    void checkNestedStandardFields() {
+        struct Row {
+            uint64_t id;
+            std::pair<int16_t, unsigned> bounds;
+            std::tuple<bool, double, unsigned> values;
+            std::optional<int32_t> score;
+            Payload payload;
+        };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_nested_standard_fields");
+        table.put({1, {-4, 20}, {true, 3.0, 9}, 17, {1}});
+        table.put({2, {-4, 21}, {true, 3.0, 9}, std::nullopt, {2}});
+        table.put({3, {5, 20}, {false, 0.0, 5}, 17, {3}});
+        const auto matches = table.query([](const Row& row) {
+            return row.bounds.first < 0 && std::get<1>(row.bounds) == 20 &&
+                std::get<1>(row.values) == 3.0 && std::get<2>(row.values) == 9 &&
+                row.score.has_value() && row.score.value() == 17 && *row.score > 0;
+        });
+        Payload::reads = 0;
+        AKK_TEST_CHECK((matches.primaryKeys().toVector() == std::vector<uint64_t>{1}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 0);
+#endif
+        bool missing = false;
+        try { (void)table.query([](const Row& row) { return row.score.value() > 0; }).count(); }
+        catch (const std::bad_optional_access&) { missing = true; }
+        AKK_TEST_CHECK(missing);
+    }
+
     void checkVariableWidthStringRange() {
         struct Row { uint64_t id; std::vector<std::string> tags; };
         using namespace akkaradb::query::detail;
@@ -1231,6 +1330,11 @@ namespace {
         };
         AKK_TEST_CHECK(query.primaryKeys().toVector() == table.query(reference).primaryKeys().toVector());
         AKK_TEST_CHECK((query.primaryKeys().toVector() == std::vector<uint64_t>{2, 3, 4}));
+        const auto secondOnly = table.query([](const Row& row) {
+            return std::ranges::any_of(row.tags | std::views::drop(1) | std::views::take(1),
+                [](const auto& tag) { return tag.starts_with("admin:"); });
+        });
+        AKK_TEST_CHECK((secondOnly.primaryKeys().toVector() == std::vector<uint64_t>{3}));
 
         auto bytes = akkaradb::binpack::BinPack::encode(rows[1]);
         const RawRecord<Row> raw{bytes};
@@ -1241,6 +1345,7 @@ namespace {
         const auto first = *strings.begin();
         AKK_TEST_CHECK(first == "admin:early" && first.data() == reinterpret_cast<const char*>(payload.data() + 8));
         AKK_TEST_CHECK(std::ranges::any_of(strings, [](std::string_view tag) { return tag.starts_with("admin:"); }));
+        AKK_TEST_CHECK(std::ranges::count_if(strings | std::views::take(1), [](std::string_view) { return true; }) == 1);
         bool invalid = false;
         try { (void)std::ranges::count_if(strings, [](std::string_view) { return true; }); }
         catch (const std::runtime_error&) { invalid = true; }
@@ -1263,6 +1368,11 @@ namespace {
                 std::ranges::any_of(row.nested, [](const auto& items) { return items.size() == 2; });
         });
         AKK_TEST_CHECK((query.primaryKeys().toVector() == std::vector<uint64_t>{1}));
+        const auto secondOnly = table.query([](const Row& row) {
+            return std::ranges::any_of(std::views::take(row.orders | std::views::drop(1), 1),
+                [](const Order& order) { return order.price == 1; });
+        });
+        AKK_TEST_CHECK((secondOnly.primaryKeys().toVector() == std::vector<uint64_t>{1}));
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(query.explain().find("predicate=aot_raw") != std::string::npos);
 #endif
@@ -1299,6 +1409,23 @@ namespace {
         try { (void)std::ranges::count_if(nested, [](const auto& items) { return items.empty(); }); }
         catch (const std::runtime_error&) { invalid = true; }
         AKK_TEST_CHECK(invalid);
+    }
+
+    void checkArrayElementRanges() {
+        struct Item { int score; double rank; };
+        struct Row { uint64_t id; std::array<std::string, 2> tags; std::array<Item, 2> items; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_array_ranges");
+        table.put({1, {"admin:early", "other"}, {{{10, 0.0}, {90, 1.0}}}});
+        table.put({2, {"other", "admin:late"}, {{{10, 0.0}, {90, 1.0}}}});
+        table.put({3, {"other", "admin:late"}, {{{90, 0.0}, {10, 1.0}}}});
+        const auto matches = table.query([](const Row& row) {
+            return std::ranges::any_of(row.tags | std::views::drop(1),
+                [](const auto& tag) { return tag.starts_with("admin:"); }) &&
+                std::ranges::any_of(row.items | std::views::drop(1),
+                    [](const Item& item) { return item.score >= 90 && item.rank == 1.0; });
+        });
+        AKK_TEST_CHECK((matches.primaryKeys().toVector() == std::vector<uint64_t>{2}));
     }
 
     void checkRecursiveAggregateRanges() {
@@ -2014,14 +2141,18 @@ int main() {
     checkIndexDuringWrite();
     checkConcurrentQueryTraversals();
     checkSharedFieldCache();
+    checkScalarCacheMaterialization();
     checkDifferential();
     checkNumericSemantics();
     checkPredicateEffects();
     checkPartialOperations();
     checkCustomContainerAdapters();
     checkStageTwoEvaluation();
+    checkBorrowedStringComparisons();
+    checkNestedStandardFields();
     checkVariableWidthStringRange();
     checkAggregateElementRanges();
+    checkArrayElementRanges();
     checkRecursiveAggregateRanges();
     overloadRegression::check();
     checkImmutableOrdering();

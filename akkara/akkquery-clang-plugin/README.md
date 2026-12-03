@@ -29,7 +29,8 @@ The plugin recognizes these read-only operations:
   `std::clamp`, `std::sqrt`, `std::pow`, and floating-point classification.
 - Read-only algorithms such as `std::accumulate`, `std::ranges::find`,
   `std::ranges::count`, and `std::ranges::any_of`, including pipelines with
-  `std::views::filter`, `transform`, `take`, `drop`, and `reverse`.
+  `std::views::filter`, `transform`, `take`, `drop`, `take_while`,
+  `drop_while`, and `reverse`.
 
 Supported field types include numeric types, `std::string`, and BinPack
 containers such as `std::vector`, `std::array`, `std::optional`, maps,
@@ -38,9 +39,12 @@ materialized using its BinPack adapter when the original value is needed.
 Supported `std::string` observers and search overloads can use
 checked BinPack byte views. An immediate call such as
 `row.name.substr(1, 3).starts_with("ab")` can borrow the substring for the
-duration of the operation. `compare()` borrows only for comparisons
-against zero, where the sign of its result is sufficient. Comparisons written
-with operators use the original field type to preserve overload resolution.
+duration of the operation. The single-argument `compare()` can borrow when
+its result is compared against zero. Positional overloads preserve the
+original string call and its range errors. Standard string
+operators can borrow when Clang resolves the standard comparison and its
+operands are string fields, named standard strings, or narrow string literals.
+Other overloads receive the original string values.
 
 For a default BinPack `std::vector` or `std::array` of fixed-width arithmetic
 or enum elements, a subscript can decode one element when its result remains
@@ -56,27 +60,32 @@ use `contains`, `min`, and `max` with default comparison and projection.
 Reference-sensitive scalar callbacks, escaping iterators, and custom
 container adapters without the required capabilities use the normal field decode.
 
-Direct `any_of`, `all_of`, `none_of`, and `count_if` on a string vector can
+`any_of`, `all_of`, `none_of`, and `count_if` on a string vector or array can
 borrow each string in a forward range when an inline generic const-reference
 callback performs one supported string observation. For example,
 `std::ranges::any_of(row.tags, [](const auto& tag) { return tag.starts_with("admin:"); })`
 reads each string up to the first match. Typed string callbacks and callbacks
 depending on reference identity, overloads, or multiple observations use the
-regular container field.
+regular container field. `take` and `drop` can slice the borrowed range.
 
-Direct `any_of`, `all_of`, `none_of`, and `count_if` can read just the
+`any_of`, `all_of`, `none_of`, and `count_if` can read just the
 accessed fields of each visited aggregate element. The plugin uses each
 inline typed or eligible generic const-reference callback as a separate
 scope, including quantifiers nested inside another callback. Element
 slices require the adapter's aggregate-offset layout. Unsupported element
 layouts, callbacks that use the original entity or container identity, and
-custom projections retain materialized paths. Nested-vector observers can
+custom projections retain materialized paths. Eligible aggregate ranges
+can use `take` and `drop`. Arrays can also use aggregate element slices
+when element initialization and assignment are trivial. Nested-vector observers can
 still read one original inner vector at a time.
 
 Nested aggregate members can use the offset table for each level of the
-path. When an intermediate aggregate has a custom adapter, that subtree is
-decoded through the adapter. Rewritten predicates reuse an already decoded
-entity, including its reference bindings.
+path. Built-in scalar comparisons can read an optional value, pair member,
+or component selected by `std::get<I>` from a compatible wire layout.
+When an intermediate aggregate has a custom adapter, that subtree is
+decoded through the adapter. The default aggregate decoder reuses eligible
+cached scalars and vectors during full materialization. Rewritten predicates
+can reuse an already decoded entity, including its reference bindings.
 Standard-library support does not
 add a storage codec. For example, `std::variant` can be a captured value,
 and an entity with a custom Variant codec can use decoded evaluation.
