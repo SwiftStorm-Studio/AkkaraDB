@@ -4831,15 +4831,30 @@ keys use a right primary-key lookup or a registered, covered secondary index.
 The join still checks equality and the residual for each candidate. If a
 secondary index cannot prove coverage at snapshot capture, or an arbitrary
 lambda cannot prove a leading equality, the join scans the right table.
-The plugin can extract a leading same-type integral equality from an inline
-join lambda. Conditions before the first extractable equality retain their
-original evaluation order.
-For an eligible typed indexed JOIN lambda, the predicate evaluates through
-independent raw field scopes for both inputs, including eligible nested
-collection quantifiers. This works with the right index lookup and its
-nested-loop fallback. Whole-entity and reference-sensitive uses keep the
-decoded predicate path. Matching pairs still materialize owned rows before
-downstream operations.
+The plugin can extract a leading same-type integral or standard string
+equality from an inline inner join lambda. An integral guard of the form
+`if (lhs.key != rhs.key) return false;` can supply the same lookup. A
+condition that must execute before the equality prevents extraction.
+Eligible inline ON predicates use independent raw field scopes for both
+inputs, including nested collection quantifiers. General and outer ON
+predicates can use these scopes during a nested-loop scan. Whole-entity and
+reference-sensitive uses keep the decoded predicate path. Emitted pairs
+materialize owned rows for downstream operations.
+
+`joinOn<&Left::field, &Right::field>(right, query::JoinOptions{algorithm})`
+opts an inner equality join into `query::JoinAlgorithm::hash` or
+`query::JoinAlgorithm::sortMerge`. An optional residual is the third
+argument. A hash join builds a right-side lookup. A sort-merge join sorts
+the key streams and matches runs of equal keys. Both preserve left
+primary-key order, right primary-key order within each left row, and the
+order and early termination of residual calls. These strategies support
+same-type integral and standard string keys with eligible BinPack offset
+layouts on a standalone read snapshot. The default buffer budget is 8 MiB
+and can be set in `JoinOptions`. It bounds retained allocations after
+buffer setup, and a container growth step may transiently exceed it.
+Cluster reads, unsupported layouts, and a buffer budget exhausted during
+setup use nested loops on the same read cut.
+The existing overload continues to prefer covered index lookups.
 
 Standalone joins use a shared `GLOBAL_ATOMIC` read snapshot. Supported
 cluster engines acquire read-only 2PC reservations for ranges and points as the
@@ -4852,18 +4867,27 @@ consistent join cannot be created. Both input tables must outlive their query.
 Transactions opened separately by callers do not contribute staged writes to
 this API.
 
-Resolving a row-bound `Ref<T>` inside a query uses the source read context,
-including the row-ID mapping and target row. It loads lazily and caches bounded
+Resolving a row-bound `Ref<T>` inside a query uses the source read context
+for the row-ID mapping and the target row. It loads lazily and caches bounded
 encoded hits and misses for the execution. Missing references retain the usual
 dereference error. Ordering and grouping keep the context through sorting
-and downstream evaluation, including when the source is a join. Terminal
-results do not retain that context. An unresolved reference in a returned
-result uses its ordinary binding, and a reference already loaded during the
-query retains its loaded value.
-Cross-engine references cannot resolve within a snapshot. The current
-algorithms are nested loop and index nested loop. An extracted left lookup
-key can read a single field of an offset-encoded entity before materializing
-the rows needed for a residual predicate or projection.
+and downstream evaluation, including when the source is a join. An
+unresolved reference in a returned result uses its ordinary binding, and a
+reference already loaded during the query retains its loaded value.
+Cross-engine references cannot resolve within a query snapshot.
+
+`query::prefetchRefs(refs)` accepts a contiguous range of references to
+the same entity type and warms the active query's
+bounded cache. It deduplicates row-ID mappings and target row keys, reads
+them in batches against the query's snapshot, and leaves the references
+unloaded. Missing targets are reported when accessed. With a cluster
+transaction, these reads use the owner's existing point reservations.
+`query::refField<&Target::member>(ref)` returns an owned scalar, enum or
+string value and leaves the original reference's load state intact. It
+reads the single field from a supported BinPack offset layout in the active
+query. Storage reads return encoded rows. For other layouts or an ordinary
+binding outside a query, it reads the field from an entity resolved through
+that binding.
 
 #### Distributed query execution
 

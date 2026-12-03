@@ -92,7 +92,8 @@ struct UpdateFieldHookDef {
 };
 
 template <auto TargetPrimaryKeyPtr>
-class TableRefBinding final : public RefBinding<binpack::detail::classOf<TargetPrimaryKeyPtr>> {
+class TableRefBinding final : public RefBinding<binpack::detail::classOf<TargetPrimaryKeyPtr>>,
+    public query::detail::QueryRefBinding<binpack::detail::classOf<TargetPrimaryKeyPtr>> {
     public:
         using TargetEntity = binpack::detail::classOf<TargetPrimaryKeyPtr>;
         using Key = binpack::detail::memberOf<TargetPrimaryKeyPtr>;
@@ -107,6 +108,13 @@ class TableRefBinding final : public RefBinding<binpack::detail::classOf<TargetP
         [[nodiscard]] std::optional<TargetEntity> getByRowId(RowId rowId) const override {
             const auto key = keyOfRowId(rowId);
             return key ? get(*key) : std::nullopt;
+        }
+        [[nodiscard]] std::optional<query::detail::RefBytes> queryRefBytes(
+            query::detail::RefLookup<Key> lookup) const override {
+            return table_->queryRefBytes(lookup);
+        }
+        void queryPrefetchRefs(std::span<const query::detail::RefLookup<Key>> lookups) const override {
+            table_->queryPrefetchRefs(lookups);
         }
         void put(const TargetEntity& value) override { table_->put(value); }
 

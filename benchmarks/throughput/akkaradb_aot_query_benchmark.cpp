@@ -158,6 +158,14 @@ namespace {
         measure("join_nested", size, samples, matches, false, [&] { return nested.count(); });
         measure("join_primary", size, samples, matches, false, [&] { return primary.count(); });
         measure("join_secondary", size, samples, matches, false, [&] { return secondary.count(); });
+#ifndef AKKARADB_QUERY_BASELINE_BENCHMARK
+        using akkaradb::query::JoinAlgorithm;
+        using akkaradb::query::JoinOptions;
+        const auto hash = left.joinOn<&JoinedRow::lookup, &JoinedRow::lookup>(right, JoinOptions{JoinAlgorithm::hash});
+        const auto merge = left.joinOn<&JoinedRow::lookup, &JoinedRow::lookup>(right, JoinOptions{JoinAlgorithm::sortMerge});
+        measure("join_hash", size, samples, matches, false, [&] { return hash.count(); });
+        measure("join_sort_merge", size, samples, matches, false, [&] { return merge.count(); });
+#endif
         const auto decodedResidual = left.joinOn<&JoinedRow::lookup, &JoinedRow::lookup>(right,
             [](const JoinedRow&, const JoinedRow& rhs) { return rhs.id % 2 == 0; });
         const auto inlineResidual = left.join(right, [](const JoinedRow& lhs, const JoinedRow& rhs) {
@@ -288,6 +296,12 @@ namespace {
         const auto buffered = followers.query().orderBy(&BenchmarkRefRow::id).select(readScore);
         measureStage("ref_projection_streaming", samples, [&] { return unbuffered.toVector(); }, validate);
         measureStage("ref_projection_after_ordering", samples, [&] { return buffered.toVector(); }, validate);
+#ifndef AKKARADB_QUERY_BASELINE_BENCHMARK
+        const auto field = followers.query().select([](const BenchmarkRefRow& row) {
+            return akkaradb::query::refField<&BenchmarkRefTarget::score>(row.target);
+        });
+        measureStage("ref_projection_field", samples, [&] { return field.toVector(); }, validate);
+#endif
     }
 
     [[nodiscard]] auto scoreAtLeast(unsigned threshold) {

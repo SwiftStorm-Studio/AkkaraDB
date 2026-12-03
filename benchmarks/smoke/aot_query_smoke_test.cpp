@@ -135,6 +135,16 @@ struct akkaradb::binpack::TypeAdapter<CheckedRating> {
 struct JoinAuthor { uint64_t id; std::string name; };
 AKKARADB_REF_ENTITY(JoinAuthor, id);
 struct JoinPost { uint64_t id; uint64_t authorId; akkaradb::Ref<JoinAuthor> author; Payload payload; };
+struct QueryRefTarget { uint64_t id; std::string name; Payload payload; };
+AKKARADB_REF_ENTITY(QueryRefTarget, id);
+struct QueryRefSource {
+    uint64_t id;
+    akkaradb::Ref<QueryRefTarget> first;
+    akkaradb::Ref<QueryRefTarget> second;
+    akkaradb::Ref<QueryRefTarget> duplicate;
+    akkaradb::Ref<QueryRefTarget> missing;
+};
+AKKARADB_REF_ENTITY(QueryRefSource, id);
 AKKARADB_REF_ENTITY(JoinPost, id);
 
 template <>
@@ -1538,6 +1548,35 @@ namespace {
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(Payload::reads == 2);
 #endif
+        const auto inequality = left.join(scanRight, [](const Left& a, const Right& b) {
+            return a.id < b.leftId && b.id == 30;
+        });
+        Payload::reads = 0;
+        AKK_TEST_CHECK((inequality.select(ids).toVector() == std::vector<std::pair<uint64_t, uint64_t>>{{1, 30}}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 2);
+#endif
+        const auto guarded = left.join(right, [](const Left& a, const Right& b) {
+            if (a.id != b.leftId) { return false; }
+            return a.active && b.id == 30;
+        });
+        Payload::reads = 0;
+        AKK_TEST_CHECK(guarded.select(ids).toVector() == expected);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 2);
+#endif
+        const auto outer = left.leftJoin(scanRight, [](const Left& a, const Right& b) {
+            return a.id < b.leftId && b.id == 30;
+        });
+        Payload::reads = 0;
+        using Ids = std::pair<uint64_t, uint64_t>;
+        const auto outerIds = outer.select([](const Left& a, const std::optional<Right>& b) {
+            return Ids{a.id, b ? b->id : 0};
+        }).toVector();
+        AKK_TEST_CHECK((outerIds == std::vector<Ids>{{1, 30}, {2, 0}}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(Payload::reads == 3);
+#endif
     }
 
     void checkOuterJoins() {
@@ -1584,6 +1623,158 @@ namespace {
         const auto snapshot = left.fullJoin(right, updateDuringJoin).select(project).toVector();
         AKK_TEST_CHECK((snapshot.back() == Keys{0, 30}));
         AKK_TEST_CHECK((full.select(project).toVector().back() == Keys{0, 40}));
+    }
+
+    void checkJoinAlgorithms() {
+        struct Left { uint64_t id; std::string code; };
+        struct Right { uint64_t id; std::string code; Payload payload; };
+        using Pair = std::pair<uint64_t, uint64_t>;
+        using akkaradb::query::JoinAlgorithm;
+        using akkaradb::query::JoinOptions;
+
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto left = db->table<&Left::id>("join_algorithm_left");
+        auto right = db->table<&Right::id>("join_algorithm_right");
+        const std::string binary{"a\0b", 3};
+        left.put({1, "z"});
+        left.put({2, binary});
+        left.put({3, "no match"});
+        left.put({4, binary});
+        right.put({10, binary, {10}});
+        right.put({20, "a", {20}});
+        right.put({30, "z", {30}});
+        right.put({40, binary, {40}});
+        const std::vector<Pair> matches{{1, 30}, {2, 10}, {2, 40}, {4, 10}, {4, 40}};
+        const auto project = [](const Left& a, const Right& b) { return Pair{a.id, b.id}; };
+        AKK_TEST_CHECK((left.joinOn<&Left::code, &Right::code>(right).select(project).toVector() == matches));
+        right.indexed<&Right::code>();
+        AKK_TEST_CHECK((left.joinOn<&Left::code, &Right::code>(right).select(project).toVector() == matches));
+        const auto inlineJoin = left.join(right, [](const Left& a, const Right& b) { return a.code == b.code; });
+        AKK_TEST_CHECK(inlineJoin.select(project).toVector() == matches);
+
+        for (const auto algorithm : {JoinAlgorithm::hash, JoinAlgorithm::sortMerge}) {
+            for (const auto budget : {size_t{0}, size_t{8192}}) {
+                const JoinOptions options{algorithm, budget};
+                std::vector<Pair> visited;
+                const auto residual = [&](const Left& a, const Right& b) {
+                    AKK_TEST_CHECK(a.code == b.code);
+                    visited.emplace_back(a.id, b.id);
+                    return b.id != 10;
+                };
+                const auto query = left.joinOn<&Left::code, &Right::code>(right, options, residual);
+                AKK_TEST_CHECK((query.select(project).toVector() == std::vector<Pair>{{1, 30}, {2, 40}, {4, 40}}));
+                AKK_TEST_CHECK(visited == matches);
+                visited.clear();
+                Payload::reads = 0;
+                AKK_TEST_CHECK(query.limit(1).count() == 1);
+                AKK_TEST_CHECK((visited == std::vector<Pair>{{1, 30}}));
+                AKK_TEST_CHECK(Payload::reads == (budget == 0 ? 3 : 1));
+                AKK_TEST_CHECK((left.joinOn<&Left::code, &Right::code>(right, options).select(project).toVector() == matches));
+            }
+        }
+
+        auto writer = db->table<&Right::id>("join_algorithm_right");
+        for (const auto algorithm : {JoinAlgorithm::hash, JoinAlgorithm::sortMerge}) {
+            const auto concurrent = [&](const Left& a, const Right&) {
+                if (a.id == 1) {
+                    std::async(std::launch::async, [&] { writer.put({40, "new value", {40}}); }).get();
+                }
+                return true;
+            };
+            const JoinOptions options{algorithm};
+            const auto query = left.joinOn<&Left::code, &Right::code>(right, options, concurrent);
+            AKK_TEST_CHECK(query.select(project).toVector() == matches);
+            const auto latest = left.joinOn<&Left::code, &Right::code>(right, options).select(project).toVector();
+            AKK_TEST_CHECK((latest == std::vector<Pair>{{1, 30}, {2, 10}, {4, 10}}));
+            writer.put({40, binary, {40}});
+        }
+    }
+
+    void checkReferenceReadCut() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto authors = db->table<&JoinAuthor::id>("reference_read_cut_authors");
+        auto writer = db->table<&JoinAuthor::id>("reference_read_cut_authors");
+        auto posts = db->table<&JoinPost::id>("reference_read_cut_posts");
+        posts.bindRef<&JoinPost::author>(authors);
+        authors.put({1, "Before move"});
+        posts.put({10, 1, akkaradb::ref<JoinAuthor>(1), {1}});
+        posts.put({20, 1, akkaradb::ref<JoinAuthor>(1), {2}});
+
+        const auto join = posts.joinOn<&JoinPost::authorId, &JoinAuthor::id>(authors);
+        const auto observed = join.select([&](const JoinPost& post, const JoinAuthor& author) {
+            if (post.id == 10) {
+                std::async(std::launch::async, [&] { writer.updatePrimaryKey(1, {2, "After move"}); }).get();
+            }
+            AKK_TEST_CHECK(post.author.id() == author.id && post.author->name == author.name);
+            return post.author->name;
+        }).toVector();
+        AKK_TEST_CHECK((observed == std::vector<std::string>{"Before move", "Before move"}));
+        AKK_TEST_CHECK(join.count() == 0);
+
+        const auto current = posts.query().select([](const JoinPost& post) {
+            return std::pair{post.author.id(), post.author->name};
+        }).toVector();
+        using Resolved = std::pair<uint64_t, std::string>;
+        AKK_TEST_CHECK((current == std::vector<Resolved>{{2, "After move"}, {2, "After move"}}));
+        writer.remove(2);
+        const auto neverDereference = [](const JoinPost& post) {
+            return post.id > 20 && post.author->name == "After move";
+        };
+        AKK_TEST_CHECK(!posts.query(neverDereference).any());
+        bool missing = false;
+        try { (void)posts.query([](const JoinPost& post) { return post.author->id == 2; }).first(); }
+        catch (const std::runtime_error& error) {
+            missing = std::string_view{error.what()} == "AkkaraDB Ref: referenced entity was not found";
+        }
+        AKK_TEST_CHECK(missing);
+    }
+
+    void checkRefBatchAndProjection() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto schema = db->schema().table<&QueryRefTarget::id>("query_ref_targets")
+            .table<&QueryRefSource::id>("query_ref_sources").open();
+        auto& targets = schema.table<QueryRefTarget>();
+        auto& sources = schema.table<QueryRefSource>();
+        using akkaradb::ref;
+        targets.put({1, "First", {1}});
+        targets.put({2, "Second", {2}});
+        targets.put({3, "Removed", {3}});
+        sources.put({1, ref<QueryRefTarget>(1), ref<QueryRefTarget>(2), ref<QueryRefTarget>(1), ref<QueryRefTarget>(3)});
+        targets.remove(3);
+
+        Payload::reads = 0;
+        const auto project = [&](const QueryRefSource& source) {
+            const std::array refs{source.first, source.second, source.duplicate, source.missing};
+            akkaradb::query::prefetchRefs(std::span<const akkaradb::Ref<QueryRefTarget>>{refs});
+            AKK_TEST_CHECK(std::ranges::none_of(refs, &akkaradb::Ref<QueryRefTarget>::loaded));
+            targets.put({1, "Updated", {4}});
+            const auto first = akkaradb::query::refField<&QueryRefTarget::name>(refs[0]);
+            const auto second = akkaradb::query::refField<&QueryRefTarget::name>(refs[1]);
+            AKK_TEST_CHECK(Payload::reads == 0);
+            AKK_TEST_CHECK(!refs[0].loaded() && !refs[1].loaded());
+            AKK_TEST_CHECK(refs[2]->name == first && refs[2].loaded());
+            bool missing = false;
+            try { (void)akkaradb::query::refField<&QueryRefTarget::name>(refs[3]); }
+            catch (const std::runtime_error&) { missing = true; }
+            AKK_TEST_CHECK(missing);
+            return std::pair{first, second};
+        };
+        using Names = std::pair<std::string, std::string>;
+        AKK_TEST_CHECK((sources.query().select(project).toVector() == std::vector<Names>{{"First", "Second"}}));
+        const auto latest = [](const QueryRefSource& source) {
+            return akkaradb::query::refField<&QueryRefTarget::name>(source.first);
+        };
+        AKK_TEST_CHECK((sources.query().select(latest).first() == "Updated"));
+        Payload::reads = 0;
+        AKK_TEST_CHECK(sources.query([](const QueryRefSource& source) {
+            return akkaradb::query::refField<&QueryRefTarget::name>(source.first) == "Updated";
+        }).count() == 1);
+        AKK_TEST_CHECK(Payload::reads == 0);
+
+        const auto outsideQuery = sources.get(1);
+        AKK_TEST_CHECK(outsideQuery && !outsideQuery->first.loaded());
+        AKK_TEST_CHECK(akkaradb::query::refField<&QueryRefTarget::name>(outsideQuery->first) == "Updated");
+        AKK_TEST_CHECK(!outsideQuery->first.loaded() && Payload::reads == 1);
     }
 
     void checkBufferedReferences() {
@@ -1838,6 +2029,9 @@ int main() {
     checkJoinsAndReferences();
     checkRawJoinResidual();
     checkOuterJoins();
+    checkJoinAlgorithms();
+    checkReferenceReadCut();
+    checkRefBatchAndProjection();
     checkBufferedReferences();
     checkExtendedPredicatesAndRelationalQuery();
     checkCostBasedIntersection();

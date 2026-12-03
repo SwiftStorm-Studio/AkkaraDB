@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -38,6 +39,23 @@
 namespace akkaradb::query::detail {
     template <typename T>
     inline constexpr bool usesQueryOffsets = requires { requires binpack::TypeAdapter<T>::usesAggregateOffsets; };
+
+    template <auto Member>
+    [[nodiscard]] consteval std::optional<size_t> queryFieldIndex() {
+#if BOOST_PFR_CORE_NAME_ENABLED
+        using Entity = binpack::detail::classOf<Member>;
+        if constexpr (std::is_aggregate_v<Entity> && usesQueryOffsets<Entity>) {
+            constexpr auto names = boost::pfr::names_as_array<Entity>();
+            constexpr auto name = binpack::detail::memberName<Member>();
+            constexpr auto index = static_cast<size_t>(std::ranges::find(names, name) - names.begin());
+            if constexpr (index < names.size()) {
+                using Field = std::remove_cvref_t<boost::pfr::tuple_element_t<index, Entity>>;
+                if constexpr (std::same_as<Field, binpack::detail::memberOf<Member>>) { return index; }
+            }
+        }
+#endif
+        return std::nullopt;
+    }
 
     template <typename T>
     inline constexpr size_t queryWireWidth = binpack::detail::fixedEncodedWidth<T>;
@@ -719,6 +737,47 @@ namespace akkaradb::query::detail {
     template <typename Entity, typename Function>
     [[nodiscard]] auto makeAotSelector(Function function) {
         return AotSelector<Entity, Function>{std::move(function)};
+    }
+}
+
+namespace akkaradb::query {
+    // Resolve unloaded references in the active read cut without changing the Ref objects.
+    template <std::ranges::contiguous_range Range>
+        requires std::ranges::sized_range<Range> && isRef<std::ranges::range_value_t<Range>>
+    void prefetchRefs(Range&& references) {
+        using Reference = std::ranges::range_value_t<Range>;
+        using T = typename RefTarget<Reference>::Type;
+        using Lookup = typename detail::QueryRefBinding<T>::Lookup;
+        auto refs = std::span<const Reference>{references};
+        while (!refs.empty()) {
+            const auto chunk = refs.first(std::min(refs.size(), detail::refLookupBatchSize));
+            std::map<const detail::QueryRefBinding<T>*, std::vector<Lookup>> groups;
+            for (const auto& ref : chunk) {
+                if (const auto* binding = detail::RefAccess::queryBinding(ref)) {
+                    groups[binding].push_back(detail::RefAccess::lookup(ref));
+                }
+            }
+            for (const auto& [binding, lookups] : groups) { binding->queryPrefetchRefs(lookups); }
+            refs = refs.subspan(chunk.size());
+        }
+    }
+
+    // Return an owning field value without marking the source Ref loaded.
+    template <auto Member, typename T>
+        requires std::same_as<binpack::detail::classOf<Member>, T>
+    [[nodiscard]] auto refField(const Ref<T>& ref) {
+        using Value = binpack::detail::memberOf<Member>;
+        static_assert(std::is_arithmetic_v<Value> || std::is_enum_v<Value> || std::same_as<Value, std::string>,
+            "AkkaraDB query Ref fields must be scalars, enums, or std::string");
+        if constexpr (constexpr auto index = detail::queryFieldIndex<Member>()) {
+            if (const auto* binding = detail::RefAccess::queryBinding(ref)) {
+                if (const auto selected = binding->queryRefBytes(detail::RefAccess::lookup(ref))) {
+                    if (!*selected) { throw std::runtime_error("AkkaraDB Ref: referenced entity was not found"); }
+                    return detail::RawRecord<T>{**selected}.template field<*index>();
+                }
+            }
+        }
+        return detail::RefAccess::readMaterializedField<Member>(ref);
     }
 }
 

@@ -11,12 +11,16 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <typeindex>
 #include <utility>
+#include <vector>
 
 namespace akkaradb::binpack {
     template <typename T> struct TypeAdapter;
@@ -163,6 +167,32 @@ namespace akkaradb {
             [[nodiscard]] virtual RefBindingBase* findRefBinding(std::type_index entityType) const = 0;
     };
 
+    namespace query::detail {
+        using RefBytes = std::shared_ptr<const std::vector<uint8_t>>;
+        inline constexpr size_t refLookupBatchSize = 64;
+
+        template <typename Key>
+        struct RefLookup {
+            RowId rowId;
+            const Key* key;
+        };
+
+        // Only table bindings with access to the query read cut implement this capability.
+        template <typename T>
+        class QueryRefBinding {
+            public:
+                using Lookup = RefLookup<typename RefTraits<T>::Key>;
+
+                [[nodiscard]] virtual std::optional<RefBytes> queryRefBytes(Lookup lookup) const = 0;
+                virtual void queryPrefetchRefs(std::span<const Lookup> lookups) const = 0;
+
+            protected:
+                ~QueryRefBinding() = default;
+        };
+
+        struct RefAccess;
+    }
+
     template <typename T>
     class Ref {
         public:
@@ -266,6 +296,8 @@ namespace akkaradb {
             [[nodiscard]] T& operator*() { return value(); }
 
         private:
+            friend struct query::detail::RefAccess;
+
             void ensureKeyKnown() const {
                 if (keyKnown_) { return; }
                 if (loaded_) {
@@ -292,18 +324,19 @@ namespace akkaradb {
 
             void ensureLoaded() const {
                 if (loaded_) { return; }
-                if (binding_ == nullptr) { throw std::runtime_error("AkkaraDB Ref: detached reference cannot be resolved"); }
                 std::optional<T> resolved;
-                if (rowIdKnown_) { resolved = binding_->getByRowId(rowId_); }
-                else {
-                    ensureKeyKnown();
-                    resolved = binding_->get(key_);
-                }
-                if (!resolved) { throw std::runtime_error("AkkaraDB Ref: referenced entity was not found"); }
+                resolveValueInto(resolved);
                 value_ = std::move(*resolved);
                 key_ = RefTraits<T>::keyOf(*value_);
                 keyKnown_ = true;
                 loaded_ = true;
+            }
+
+            void resolveValueInto(std::optional<T>& resolved) const {
+                if (binding_ == nullptr) { throw std::runtime_error("AkkaraDB Ref: detached reference cannot be resolved"); }
+                if (!rowIdKnown_ && !keyKnown_) { throw std::runtime_error("AkkaraDB Ref: key is not available"); }
+                resolved = rowIdKnown_ ? binding_->getByRowId(rowId_) : binding_->get(key_);
+                if (!resolved) { throw std::runtime_error("AkkaraDB Ref: referenced entity was not found"); }
             }
 
             mutable Key key_{};
@@ -315,6 +348,29 @@ namespace akkaradb {
             mutable bool rowIdKnown_ = false;
             mutable bool keyKnown_ = false;
     };
+
+    namespace query::detail {
+        struct RefAccess {
+            template <typename T>
+            [[nodiscard]] static const QueryRefBinding<T>* queryBinding(const Ref<T>& ref) noexcept {
+                if (ref.loaded_ || (!ref.rowIdKnown_ && !ref.keyKnown_)) { return nullptr; }
+                return dynamic_cast<const QueryRefBinding<T>*>(ref.binding_);
+            }
+
+            template <typename T>
+            [[nodiscard]] static RefLookup<typename Ref<T>::Key> lookup(const Ref<T>& ref) noexcept {
+                return {ref.rowIdKnown_ ? ref.rowId_ : 0, ref.keyKnown_ ? &ref.key_ : nullptr};
+            }
+
+            template <auto Member, typename T>
+            [[nodiscard]] static auto readMaterializedField(const Ref<T>& ref) {
+                if (ref.loaded_) { return (*ref.value_).*Member; }
+                std::optional<T> entity;
+                ref.resolveValueInto(entity);
+                return (*entity).*Member;
+            }
+        };
+    }
 
     template <typename T>
     [[nodiscard]] Ref<T> ref(typename Ref<T>::Key id) { return Ref<T>{std::move(id)}; }

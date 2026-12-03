@@ -80,6 +80,11 @@ namespace akkaradb {
         const Row* operator->() const;
     };
 
+    namespace query {
+        template <auto Field, typename Target>
+        auto refField(const Ref<Target>&) -> std::remove_cvref_t<decltype(std::declval<const Target&>().*Field)>;
+    }
+
     template <typename Row>
     struct PackedTable {
         using Entity = Row;
@@ -111,9 +116,30 @@ namespace akkaradb {
             (void)predicate(left, right);
         }
 
+        template <typename Right, typename Predicate>
+        void leftJoin(const PackedTable<Right>& table, Predicate&& predicate) const {
+            join(table, static_cast<Predicate&&>(predicate));
+        }
+        template <typename Right, typename Predicate>
+        void rightJoin(const PackedTable<Right>& table, Predicate&& predicate, size_t = 0) const {
+            join(table, static_cast<Predicate&&>(predicate));
+        }
+        template <typename Right, typename Predicate>
+        void fullJoin(const PackedTable<Right>& table, Predicate&& predicate, size_t = 0) const {
+            join(table, static_cast<Predicate&&>(predicate));
+        }
+        template <typename Right, typename Predicate>
+        void semiJoin(const PackedTable<Right>& table, Predicate&& predicate) const {
+            join(table, static_cast<Predicate&&>(predicate));
+        }
+        template <typename Right, typename Predicate>
+        void antiJoin(const PackedTable<Right>& table, Predicate&& predicate) const {
+            join(table, static_cast<Predicate&&>(predicate));
+        }
+
         template <auto LeftField, auto RightField, unsigned RawIndex = 0, typename Right, typename Predicate>
         void joinOn(const PackedTable<Right>& table, Predicate&& predicate) const {
-            static_assert(std::is_same_v<decltype(LeftField), int Row::*>);
+            static_assert(std::is_member_object_pointer_v<decltype(LeftField)>);
             join(table, static_cast<Predicate&&>(predicate));
         }
     };
@@ -225,6 +251,11 @@ struct EnumRow { std::vector<ObservedEnum> values; };
 struct JoinBase { int id; };
 struct JoinDerived : JoinBase { int ownKey; };
 struct JoinMutable { mutable int id; };
+struct JoinFloating { double score; };
+struct JoinStringTraits : std::char_traits<char> {};
+using JoinCustomString = std::basic_string<char, JoinStringTraits>;
+bool operator==(const JoinCustomString&, const JoinCustomString&) { return true; }
+struct JoinCustomStringRow { JoinCustomString key; };
 struct StringCollectionRow { std::vector<std::string> tags; };
 template <>
 struct akkaradb::Ref<CustomTarget> {
@@ -519,5 +550,39 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
             });
         });
     });
+#elif CONTRACT_CASE == 62
+    table.join(table, [](const ContractRow& lhs, const ContractRow& rhs) {
+        if (rhs.id != lhs.id) { return false; }
+        return lhs.level.value() > rhs.age;
+    });
+    table.join(table, [](const ContractRow& lhs, const ContractRow& rhs) {
+        return lhs.label == rhs.label && lhs.id > rhs.age;
+    });
+    table.join(table, [](const ContractRow& lhs, const ContractRow& rhs) {
+        if (lhs.label != rhs.label) { return false; }
+        return lhs.age > rhs.id;
+    });
+    table.join(table, [](const ContractRow& lhs, const ContractRow& rhs) {
+        return lhs.level.value() > 0 && lhs.id == rhs.id;
+    });
+    table.join(table, [](const auto& lhs, const auto& rhs) { return lhs.age < rhs.id; });
+    table.join(table, [](const auto& lhs, const auto& rhs) {
+        if (!(lhs.id == rhs.id)) { return false; }
+        return lhs.age < rhs.id;
+    });
+    const akkaradb::PackedTable<JoinFloating> floats;
+    floats.join(floats, [](const JoinFloating& lhs, const JoinFloating& rhs) { return lhs.score == rhs.score; });
+    table.template join<ContractRow>(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id == rhs.id; });
+    const akkaradb::PackedTable<JoinCustomStringRow> custom;
+    custom.join(custom, [](const JoinCustomStringRow& lhs, const JoinCustomStringRow& rhs) { return lhs.key == rhs.key; });
+#elif CONTRACT_CASE == 63
+    table.leftJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id < rhs.id; });
+    table.rightJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id == rhs.id; });
+    table.fullJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id == rhs.id; }, 1024);
+    table.semiJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id < rhs.id; });
+    table.antiJoin(table, [](const auto& lhs, const auto& rhs) { return lhs.id > rhs.id; });
+    table.leftJoin(table, [](const ContractRow& lhs, const ContractRow& rhs) { return lhs.id < rhs.id && ++globalState > 0; });
+#elif CONTRACT_CASE == 64
+    table.query([](const ContractRow& row) { return akkaradb::query::refField<&Contact::name>(row.contact).starts_with("x"); });
 #endif
 }

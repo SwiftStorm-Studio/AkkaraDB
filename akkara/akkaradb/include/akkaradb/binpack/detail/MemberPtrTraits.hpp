@@ -30,7 +30,7 @@ namespace akkaradb::binpack::detail {
     using memberOf = typename MemberPtrTraits<decltype(MPtr)>::MemberType;
 
     template <auto MPtr>
-    [[nodiscard]] inline std::string_view memberName() noexcept {
+    [[nodiscard]] constexpr std::string_view memberName() noexcept {
         #if defined(_MSC_VER)
         const std::string_view sig = __FUNCSIG__; auto end = std::string_view::npos; auto cc = std::string_view::npos; const auto ampLt =
             sig.rfind("<&"); if (ampLt != std::string_view::npos) {

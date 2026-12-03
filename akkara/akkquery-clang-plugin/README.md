@@ -156,18 +156,31 @@ comparators remain ordinary C++ callables.
 ## Join predicates
 
 An inline `left.join(right, [](const Left& lhs, const Right& rhs) { ... })`
-predicate can use native C++ code. For a single return expression that starts
-with a direct equality between same-type integral fields, the plugin selects
-the `joinOn` entry point. An eligible typed predicate uses separate raw
-field scopes for both rows and retains the original comparison and
-short-circuit order. The evaluator also works if the index lookup falls
-back to a nested loop. Entity-dependent predicates use decoded rows.
-Inherited and mutable members are ineligible as extracted join
-keys. Inline generic JOIN predicates are validated and evaluated on decoded
-entities. JOIN `where()` and `select()` and named JOIN predicates execute
-as ordinary C++ callables. Without the plugin, `joinOn<&Left::field, &Right::field>(right)`
-declares the same index opportunity explicitly. The join uses a shared read
-cut for both tables and any references resolved during evaluation.
+predicate can use native C++ code. A leading equality on same-type integral
+fields or standard strings can select the `joinOn` entry point. A leading
+`if (lhs.key != rhs.key) return false;` can also supply an integral equality
+lookup. Extraction preserves preceding conditions, comparison semantics,
+and short-circuit order. Inherited and mutable members are ineligible as
+extracted keys.
+
+Eligible typed and const-reference generic ON predicates use independent
+raw field scopes for both rows. These scopes work with index lookups and
+ordinary nested-loop scans, including in outer, semi, and anti joins.
+Entity-dependent predicates use decoded rows. JOIN `where()`, `select()`,
+and named predicates execute as ordinary C++ callables.
+
+`joinOn<&Left::field, &Right::field>(right)` declares an equality lookup
+without requiring the plugin. Pass `query::JoinOptions{query::JoinAlgorithm::hash}`
+or `query::JoinOptions{query::JoinAlgorithm::sortMerge}` as the second argument
+to request a bounded buffered inner join. The join uses a shared read cut
+for both inputs and any references resolved during evaluation.
+
+Ordinary `row.author->name` reads use the query's reference snapshot and
+preserve the reference's load state transitions. Use
+`akkaradb::query::refField<&Author::name>(row.author)` to read an owned field
+value without loading the original reference. A named callable can use
+`akkaradb::query::prefetchRefs` on a span of references to warm the same
+query's bounded cache before accessing the targets.
 
 Fixed-width reads use the adapter's `fixedEncodedWidth` guarantee.
 Lazy fixed-width collections and optional presence checks also require

@@ -260,6 +260,10 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
                     reserved = true;
                 }
                 AKK_CLUSTER_CHECK(reserved);
+                const std::array refs{pair.first.authorRef};
+                akkaradb::query::prefetchRefs(std::span<const akkaradb::Ref<Author>>{refs});
+                AKK_CLUSTER_CHECK(akkaradb::query::refField<&Author::rank>(refs.front()) == pair.second.rank);
+                AKK_CLUSTER_CHECK(!refs.front().loaded());
                 return std::pair{pair.first.id, pair.first.authorRef->rank};
             }).toVector();
         AKK_CLUSTER_CHECK(buffered == joined);

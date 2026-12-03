@@ -84,13 +84,15 @@ template <QueryJoinKind Kind = QueryJoinKind::inner, auto RightKey, typename Pre
         else if (engine::detail::QueryIndexReader::supportsClusterTransactions(*engine_)) { snapshot->useTransaction(); }
         else { throw engine::TransactionSnapshotUnavailable("AkkaraDB query: consistent join is unavailable"); }
         const query::detail::QueryReadContext::Scope refs{snapshot};
+        // A buffered probe builds independent state for each traversal of a copied query.
+        auto probe = visitRight;
         [[maybe_unused]] std::conditional_t<keepsUnmatchedRight,
             std::set<std::vector<uint8_t>, JoinKeyLess>, std::tuple<>> matchedRight;
         [[maybe_unused]] size_t keyBytes = 0;
         const auto bounds = tableAccess();
         const bool finished = visitJoinRows(*snapshot, bounds.start, bounds.end, [&](QueryRow& left) {
             [[maybe_unused]] bool matched = false;
-            [[maybe_unused]] const bool completed = visitRight(*other, *snapshot, useIndex ? index : std::nullopt, left, [&](auto& candidate) {
+            [[maybe_unused]] const bool completed = probe(*other, *snapshot, useIndex ? index : std::nullopt, left, [&](auto& candidate) {
                 if (!evaluateJoin(queryCallable(test), left, candidate)) { return true; }
                 if constexpr (Kind != QueryJoinKind::inner) { matched = true; }
                 if constexpr (keepsUnmatchedRight) {
@@ -173,6 +175,21 @@ template <auto RightKey, typename Predicate>
 }
 
 private:
+template <auto LeftField, auto RightField, typename Right, typename Predicate>
+[[nodiscard]] static auto makeJoinMatcher(Predicate&& predicate) {
+    static_assert(std::is_same_v<binpack::detail::classOf<LeftField>, Entity> &&
+        std::is_same_v<binpack::detail::classOf<RightField>, Right>, "Join fields must belong to their tables");
+    if constexpr (query::detail::hasAotJoinGuard<LeftField, RightField, std::remove_cvref_t<Predicate>>) {
+        // The generated callable still begins with this equality.
+        return std::forward<Predicate>(predicate);
+    }
+    else {
+        return [test = keepQueryCallable(std::forward<Predicate>(predicate))](const Entity& lhs, const Right& rhs) {
+            return (lhs.*LeftField == rhs.*RightField) && std::invoke(queryCallable(test), lhs, rhs);
+        };
+    }
+}
+
 template <auto Field, size_t RawIndex>
 [[nodiscard]] static const auto& joinKey(QueryRow& row) {
     if constexpr (RawIndex != query::detail::unlimitedQueryRows && query::detail::usesQueryOffsets<Entity>) {
@@ -219,6 +236,54 @@ template <auto LeftField, auto RightField, size_t RawIndex, auto RightKey, typen
         }, index);
 }
 
+template <typename Key, auto RightKey>
+[[nodiscard]] auto bufferedJoinProbe(query::JoinOptions options, query::detail::JoinKeyReader<Key> leftReader,
+    query::detail::JoinKeyReader<Key> rightReader) const {
+    using BufferedRows = query::detail::BufferedJoinRows<Key>;
+    return [this, options, leftReader, rightReader, buffer = std::shared_ptr<BufferedRows>{}, initialized = false]
+        (const PackedTable<RightKey>& table, query::detail::QueryReadContext& snapshot, const auto&, QueryRow& lhs, auto&& yield) mutable {
+        if (!initialized) {
+            initialized = true;
+            if (leftReader && rightReader && options.bufferBudget &&
+                engine::detail::QueryIndexReader::supported(*engine_)) {
+                try {
+                    buffer = std::make_shared<BufferedRows>(options);
+                    const auto rightBounds = table.tableAccess();
+                    const bool readRight = table.visitJoinRows(snapshot, rightBounds.start, rightBounds.end, [&](auto& row) {
+                        return buffer->addRight(row.encodedKey(), row.encodedValue(), rightReader);
+                    });
+                    const bool joined = readRight && buffer->merge([&](auto emitKey) {
+                        const auto leftBounds = tableAccess();
+                        return visitJoinRows(snapshot, leftBounds.start, leftBounds.end, [&](auto& row) {
+                            const auto field = leftReader(row.encodedValue());
+                            if (!field) { return false; }
+                            emitKey(*field);
+                            return true;
+                        });
+                    });
+                    if (!joined) { buffer.reset(); }
+                }
+                catch (const query::detail::JoinBufferExhausted&) { buffer.reset(); }
+            }
+        }
+        if (buffer) {
+            core::BufferArena cache{1024};
+            const auto visited = buffer->visit([&] { return leftReader(lhs.encodedValue()); },
+                [&](std::span<const uint8_t> key, std::span<const uint8_t> value) {
+                    const bool next = [&] {
+                        typename PackedTable<RightKey>::QueryRow row{&table, {key, value}, cache};
+                        return yield(row);
+                    }();
+                    cache.reset();
+                    return next;
+                });
+            if (visited) { return *visited; }
+        }
+        const auto rightBounds = table.tableAccess();
+        return table.visitJoinRows(snapshot, rightBounds.start, rightBounds.end, yield);
+    };
+}
+
 public:
 // The rewriter supplies RawIndex after resolving LeftField in the entity layout.
 template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unlimitedQueryRows, auto RightKey, typename Predicate>
@@ -226,19 +291,7 @@ template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unli
     using LeftValue = binpack::detail::memberOf<LeftField>;
     using RightValue = binpack::detail::memberOf<RightField>;
     using Right = typename PackedTable<RightKey>::Entity;
-    static_assert(std::is_same_v<binpack::detail::classOf<LeftField>, Entity> &&
-        std::is_same_v<binpack::detail::classOf<RightField>, Right>, "Join fields must belong to their tables");
-    auto matches = [&] {
-        if constexpr (query::detail::hasAotJoinGuard<LeftField, RightField, std::remove_cvref_t<Predicate>>) {
-            // The generated callable still begins with this equality.
-            return std::forward<Predicate>(predicate);
-        }
-        else {
-            return [test = keepQueryCallable(std::forward<Predicate>(predicate))](const Entity& lhs, const Right& rhs) {
-                return (lhs.*LeftField == rhs.*RightField) && std::invoke(queryCallable(test), lhs, rhs);
-            };
-        }
-    }();
+    auto matches = makeJoinMatcher<LeftField, RightField, Right>(std::forward<Predicate>(predicate));
     constexpr bool indexable = std::is_same_v<LeftValue, RightValue> &&
         ((std::is_integral_v<LeftValue> && sizeof(LeftValue) <= 8) || std::is_same_v<LeftValue, std::string>);
     if constexpr (indexable && std::is_same_v<decltype(RightField), decltype(RightKey)>) {
@@ -262,4 +315,31 @@ template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unli
 template <auto LeftField, auto RightField, auto RightKey>
 [[nodiscard]] auto joinOn(const PackedTable<RightKey>& right) const {
     return joinOn<LeftField, RightField>(right, [](const Entity&, const typename PackedTable<RightKey>::Entity&) { return true; });
+}
+
+template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unlimitedQueryRows, auto RightKey, typename Predicate>
+[[nodiscard]] auto joinOn(const PackedTable<RightKey>& right, query::JoinOptions options, Predicate&& predicate) const {
+    using LeftValue = binpack::detail::memberOf<LeftField>;
+    using RightValue = binpack::detail::memberOf<RightField>;
+    using Right = typename PackedTable<RightKey>::Entity;
+    if (options.algorithm != query::JoinAlgorithm::hash && options.algorithm != query::JoinAlgorithm::sortMerge) {
+        throw std::invalid_argument("AkkaraDB query: invalid buffered JOIN algorithm");
+    }
+    if constexpr (std::is_same_v<LeftValue, RightValue> && query::detail::supportsBufferedJoinKey<LeftValue>) {
+        using Key = query::detail::BufferedJoinKey<LeftValue>;
+        auto probe = bufferedJoinProbe<Key, RightKey>(options, query::detail::findJoinKeyReader<LeftField>(),
+            query::detail::findJoinKeyReader<RightField>());
+        return makeJoin(right, makeJoinMatcher<LeftField, RightField, Right>(std::forward<Predicate>(predicate)),
+            std::move(probe));
+    }
+    else {
+        return makeScanJoin<QueryJoinKind::inner>(right,
+            makeJoinMatcher<LeftField, RightField, Right>(std::forward<Predicate>(predicate)));
+    }
+}
+
+template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unlimitedQueryRows, auto RightKey>
+[[nodiscard]] auto joinOn(const PackedTable<RightKey>& right, query::JoinOptions options) const {
+    return joinOn<LeftField, RightField, RawIndex>(right, options,
+        [](const Entity&, const typename PackedTable<RightKey>::Entity&) { return true; });
 }

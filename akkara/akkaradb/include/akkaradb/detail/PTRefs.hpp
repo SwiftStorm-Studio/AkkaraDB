@@ -77,6 +77,45 @@ template <typename T>
     else { return false; }
 }
 
+[[nodiscard]] std::optional<query::detail::RefBytes> queryRefBytes(query::detail::RefLookup<PK> lookup) const {
+    auto* context = query::detail::QueryReadContext::active(*engine_);
+    if (!context) { return std::nullopt; }
+    std::vector<uint8_t> encoded;
+    if (lookup.rowId != 0) {
+        const auto key = queryRefKey(lookup.rowId);
+        if (!key) { return query::detail::RefBytes{}; }
+        makePkKey(*key, encoded);
+    }
+    else { makePkKey(*lookup.key, encoded); }
+    return context->getRef(std::move(encoded));
+}
+
+void queryPrefetchRefs(std::span<const query::detail::RefLookup<PK>> lookups) const {
+    auto* context = query::detail::QueryReadContext::active(*engine_);
+    if (!context) { return; }
+    using Batch = query::detail::QueryReadContext::RefBatch;
+    Batch mappings;
+    Batch rows;
+    const auto queueRow = [&](const PK& key) {
+        std::vector<uint8_t> encoded;
+        makePkKey(key, encoded);
+        rows.try_emplace(std::move(encoded));
+    };
+    for (const auto& lookup : lookups) {
+        if (lookup.rowId != 0) {
+            std::vector<uint8_t> encoded;
+            makeRowIdToPkKey(lookup.rowId, encoded);
+            mappings.try_emplace(std::move(encoded));
+        }
+        else { queueRow(*lookup.key); }
+    }
+    context->getRefs(mappings);
+    for (const auto& mapping : mappings) {
+        if (const auto& bytes = mapping.second) { queueRow(decodePrimaryKeyBytes(*bytes)); }
+    }
+    context->getRefs<false>(rows);
+}
+
 [[nodiscard]] std::optional<Entity> queryRefGet(const PK& key) const {
     auto* context = query::detail::QueryReadContext::active(*engine_);
     if (!context) { return get(key); }

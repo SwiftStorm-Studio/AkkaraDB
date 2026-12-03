@@ -73,6 +73,15 @@ namespace akkaradb::engine {
         return AkkEngine::Transaction::Impl::snapshotGetInto(*state_->snapshot, key, value);
     }
 
+    std::vector<AkkEngine::BatchGetResult> detail::QueryIndexReader::getBatch(
+        std::span<const std::span<const uint8_t>> keys) const {
+        std::vector<AkkEngine::BatchGetResult> results(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            results[i].found = getInto(keys[i], results[i].value);
+        }
+        return results;
+    }
+
     core::ArenaGenerator<AkkEngine::ScanRecordView> detail::QueryIndexReader::scan(
         core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end) const {
         return AkkEngine::Transaction::Impl::scanRows(state_->snapshot, {}, {start.begin(), start.end()}, {end.begin(), end.end()}, arena);

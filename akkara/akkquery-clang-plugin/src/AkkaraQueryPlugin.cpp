@@ -171,6 +171,22 @@ namespace akkara::query_plugin {
             return oneOf(method->getNameAsString(), {"operator->", "operator*", "value", "id", "rowId"});
         }
 
+        [[nodiscard]] bool isRefField(const clang::FunctionDecl* function) {
+            if (function == nullptr || function->getIdentifier() == nullptr || function->getName() != "refField" ||
+                !inNamespace(function->getDeclContext(), "akkaradb::query") || function->getNumParams() != 1 ||
+                function->getTemplateSpecializationKind() == clang::TSK_ExplicitSpecialization) { return false; }
+            const auto* arguments = function->getTemplateSpecializationArgs();
+            if (!arguments || arguments->size() != 2 || arguments->get(0).getKind() != clang::TemplateArgument::Declaration ||
+                !llvm::isa<clang::FieldDecl>(arguments->get(0).getAsDecl())) { return false; }
+            const auto parameter = function->getParamDecl(0)->getType();
+            const auto target = parameter->getPointeeType();
+            const auto* ref = target.isNull() ? nullptr :
+                llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(target->getAsCXXRecordDecl());
+            return parameter->isLValueReferenceType() && target.isConstQualified() && !target.isVolatileQualified() &&
+                ref != nullptr && ref->getQualifiedNameAsString() == "akkaradb::Ref" && !ref->isExplicitSpecialization() &&
+                !llvm::isa<clang::ClassTemplatePartialSpecializationDecl*>(ref->getSpecializedTemplateOrPartial());
+        }
+
         [[nodiscard]] bool isReadOnlyCall(const clang::CallExpr* call) {
             const auto* callee = call->getDirectCallee();
             if (callee == nullptr) { return false; }
@@ -368,16 +384,20 @@ namespace akkara::query_plugin {
             return stmt == nullptr ? nullptr : stmt->getRetValue();
         }
 
-        [[nodiscard]] const clang::FunctionTemplateDecl* plainGenericConstReference(const clang::LambdaExpr& lambda) {
+        [[nodiscard]] const clang::FunctionTemplateDecl* plainGenericConstReference(const clang::LambdaExpr& lambda,
+            unsigned parameterCount = 1) {
             const auto* op = lambda.getCallOperator();
             const auto* templ = op->getDescribedFunctionTemplate();
-            if (op->getNumParams() != 1 || templ == nullptr || templ->getTemplateParameters()->size() != 1 ||
+            if (op->getNumParams() != parameterCount || templ == nullptr || templ->getTemplateParameters()->size() != parameterCount ||
                 op->getTrailingRequiresClause()) { return nullptr; }
-            const auto* invented = llvm::dyn_cast<clang::TemplateTypeParmDecl>(templ->getTemplateParameters()->getParam(0));
-            const auto type = op->getParamDecl(0)->getType();
-            return invented && invented->isImplicit() && !invented->hasTypeConstraint() && type->isLValueReferenceType() &&
-                type->getPointeeType().isConstQualified() && !type->getPointeeType().isVolatileQualified() &&
-                type->getPointeeType()->getAs<clang::TemplateTypeParmType>() ? templ : nullptr;
+            for (unsigned index = 0; index < parameterCount; ++index) {
+                const auto* invented = llvm::dyn_cast<clang::TemplateTypeParmDecl>(templ->getTemplateParameters()->getParam(index));
+                const auto type = op->getParamDecl(index)->getType();
+                if (!invented || !invented->isImplicit() || invented->hasTypeConstraint() || !type->isLValueReferenceType() ||
+                    !type->getPointeeType().isConstQualified() || type->getPointeeType().isVolatileQualified() ||
+                    !type->getPointeeType()->getAs<clang::TemplateTypeParmType>()) { return nullptr; }
+            }
+            return templ;
         }
 
         [[nodiscard]] bool unknownCallable(const clang::Expr* expr, const clang::ASTContext& ast) {
@@ -756,11 +776,11 @@ namespace akkara::query_plugin {
                         // Math calls can depend on the floating-point environment and update errno or FP flags.
                         effects.observesExternalState |= callee->getReturnType()->isRealFloatingType();
                     }
-                    else if (isRefObserver(method)) {
+                    else if (isRefObserver(method) || isRefField(callee)) {
                         effects.mayThrow = true;
                         effects.observesExternalState = true;
                         effects.requiresDecodedEntity = true;
-                        effects.borrowsRowStorage |= isBorrowedType(method->getReturnType());
+                        effects.borrowsRowStorage |= isBorrowedType(callee->getReturnType());
                     }
                     else if (!validateFunction(callee, call.getExprLoc(), effects)) { return false; }
 
@@ -851,7 +871,7 @@ namespace akkara::query_plugin {
                       parameterIndex_{parameterIndex} {}
 
                 [[nodiscard]] bool analyze(const PredicateEffects& effects, bool projection, bool joinScope = false) {
-                    if (lambda_.isGenericLambda() && genericEntityType_.empty()) {
+                    if (lambda_.isGenericLambda() && (joinScope ? op_ == lambda_.getCallOperator() : genericEntityType_.empty())) {
                         return fallback("generic lambda keeps its original instantiated entity type");
                     }
                     if (effects.requiresDecodedEntity) { return fallback("predicate requires the original entity or callable lifetime"); }
@@ -892,9 +912,11 @@ namespace akkara::query_plugin {
                         return fallback("predicate uses the entity or a field in a type-sensitive context");
                     }
 
+                    if (joinScope) { return true; }
+
                     const auto entityType = lambda_.isGenericLambda() ? genericEntityType_ : spelledEntityType();
                     if (entityType.empty()) { return fallback("entity type cannot be recovered from source"); }
-                    if (!projection && !joinScope && !lambda_.isGenericLambda() && !hasReferenceCapture_) {
+                    if (!projection && !lambda_.isGenericLambda() && !hasReferenceCapture_) {
                         // Leading bounds can still be used when the residual may have effects.
                         // Skipping this entire predicate via another pipeline stage's bounds
                         // requires both its structure and effects to permit elision.
@@ -931,6 +953,7 @@ namespace akkara::query_plugin {
                 }
 
                 [[nodiscard]] llvm::StringRef fallbackReason() const { return fallbackReason_; }
+                [[nodiscard]] bool hasFields() const { return !fields_.empty(); }
                 [[nodiscard]] bool hasIndexBounds() const { return !indexBounds_.empty(); }
                 [[nodiscard]] bool hasReferenceCapture() const { return hasReferenceCapture_; }
                 [[nodiscard]] bool safeToElide() const { return guardsOnly_; }
@@ -1899,8 +1922,9 @@ namespace akkara::query_plugin {
                     if ((!rewriter_ && !dump_) || method == nullptr) { return true; }
                     const auto name = method->getNameAsString();
                     const auto* owner = method->getParent();
-                    if (name == "join" && call->getNumArgs() == 2 && isPackedTable(owner)) {
-                        return visitJoin(*call, *owner);
+                    if (isPackedTable(owner) && ((call->getNumArgs() == 2 && oneOf(name, {"join", "leftJoin", "semiJoin", "antiJoin"})) ||
+                        (call->getNumArgs() == 3 && oneOf(name, {"rightJoin", "fullJoin"})))) {
+                        return visitJoin(*call, *owner, name == "join");
                     }
                     const bool distinct = name == "distinct";
                     const bool order = name == "orderBy" || name == "thenBy";
@@ -1966,27 +1990,30 @@ namespace akkara::query_plugin {
                     std::string entityType;
                 };
 
+                [[nodiscard]] std::string spelledTableEntity(const clang::Expr& expression) const {
+                    // Name a local or aliased entity through its original table variable.
+                    const auto* receiver = llvm::dyn_cast<clang::DeclRefExpr>(expression.IgnoreParenImpCasts());
+                    if (!receiver || !llvm::isa<clang::VarDecl>(receiver->getDecl()) ||
+                        receiver->getBeginLoc().isMacroID() || receiver->getEndLoc().isMacroID()) { return {}; }
+                    const auto table = clang::Lexer::getSourceText(clang::CharSourceRange::getTokenRange(receiver->getSourceRange()),
+                        context_.getSourceManager(), context_.getLangOpts());
+                    return table.empty() ? std::string{} : "::std::remove_cvref_t<decltype((" + table.str() + "))>::Entity";
+                }
+
                 [[nodiscard]] GenericQueryEntity genericQueryEntity(const clang::CXXMemberCallExpr& call,
                     const clang::LambdaExpr& lambda, clang::QualType entity) const {
                     if (!lambda.isGenericLambda() || entity.isNull()) { return {}; }
                     const auto* templ = plainGenericConstReference(lambda);
                     if (!templ) { return {}; }
 
-                    // Name the entity through the original table variable. This also
-                    // works for local or aliased types that cannot be printed globally.
-                    const auto* receiver = llvm::dyn_cast<clang::DeclRefExpr>(call.getImplicitObjectArgument()->IgnoreParenImpCasts());
-                    if (receiver == nullptr || !llvm::isa<clang::VarDecl>(receiver->getDecl()) ||
-                        receiver->getBeginLoc().isMacroID() || receiver->getEndLoc().isMacroID()) { return {}; }
-                    const auto table = clang::Lexer::getSourceText(clang::CharSourceRange::getTokenRange(receiver->getSourceRange()),
-                        context_.getSourceManager(), context_.getLangOpts());
-                    if (table.empty()) { return {}; }
+                    const auto entityType = spelledTableEntity(*call.getImplicitObjectArgument());
+                    if (entityType.empty()) { return {}; }
 
                     for (const auto* specialization : templ->specializations()) {
                         const auto type = specialization->getParamDecl(0)->getType();
                         if (specialization->getBody() == nullptr || !type->isLValueReferenceType() ||
                             !context_.hasSameType(type->getPointeeType(), entity.withConst())) { continue; }
-                        return {llvm::cast<clang::CXXMethodDecl>(specialization),
-                            "typename ::std::remove_cvref_t<decltype((" + table.str() + "))>::Entity"};
+                        return {llvm::cast<clang::CXXMethodDecl>(specialization), "typename " + entityType};
                     }
                     return {};
                 }
@@ -2013,53 +2040,103 @@ namespace akkara::query_plugin {
                     const auto* field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
                     const auto* entity = param.getType().getNonReferenceType()->getAsCXXRecordDecl();
                     return base && base->getDecl() == &param && field && !field->isBitField() && !field->isMutable() &&
-                        !field->getType().isVolatileQualified() && field->getIdentifier() && entity &&
+                        !field->getType()->isReferenceType() && !field->getType().isVolatileQualified() &&
+                        field->getIdentifier() && entity &&
                         entity->getCanonicalDecl() == field->getParent()->getCanonicalDecl() ? field : nullptr;
                 }
 
-                bool visitJoin(const clang::CXXMemberCallExpr& call, const clang::CXXRecordDecl& owner) {
-                    const auto* right = call.getArg(0)->getType()->getAsCXXRecordDecl();
-                    const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(call.getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens());
-                    if (!isPackedTable(right) || !lambda ||
-                        lambda->getCallOperator()->getNumParams() != 2) { return true; }
-                    const auto* leftParam = lambda->getCallOperator()->getParamDecl(0);
-                    const auto* rightParam = lambda->getCallOperator()->getParamDecl(1);
-                    const auto sameEntity = [&](const clang::ParmVarDecl& param, const clang::CXXRecordDecl& table) {
-                        const auto entity = tableEntity(table);
-                        const auto type = param.getType()->getPointeeType();
-                        return !entity.isNull() && param.getType()->isLValueReferenceType() &&
-                            type.isConstQualified() && !type.isVolatileQualified() && context_.hasSameUnqualifiedType(type, entity);
-                    };
-                    if ((!lambda->isGenericLambda() && (!sameEntity(*leftParam, owner) || !sameEntity(*rightParam, *right))) ||
-                        !visited_.insert(lambda->getBeginLoc().getRawEncoding()).second) { return true; }
-                    PredicateValidation validation{context_};
-                    if (!validation.validate(*lambda, {}, false)) {
-                        auto& diagnostics = context_.getDiagnostics();
-                        const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error,
-                            "AkkaraDB query predicate must be read-only: %0");
-                        diagnostics.Report(validation.failureLocation(), id) << validation.failureReason();
-                        return true;
+                [[nodiscard]] bool matchesJoinEntity(const clang::ParmVarDecl& parameter, clang::QualType entity) const {
+                    const auto type = parameter.getType()->getPointeeType();
+                    return !entity.isNull() && parameter.getType()->isLValueReferenceType() &&
+                        type.isConstQualified() && !type.isVolatileQualified() && context_.hasSameUnqualifiedType(type, entity);
+                }
+
+                [[nodiscard]] static std::pair<const clang::Expr*, const clang::Expr*> leadingJoinOperands(const clang::Stmt* body) {
+                    const auto* block = llvm::dyn_cast_or_null<clang::CompoundStmt>(body);
+                    if (!block || block->body_empty()) { return {}; }
+                    const auto* first = block->body_front();
+                    const auto* expression = returnedExpression(first);
+                    auto expected = clang::BO_EQ;
+                    if (expression) {
+                        while (const auto* conjunction = llvm::dyn_cast<clang::BinaryOperator>(expression->IgnoreParenImpCasts())) {
+                            if (conjunction->getOpcode() != clang::BO_LAnd) { break; }
+                            expression = conjunction->getLHS();
+                        }
                     }
-                    const auto* expression = returnedExpression(lambda->getBody());
-                    if (!rewriter_ || !expression || lambda->isGenericLambda()) { return true; }
+                    else {
+                        const auto* branch = llvm::dyn_cast<clang::IfStmt>(first);
+                        if (!branch || branch->isConstexpr() || branch->getInit() || branch->getConditionVariable() ||
+                            branch->getElse() || !branch->getCond()) { return {}; }
+                        const auto* reject = returnedExpression(branch->getThen());
+                        const auto* literal = reject ? llvm::dyn_cast<clang::CXXBoolLiteralExpr>(reject->IgnoreParenImpCasts()) : nullptr;
+                        if (!literal || literal->getValue()) { return {}; }
+                        expression = branch->getCond();
+                        expected = clang::BO_NE;
+                        const auto* negated = llvm::dyn_cast<clang::UnaryOperator>(expression->IgnoreParenImpCasts());
+                        if (negated && negated->getOpcode() == clang::UO_LNot) {
+                            expression = negated->getSubExpr();
+                            expected = clang::BO_EQ;
+                        }
+                    }
+
                     expression = expression->IgnoreParenImpCasts();
-                    while (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expression)) {
-                        if (binary->getOpcode() != clang::BO_LAnd) { break; }
-                        expression = binary->getLHS()->IgnoreParenImpCasts();
+                    if (const auto* comparison = llvm::dyn_cast<clang::BinaryOperator>(expression)) {
+                        if (comparison->getOpcode() == expected &&
+                            comparison->getLHS()->IgnoreParenImpCasts()->getType()->isIntegerType() &&
+                            comparison->getRHS()->IgnoreParenImpCasts()->getType()->isIntegerType()) {
+                            return {comparison->getLHS(), comparison->getRHS()};
+                        }
+                        return {};
                     }
-                    const auto* equality = llvm::dyn_cast<clang::BinaryOperator>(expression);
-                    if (!equality || equality->getOpcode() != clang::BO_EQ) { return true; }
-                    const auto* lhs = joinField(equality->getLHS(), *leftParam);
-                    const auto* rhs = joinField(equality->getRHS(), *rightParam);
+                    const auto* operation = llvm::dyn_cast<clang::CXXOperatorCallExpr>(expression);
+                    if (const auto* rewritten = llvm::dyn_cast<clang::CXXRewrittenBinaryOperator>(expression)) {
+                        const auto form = rewritten->getDecomposedForm();
+                        if (form.Opcode != expected) { return {}; }
+                        operation = llvm::dyn_cast<clang::CXXOperatorCallExpr>(form.InnerBinOp->IgnoreParenImpCasts());
+                        expected = clang::BO_EQ;
+                    }
+                    const auto opcode = expected == clang::BO_EQ ? clang::OO_EqualEqual : clang::OO_ExclaimEqual;
+                    if (!operation || operation->getOperator() != opcode || operation->getNumArgs() != 2) { return {}; }
+                    const auto* callee = operation->getDirectCallee();
+                    if (!callee || !callee->isInStdNamespace() || !isSystemDeclaration(callee)) { return {}; }
+                    const auto narrowString = [](const clang::Expr* operand) {
+                        const auto* spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+                            operand->getType()->getAsCXXRecordDecl());
+                        if (!isStandardString(spec) || spec->getName() != "basic_string" || !isSystemDeclaration(spec)) { return false; }
+                        const auto args = spec->getTemplateArgs().asArray();
+                        const auto character = args[0].getAsType().getCanonicalType();
+                        if (!clang::ASTContext::hasSameType(character, spec->getASTContext().CharTy)) { return false; }
+                        const auto standardPolicy = [&](clang::QualType type, llvm::StringRef name) {
+                            const auto* policy = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+                            return policy && policy->getName() == name && policy->isInStdNamespace() && isSystemDeclaration(policy) &&
+                                policy->getTemplateArgs().get(0).getAsType().getCanonicalType() == character;
+                        };
+                        return standardPolicy(args[1].getAsType(), "char_traits") && standardPolicy(args[2].getAsType(), "allocator");
+                    };
+                    return narrowString(operation->getArg(0)) && narrowString(operation->getArg(1)) ?
+                        std::pair{operation->getArg(0), operation->getArg(1)} : std::pair<const clang::Expr*, const clang::Expr*>{};
+                }
+
+                struct JoinGuard {
+                    std::string keys;
+                    std::string rawIndex;
+                };
+
+                [[nodiscard]] JoinGuard leadingJoinGuard(const clang::CXXMethodDecl& op,
+                    const std::string& genericLeft = {}, const std::string& genericRight = {}) const {
+                    const auto [first, second] = leadingJoinOperands(op.getBody());
+                    if (!first || !second) { return {}; }
+                    const auto& leftParam = *op.getParamDecl(0);
+                    const auto& rightParam = *op.getParamDecl(1);
+                    const auto* lhs = joinField(first, leftParam);
+                    const auto* rhs = joinField(second, rightParam);
                     if (!lhs || !rhs) {
-                        lhs = joinField(equality->getRHS(), *leftParam);
-                        rhs = joinField(equality->getLHS(), *rightParam);
+                        lhs = joinField(second, leftParam);
+                        rhs = joinField(first, rightParam);
                     }
-                    if (!lhs || !rhs || !lhs->getType()->isIntegerType() || !context_.hasSameType(lhs->getType(), rhs->getType())) {
-                        return true;
-                    }
-                    const auto* member = llvm::dyn_cast<clang::MemberExpr>(call.getCallee()->IgnoreParenImpCasts());
-                    if (!member || member->getMemberLoc().isMacroID()) { return true; }
+                    if (!lhs || !rhs || !context_.hasSameType(lhs->getType(), rhs->getType()) ||
+                        (lhs->getType()->isIntegerType() && context_.getIntWidth(lhs->getType()) > 64)) { return {}; }
+
                     const auto fieldPointer = [&](const clang::ParmVarDecl& param, const clang::FieldDecl& field) {
                         const auto type = param.getTypeSourceInfo()->getTypeLoc().getAs<clang::LValueReferenceTypeLoc>();
                         if (!type) { return std::string{}; }
@@ -2069,26 +2146,89 @@ namespace akkara::query_plugin {
                             context_.getSourceManager(), context_.getLangOpts());
                         return text.empty() ? std::string{} : "&::std::remove_cv_t<" + text.str() + ">::" + field.getNameAsString();
                     };
-                    const auto left = fieldPointer(*leftParam, *lhs);
-                    const auto rightField = fieldPointer(*rightParam, *rhs);
-                    if (left.empty() || rightField.empty()) { return true; }
+                    const auto left = genericLeft.empty() ? fieldPointer(leftParam, *lhs) : "&" + genericLeft + "::" + lhs->getNameAsString();
+                    const auto right = genericRight.empty() ? fieldPointer(rightParam, *rhs) : "&" + genericRight + "::" + rhs->getNameAsString();
+                    if (left.empty() || right.empty()) { return {}; }
                     const auto* record = llvm::dyn_cast<clang::CXXRecordDecl>(lhs->getParent());
-                    const std::string rawIndex = record && record->isAggregate() && !record->isUnion() && record->getNumBases() == 0 ?
+                    const auto rawIndex = record && record->isAggregate() && !record->isUnion() && record->getNumBases() == 0 &&
+                        !lhs->getType().isConstQualified() ?
                         ", " + std::to_string(lhs->getFieldIndex()) : "";
-                    if (rewriter_->ReplaceText(member->getMemberLoc(), 4, "template joinOn<" + left + ", " + rightField + rawIndex + ">")) {
-                        diagnose(member->getMemberLoc(), "could not rewrite join guard");
-                    }
-                    else {
-                        RawLambda leftScope{context_, *lambda, nullptr, {}};
-                        RawLambda rightScope{context_, *lambda, nullptr, {}, 1};
-                        const auto& effects = validation.effects();
-                        if (leftScope.analyze(effects, false, true) && rightScope.analyze(effects, false, true) &&
-                            leftScope.disjointJoinEdits(rightScope) &&
-                            !leftScope.applyJoin(*rewriter_, rightScope, left + ", " + rightField)) {
-                            diagnose(lambda->getBeginLoc(), "could not rewrite Raw JOIN predicate");
+                    return {left + ", " + right, rawIndex};
+                }
+
+                bool visitJoin(const clang::CXXMemberCallExpr& call, const clang::CXXRecordDecl& owner, bool innerJoin) {
+                    const auto* right = call.getArg(0)->getType()->getAsCXXRecordDecl();
+                    const auto* lambda = llvm::dyn_cast<clang::LambdaExpr>(call.getArg(1)->IgnoreUnlessSpelledInSource()->IgnoreParens());
+                    if (!isPackedTable(right) || !lambda || lambda->getCallOperator()->getNumParams() != 2) { return true; }
+
+                    const auto leftEntity = tableEntity(owner);
+                    const auto rightEntity = tableEntity(*right);
+                    const auto* op = lambda->getCallOperator();
+                    const auto matchesEntities = [&](const clang::FunctionDecl& candidate) {
+                        return matchesJoinEntity(*candidate.getParamDecl(0), leftEntity) &&
+                            matchesJoinEntity(*candidate.getParamDecl(1), rightEntity);
+                    };
+                    if ((!lambda->isGenericLambda() && !matchesEntities(*op)) ||
+                        !visited_.insert(lambda->getBeginLoc().getRawEncoding()).second) { return true; }
+
+                    PredicateValidation validation{context_};
+                    if (!validation.validate(*lambda, {}, false)) {
+                        // These entry points also accept ordinary C++ callables when validation is unavailable.
+                        if (innerJoin) {
+                            auto& diagnostics = context_.getDiagnostics();
+                            const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Error,
+                                "AkkaraDB query predicate must be read-only: %0");
+                            diagnostics.Report(validation.failureLocation(), id) << validation.failureReason();
                         }
-                        ++rewriteCount_;
+                        return true;
                     }
+                    const clang::CXXMethodDecl* specialization = nullptr;
+                    if (const auto* generic = plainGenericConstReference(*lambda, 2)) {
+                        for (const auto* candidate : generic->specializations()) {
+                            if (candidate->getBody() && matchesEntities(*candidate)) {
+                                specialization = llvm::cast<clang::CXXMethodDecl>(candidate);
+                                break;
+                            }
+                        }
+                    }
+
+                    const auto* member = llvm::dyn_cast<clang::MemberExpr>(call.getCallee()->IgnoreParenImpCasts());
+                    JoinGuard guard;
+                    if (innerJoin && member && !member->getMemberLoc().isMacroID() &&
+                        !member->hasTemplateKeyword() && !member->hasExplicitTemplateArgs()) {
+                        if (!lambda->isGenericLambda()) { guard = leadingJoinGuard(*op); }
+                        else if (specialization) {
+                            const auto leftType = spelledTableEntity(*call.getImplicitObjectArgument());
+                            const auto rightType = spelledTableEntity(*call.getArg(0));
+                            if (!leftType.empty() && !rightType.empty()) {
+                                guard = leadingJoinGuard(*specialization, leftType, rightType);
+                            }
+                        }
+                    }
+                    RawLambda leftScope{context_, *lambda, specialization, {}};
+                    RawLambda rightScope{context_, *lambda, specialization, {}, 1};
+                    const auto& effects = validation.effects();
+                    const bool raw = leftScope.analyze(effects, false, true) && rightScope.analyze(effects, false, true) &&
+                        (leftScope.hasFields() || rightScope.hasFields()) && leftScope.disjointJoinEdits(rightScope);
+
+                    if (dump_) {
+                        auto& diagnostics = context_.getDiagnostics();
+                        const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Remark,
+                            "AkkaraDB JOIN accepted: %0, %1");
+                        diagnostics.Report(lambda->getBeginLoc(), id) << (raw ? "aot_raw" : "aot_decoded")
+                            << (guard.keys.empty() ? "no safe leading equality extracted" : "leading equality extracted");
+                    }
+                    if (!rewriter_) { return true; }
+                    if (!guard.keys.empty() &&
+                        rewriter_->ReplaceText(member->getMemberLoc(), 4, "template joinOn<" + guard.keys + guard.rawIndex + ">")) {
+                        diagnose(member->getMemberLoc(), "could not rewrite join guard");
+                        return true;
+                    }
+                    if (raw && !leftScope.applyJoin(*rewriter_, rightScope, guard.keys.empty() ? "nullptr, nullptr" : guard.keys)) {
+                        diagnose(lambda->getBeginLoc(), "could not rewrite Raw JOIN predicate");
+                        return true;
+                    }
+                    if (raw || !guard.keys.empty()) { ++rewriteCount_; }
                     return true;
                 }
 

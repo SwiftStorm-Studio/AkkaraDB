@@ -11,6 +11,7 @@
 #pragma once
 
 #include "AkkQuery.hpp"
+#include "detail/query/BufferedJoin.hpp"
 #include "binpack/BinPack.hpp"
 #include "binpack/detail/MemberPtrTraits.hpp"
 #include "detail/Hash.hpp"
