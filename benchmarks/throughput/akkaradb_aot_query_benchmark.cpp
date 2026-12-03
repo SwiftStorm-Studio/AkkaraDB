@@ -130,6 +130,16 @@ namespace {
         table.analyzeQueryStatistics();
         requirePlan("intersection_sampled", query.explain(), "index_intersection", "aot_raw", "typed");
         measure("intersection_sampled", rows, samples, rows / 20, false, [&] { return query.count(); });
+        const auto rangeIntersection = table.query([](const IndexedRow& row) {
+            return row.left >= 1U && row.right > 0U;
+        });
+        const auto rangeUnion = table.query([](const IndexedRow& row) {
+            return row.left >= 1U || row.right > 0U;
+        });
+        measure("range_intersection", rows, samples, rows / 20, false, [&] { return rangeIntersection.count(); });
+        measure("range_intersection_zero_budget", rows, samples, rows / 20, false,
+            [&] { return rangeIntersection.keyBufferBudget(0).count(); });
+        measure("range_union", rows, samples, rows / 4 + rows / 5 - rows / 20, false, [&] { return rangeUnion.count(); });
         const auto prefix = composite.query(predicate);
 #ifdef AKKARADB_QUERY_BASELINE_BENCHMARK
         requirePlan("composite_prefix", prefix.explain(), "table_scan", "aot_raw", "typed");

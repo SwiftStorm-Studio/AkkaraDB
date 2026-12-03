@@ -4665,30 +4665,37 @@ extraction of bounds from the following statements.
 Local integral `constexpr` declarations can precede these guards. Extraction
 keeps references to those locals in the residual body.
 The planner can intersect bounds on the same index and union up to 32
-individually indexed equality terms. Reference-capturing predicates use live
+individually indexed equality or integral range terms. Reference-capturing predicates use live
 values and omit extracted bounds. Expressions with a potentially throwing
 earlier term keep that evaluation order. The full predicate evaluates every
 candidate.
 
 Call `table.analyzeQueryStatistics()` to collect key samples, row and index
-entry counts, and mean encoded row and key sizes at a local read cut. Run it between
+entry counts, and mean encoded row and key sizes at a local read cut. Regular
+secondary and collection indexes also record distinct indexed values and the
+16 most frequent values. Run it between
 operations on that table handle. The samples belong to that handle and can
 be refreshed explicitly as the data distribution changes. They influence
 cost only. The estimated cost includes scan work, random row reads, sorting,
 and the requested row goal. The planner can merge-intersect multiple covered
-equality streams ordered by primary key. It estimates overlap by comparing the
+equality streams ordered by primary key. An intersection with an unordered
+range can instead buffer ordered primary keys under the key budget. It estimates overlap by comparing the
 primary keys retained in complete index samples (up to 1,023 entries per
 index) and adds streams when their estimated benefit exceeds their scan cost.
 Each stream holds one current candidate, and the full predicate runs for each
 matching row. With incomplete key samples the planner can select individual
 indexes. It uses fixed priorities when the required samples are unavailable.
 `explain()` includes the execution mode, plan selection reason, estimates when
-available, selected index and encoded bounds, and snapshot
+available, the candidate access paths, selected index and encoded bounds, and snapshot
 mode. Snapshot availability and candidate-buffer usage are checked during
 execution. `explainAnalyze()` executes the filters and reports the actual
 access path, candidates, emitted matches, encoded candidate bytes, attempted
 primary row point lookups, fully decoded entities during predicate evaluation,
-elapsed time, and any runtime snapshot or key-buffer fallback.
+index scans and consumed entries, and Raw field cache activity. It also
+reports the elapsed time, peak charged key-buffer bytes, and runtime
+snapshot or key-buffer fallback. Byte counters report encoded candidate
+data, index keys, or requests to the field-cache arena. They do not
+measure physical I/O or allocator overhead.
 
 Automatic secondary and prefix access, multi-index union, and intersection use a common
 local read snapshot for candidate and row reads. Registering an eligible
@@ -4747,19 +4754,28 @@ With complete key samples, collection range costing estimates matching index
 entries and distinct primary candidates separately. Incomplete samples cap
 the candidate estimate by the sampled table cardinality.
 Without current index coverage it evaluates membership on the loaded rows.
-Explicit `queryElement(...)` can answer `primaryKeys()`, `count()`, and
-`any()` from index entries under a certificate that checks both missing and
-extra entries. This preserves offset and limit. A single elidable predicate
-on a built-in integral primary key can also use a key-only primary scan for
-these terminals on a supported standalone engine. A further `where()`
-requires normal row evaluation. `explain()` reports covering eligibility as
-`covering_terminals`; `explainAnalyze()` profiles the row-producing path.
+Explicit `queryElement(...)` and a single elidable equality on an indexed
+built-in integer field can answer `primaryKeys()`, `count()`, and `any()`
+using a certificate that checks both missing and extra index entries.
+Non-grouped writes invalidate the exact certificate. The ordinary
+candidate-selection certificate still permits validating rows through the
+full predicate when available.
 
-For table handles eligible for grouped standalone mutations, inserts use
-the existing atomic group. Updates, primary-key moves, and deletes commit
-row and index changes in one transaction. Other mutation paths retain
-the existing index maintenance protocol and invalidate advanced-index
-coverage when necessary. Keep index registration separate from concurrent
+A single elidable predicate on an integral primary key can also use a
+key-only primary scan. On a supported standalone engine, a rewritten
+direct integral primary-key projection can read from the key-only path.
+A rewritten projection of the exact indexed integral field can use the
+covered secondary equality scan. These paths preserve offset and limit.
+Additional filters require normal row evaluation. `explain()` reports
+terminal covering eligibility as `covering_terminals`.
+`explainAnalyze()` profiles the row-producing path.
+
+For table handles eligible for grouped standalone mutations, per-row
+locking serializes index maintenance and new inserts use the atomic group.
+With advanced indexes, updates, primary-key moves, and deletes commit row
+and index changes in one transaction. Other mutation paths retain the
+existing index maintenance protocol and invalidate the applicable
+certificates. Keep index registration separate from concurrent
 operations on the same table handle. Independent traversals of a view hold
 their own read contexts. A shared user callable must itself be safe for
 concurrent invocation.

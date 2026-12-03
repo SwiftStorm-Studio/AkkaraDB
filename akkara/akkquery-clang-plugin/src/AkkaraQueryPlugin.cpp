@@ -939,7 +939,8 @@ namespace akkara::query_plugin {
                       parameter_{op_->getParamDecl(parameterIndex)}, genericEntityType_{std::move(genericEntityType)},
                       parameterIndex_{parameterIndex} {}
 
-                [[nodiscard]] bool analyze(const PredicateEffects& effects, bool projection, bool joinScope = false) {
+                [[nodiscard]] bool analyze(const PredicateEffects& effects, bool projection, bool joinScope = false,
+                    bool select = false) {
                     if (lambda_.isGenericLambda() && (joinScope ? op_ == lambda_.getCallOperator() : genericEntityType_.empty())) {
                         return fallback("generic lambda keeps its original instantiated entity type");
                     }
@@ -994,7 +995,16 @@ namespace akkara::query_plugin {
                     prefix_ = "::akkaradb::query::detail::";
                     prefix_ += projection ? "makeAotSelector<" :
                         (indexBounds_.empty() ? "makeAotPredicate<" : "makeIndexedAotPredicate<");
-                    prefix_ += entityType + (projection ? ">(" : ", true>(");
+                    prefix_ += entityType;
+                    if (select && op_->getReturnType()->isIntegerType()) {
+                        if (const auto* value = returnedExpression(body)) {
+                            if (const auto* field = directField(value); field &&
+                                ast_.hasSameUnqualifiedType(field->getType(), op_->getReturnType())) {
+                                prefix_ += ", &" + entityType + "::" + field->getNameAsString();
+                            }
+                        }
+                    }
+                    prefix_ += projection ? ">(" : ", true>(";
                     if (!indexBounds_.empty()) {
                         indexCode_ = " if constexpr (::akkaradb::query::detail::isIndexProbe<decltype(" +
                             parameter_->getNameAsString() + ")>) { return ::std::tuple{";
@@ -1292,8 +1302,10 @@ namespace akkara::query_plugin {
                         binary != nullptr && binary->getOpcode() == clang::BO_LOr) {
                         return collectUnionTerms(binary->getLHS()) && collectUnionTerms(binary->getRHS());
                     }
-                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr);
-                        binary != nullptr && binary->getOpcode() != clang::BO_EQ) { return false; }
+                    if (const auto* binary = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
+                        return (binary->isRelationalOp() || binary->getOpcode() == clang::BO_EQ) &&
+                            collectIntegralGuard(*binary, binary->getOpcode());
+                    }
                     const auto start = indexBounds_.size();
                     return collectIndexGuards(expr) && indexBounds_.size() == start + 1 && indexBounds_.back().op == "equal";
                 }
@@ -2151,7 +2163,7 @@ namespace akkara::query_plugin {
                         genericQueryEntity(*call, *lambda, entity) : GenericQueryEntity{};
                     RawLambda lowering{context_, *lambda, specialization, std::move(genericEntityType)};
                     const auto& effects = validation.effects();
-                    const bool generated = lowering.analyze(effects, projection);
+                    const bool generated = lowering.analyze(effects, projection, false, name == "select");
                     if (dump_) {
                         auto& diagnostics = context_.getDiagnostics();
                         const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Remark,

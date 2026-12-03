@@ -2077,6 +2077,53 @@ namespace {
         AKK_TEST_CHECK(exhausted);
     }
 
+    void checkRangePlansAndCoveringProjection() {
+        struct Row { uint64_t id; unsigned left; unsigned right; Payload payload; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_range_plans");
+        table.indexed<&Row::left>().indexed<&Row::right>();
+        for (uint64_t id = 1; id <= 256; ++id) {
+            table.put({id, id <= 50 ? 10U : 0U, id >= 46 && id <= 95 ? 10U : 0U, {1}});
+        }
+        const auto either = table.query([](const Row& row) { return row.left >= 10U || row.right > 0U; });
+        const auto eitherBaseline = [](const Row& row) { return row.left >= 10U || row.right > 0U; };
+        const auto expectedUnion = table.query(eitherBaseline).primaryKeys().toVector();
+        AKK_TEST_CHECK(expectedUnion.size() == 95 && either.primaryKeys().toVector() == expectedUnion);
+        AKK_TEST_CHECK(either.keyBufferBudget(0).primaryKeys().toVector() == expectedUnion);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(either.explain().starts_with("access=index_union"));
+        AKK_TEST_CHECK(either.explainAnalyze().find("index_entries_read=100\n") != std::string::npos);
+        AKK_TEST_CHECK(either.keyBufferBudget(0).explainAnalyze().find("fallback=key_buffer_budget") != std::string::npos);
+#endif
+
+        table.analyzeQueryStatistics();
+        const auto both = table.query([](const Row& row) { return row.left >= 10U && row.right > 0U; });
+        const std::vector<uint64_t> intersection{46, 47, 48, 49, 50};
+        AKK_TEST_CHECK(both.primaryKeys().toVector() == intersection);
+        AKK_TEST_CHECK(both.keyBufferBudget(0).primaryKeys().toVector() == intersection);
+        const auto equal = table.query([](const Row& row) { return row.left == 10U; });
+        const auto projected = equal.offset(44).limit(3).select([](const Row& row) { return row.id; });
+        const auto indexedValues = equal.offset(48).select([](const Row& row) { return row.left; });
+        AKK_TEST_CHECK((projected.toVector() == std::vector<uint64_t>{45, 46, 47}));
+        AKK_TEST_CHECK((indexedValues.toVector() == std::vector<unsigned>{10U, 10U}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(both.explain().find("ordering=buffered_intersection") != std::string::npos);
+        AKK_TEST_CHECK(both.explainAnalyze().find("primary_row_lookups=5\n") != std::string::npos);
+        AKK_TEST_CHECK(equal.explain().find("covering_terminals=primaryKeys,count,any") != std::string::npos);
+        AKK_TEST_CHECK(equal.explain().find("index_distinct_values=2") != std::string::npos);
+#endif
+        table.put({257, 10, 10, {1}});
+        auto latest = intersection;
+        latest.push_back(257);
+        AKK_TEST_CHECK(both.primaryKeys().toVector() == latest);
+        AKK_TEST_CHECK(equal.count() == 51);
+        table.onUpdate<&Row::right>([](const unsigned&, unsigned&) {});
+        table.put({258, 10, 0, {1}});
+        AKK_TEST_CHECK(equal.explain().find("covering_terminals") == std::string::npos);
+        AKK_TEST_CHECK((indexedValues.toVector() == std::vector<unsigned>{10U, 10U, 10U, 10U}));
+        AKK_TEST_CHECK(equal.count() == 52);
+    }
+
     void checkCostBasedIntersection() {
         struct Row { uint64_t id; unsigned left; unsigned right; unsigned third; unsigned correlated; std::string payload; };
         auto database = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
@@ -2166,5 +2213,6 @@ int main() {
     checkBufferedReferences();
     checkExtendedPredicatesAndRelationalQuery();
     checkCostBasedIntersection();
+    checkRangePlansAndCoveringProjection();
     checkMalformedRawField();
 }

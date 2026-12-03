@@ -23,6 +23,8 @@ class QueryIndexWrite {
                 if (!registered || (advanced && !maintainsAdvancedIndexes)) {
                     index->invalidations.fetch_add(1);
                 }
+                // Non-grouped writers can race while updating the same primary key.
+                if (!registered || !maintainsAdvancedIndexes) { index->exactInvalidations.fetch_add(1); }
             }
         }
 
@@ -30,6 +32,7 @@ class QueryIndexWrite {
             if (std::uncaught_exceptions() > exceptions_) {
                 for (auto* index = writers_.firstQueryIndex.load(); index != nullptr; index = index->next) {
                     index->invalidations.fetch_add(1);
+                    index->exactInvalidations.fetch_add(1);
                 }
             }
             writers_.writesFinished.fetch_add(1);
@@ -50,8 +53,12 @@ void verifyQueryIndex(const Index& index) const {
         if (index.encodeElements && !canGroupIndexDelete()) { return; }
     }
     auto& coverage = writers_->registerQueryIndex(index.prefix);
-    if (coverage.covered()) { return; }
+    if constexpr (std::is_same_v<Index, IndexDef>) {
+        if (coverage.exact()) { return; }
+    }
+    else if (coverage.covered()) { return; }
     const auto generation = coverage.invalidations.load();
+    const auto exactGeneration = coverage.exactInvalidations.load();
     const auto stamp = writers_->idleWriteStamp();
     if (!stamp) { return; }
     auto snapshot = engine::detail::QueryIndexReader::begin(*engine_);
@@ -71,7 +78,7 @@ void verifyQueryIndex(const Index& index) const {
                 if (!forEachSecondaryValue(index, entity, field, [&](auto value) {
                     makeIndexKey(index.prefix, value, row.key, key);
                     if (!snapshot->get(key)) { return false; }
-                    if (index.encodeElements) { ++expectedEntries; }
+                    ++expectedEntries;
                     return true;
                 })) { return; }
             }
@@ -84,21 +91,25 @@ void verifyQueryIndex(const Index& index) const {
         scanArena.reset();
         scratch.reset();
     }
+    bool exact = false;
     if constexpr (std::is_same_v<Index, IndexDef>) {
-        if (index.encodeElements) {
-            const auto indexEnd = nextKeyPrefix(index.prefix);
-            for (const auto& row : snapshot->scan(scanArena, index.prefix, indexEnd)) {
-                if (row.key.size() < index.prefix.size() ||
-                    !std::ranges::equal(row.key.first(index.prefix.size()), index.prefix)) { break; }
-                if (expectedEntries == 0) { return; }
-                --expectedEntries;
-                scanArena.reset();
-            }
-            if (expectedEntries != 0) { return; }
+        exact = true;
+        const auto indexEnd = nextKeyPrefix(index.prefix);
+        for (const auto& row : snapshot->scan(scanArena, index.prefix, indexEnd)) {
+            if (row.key.size() < index.prefix.size() ||
+                !std::ranges::equal(row.key.first(index.prefix.size()), index.prefix)) { break; }
+            if (expectedEntries == 0) { exact = false; break; }
+            --expectedEntries;
+            scanArena.reset();
         }
+        exact = exact && expectedEntries == 0;
+        if (index.encodeElements && !exact) { return; }
     }
     // A later incompatible or failed write can invalidate the proof even as it is published.
-    if (writers_->idleWriteStamp() == stamp) { coverage.publish(generation); }
+    if (writers_->idleWriteStamp() == stamp) {
+        coverage.publish(generation);
+        if (exact) { coverage.publishExact(exactGeneration); }
+    }
 }
 
 struct QueryKeySample {
@@ -106,12 +117,15 @@ struct QueryKeySample {
     size_t entries = 0;
     std::vector<std::vector<uint8_t>> keys;
     double meanKeyBytes = 0;
+    std::optional<size_t> distinctValues;
+    std::vector<std::pair<std::vector<uint8_t>, size_t>> frequentValues;
 };
 
 struct QueryStatistics {
     QueryKeySample primary;
     std::vector<QueryKeySample> indexes;
     double meanRowBytes = 0;
+    uint64_t writeStamp = 0;
 };
 
 enum class QueryAccessKind { table, primary, secondary, prefix, composite, collection, indexUnion, indexIntersection };
@@ -380,12 +394,15 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
     if (access.point) { return 1; }
     if (access.kind == QueryAccessKind::table) { return static_cast<double>(stats.primary.entries); }
     if (access.kind == QueryAccessKind::indexUnion) {
-        double candidates = 0;
+        double candidates = 0, entries = 0;
         for (const auto& term : access.alternatives) {
-            const auto count = estimateQueryCandidates(term.front(), stats);
+            std::optional<double> termEntries;
+            const auto count = estimateQueryCandidates(term.front(), stats, &termEntries);
             if (!count) { return std::nullopt; }
             candidates += *count;
+            entries += termEntries.value_or(*count);
         }
+        if (indexEntries) { *indexEntries = entries; }
         return std::min(candidates, static_cast<double>(stats.primary.entries));
     }
     const auto* sample = &stats.primary;
@@ -397,11 +414,15 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
     if (sample->keys.empty()) { return 0; }
     const auto first = std::ranges::lower_bound(sample->keys, access.start);
     const auto last = access.end.empty() ? sample->keys.end() : std::ranges::lower_bound(sample->keys, access.end);
-    const auto entries = std::max(1.0, static_cast<double>(last - first) * static_cast<double>(sample->entries) /
+    double entries = std::max(1.0, static_cast<double>(last - first) * static_cast<double>(sample->entries) /
         static_cast<double>(sample->keys.size()));
-    if (access.kind != QueryAccessKind::collection) { return entries; }
+    if (!access.needsSort && access.pkOffset == access.start.size() && access.end == nextKeyPrefix(access.start)) {
+        const auto found = std::ranges::find_if(sample->frequentValues, [&](const auto& value) { return value.first == access.start; });
+        if (found != sample->frequentValues.end()) { entries = static_cast<double>(found->second); }
+    }
     if (indexEntries) { *indexEntries = entries; }
-    if (!access.needsSort || sample->keys.size() != sample->entries) {
+    if (access.kind != QueryAccessKind::collection) { return entries; }
+    if (!access.needsSort || first == last) {
         return std::min(entries, static_cast<double>(stats.primary.entries));
     }
     std::vector<std::span<const uint8_t>> suffixes;
@@ -411,10 +432,14 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
     }
     std::ranges::sort(suffixes, [](auto left, auto right) { return std::ranges::lexicographical_compare(left, right); });
     const auto unique = std::ranges::unique(suffixes, [](auto left, auto right) { return std::ranges::equal(left, right); });
-    return static_cast<double>(unique.begin() - suffixes.begin());
+    const auto distinct = static_cast<double>(unique.begin() - suffixes.begin());
+    if (sample->keys.size() == sample->entries) { return distinct; }
+    // The ratio from sampled keys is approximate, and a sparse sample can miss duplicates.
+    const auto ratio = (distinct + 8.0) / (static_cast<double>(suffixes.size()) + 8.0);
+    return std::min(entries * ratio, static_cast<double>(stats.primary.entries));
 }
 
-[[nodiscard]] static std::optional<std::vector<std::span<const uint8_t>>> completeQueryEqualityKeys(
+[[nodiscard]] static std::optional<std::vector<std::span<const uint8_t>>> completeQueryIndexKeys(
     const QueryAccess& access, const QueryStatistics& stats) {
     const auto sample = std::ranges::find(stats.indexes, access.prefix, &QueryKeySample::prefix);
     if (sample == stats.indexes.end() || sample->keys.size() != sample->entries) { return std::nullopt; }
@@ -425,6 +450,11 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
     for (auto it = first; it != last; ++it) {
         const std::span<const uint8_t> key{*it};
         if (key.size() > access.pkOffset) { suffixes.push_back(key.subspan(access.pkOffset)); }
+    }
+    if (access.needsSort) {
+        std::ranges::sort(suffixes, [](auto left, auto right) { return std::ranges::lexicographical_compare(left, right); });
+        const auto duplicates = std::ranges::unique(suffixes, [](auto left, auto right) { return std::ranges::equal(left, right); });
+        suffixes.erase(duplicates.begin(), duplicates.end());
     }
     return suffixes;
 }
@@ -437,12 +467,29 @@ void analyzeQueryStatistics() {
     if (!snapshot || writers_->idleWriteStamp() != stamp) { return; }
 
     QueryStatistics stats{};
+    stats.writeStamp = *stamp;
     core::BufferArena scratch;
     double totalBytes = 0;
-    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary) {
-        QueryKeySample result{prefix, 0, {}};
+    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary, bool countValues = false) {
+        QueryKeySample result{};
+        result.prefix = prefix;
+        if (countValues) { result.distinctValues = 0; }
         size_t stride = 1;
         double keyBytes = 0;
+        std::vector<uint8_t> value;
+        size_t occurrences = 0;
+        const auto finishValue = [&] {
+            if (occurrences == 0) { return; }
+            ++*result.distinctValues;
+            constexpr size_t frequentLimit = 16;
+            if (result.frequentValues.size() < frequentLimit) {
+                result.frequentValues.emplace_back(value, occurrences);
+            }
+            else {
+                auto least = std::ranges::min_element(result.frequentValues, {}, [](const auto& item) { return item.second; });
+                if (occurrences > least->second) { *least = {value, occurrences}; }
+            }
+        };
         for (const auto& row : snapshot->scan(scratch, prefix, nextKeyPrefix(prefix))) {
             if (row.key.size() < prefix.size() ||
                 std::memcmp(row.key.data(), prefix.data(), prefix.size()) != 0) { break; }
@@ -453,17 +500,30 @@ void analyzeQueryStatistics() {
                 stride *= 2;
             }
             if (primary) { totalBytes += static_cast<double>(row.key.size()) + static_cast<double>(row.value.size()); }
+            if (countValues && row.key.size() >= 12) {
+                const size_t width = binpack::detail::readU32At(row.key.data() + 8);
+                if (width < row.key.size() - 12) {
+                    const auto current = row.key.first(12 + width);
+                    if (!std::ranges::equal(current, value)) {
+                        finishValue();
+                        value.assign(current.begin(), current.end());
+                        occurrences = 0;
+                    }
+                    ++occurrences;
+                }
+            }
             keyBytes += static_cast<double>(row.key.size());
             ++result.entries;
             scratch.reset();
         }
         scratch.reset();
+        finishValue();
         if (result.entries != 0) { result.meanKeyBytes = keyBytes / static_cast<double>(result.entries); }
         return result;
     };
     stats.primary = sample(pkPrefix_, true);
     if (stats.primary.entries != 0) { stats.meanRowBytes = totalBytes / static_cast<double>(stats.primary.entries); }
-    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false)); }
+    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false, true)); }
     for (const auto& index : prefixIndexes_) { stats.indexes.push_back(sample(index.prefix, false)); }
     queryStatistics_ = std::move(stats);
 }

@@ -67,12 +67,20 @@ namespace akkaradb {
                 IndexCoverage* const next;
                 std::atomic<uint64_t> invalidations{1};
                 std::atomic<uint64_t> verified{0};
+                std::atomic<uint64_t> exactInvalidations{1};
+                std::atomic<uint64_t> verifiedExact{0};
 
                 [[nodiscard]] bool covered() const noexcept { return invalidations.load() == verified.load(); }
+                [[nodiscard]] bool exact() const noexcept { return covered() && exactInvalidations.load() == verifiedExact.load(); }
 
                 void publish(uint64_t generation) noexcept {
                     auto previous = verified.load();
                     while (previous < generation && !verified.compare_exchange_weak(previous, generation)) {}
+                }
+
+                void publishExact(uint64_t generation) noexcept {
+                    auto previous = verifiedExact.load();
+                    while (previous < generation && !verifiedExact.compare_exchange_weak(previous, generation)) {}
                 }
             };
 

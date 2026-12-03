@@ -44,7 +44,7 @@ namespace akkaradb {
             return predicate;
         }
 
-        template <typename Row, typename Function>
+        template <typename Row, auto Member = nullptr, typename Function>
         auto makeAotSelector(Function function) { return function; }
 
         template <auto LeftField, auto RightField, typename Function>

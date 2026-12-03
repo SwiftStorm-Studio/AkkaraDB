@@ -297,14 +297,23 @@ namespace akkaradb::query::detail {
         }
     };
 
+    struct QueryReadTrace {
+        size_t rawFieldReads = 0;
+        size_t materializedFields = 0;
+        size_t cacheHits = 0;
+        size_t cacheMisses = 0;
+        size_t fieldCacheArenaBytes = 0;
+    };
+
     template <typename Entity>
     class RawRecord {
         public:
             template <size_t Index>
             using Field = std::remove_cvref_t<boost::pfr::tuple_element_t<Index, Entity>>;
 
-            explicit RawRecord(std::span<const uint8_t> bytes, core::BufferArena* cacheArena = nullptr)
-                : encoded_{bytes}, cacheArena_{cacheArena} {
+            explicit RawRecord(std::span<const uint8_t> bytes, core::BufferArena* cacheArena = nullptr,
+                QueryReadTrace* trace = nullptr)
+                : encoded_{bytes}, cacheArena_{cacheArena}, trace_{trace} {
                 if (binpack::detail::readU32(bytes) != binpack::detail::aggregateOffsetTableMagic) {
                     throw std::runtime_error("AkkaraDB query: invalid BinPack aggregate magic");
                 }
@@ -329,6 +338,7 @@ namespace akkaradb::query::detail {
             template <size_t Index>
             [[nodiscard]] std::span<const uint8_t> fieldBytes() const {
                 static_assert(Index < fieldCount);
+                if (trace_) { ++trace_->rawFieldReads; }
                 const auto* offsets = encoded_.data() + 2 * sizeof(uint32_t);
                 const size_t start = binpack::detail::readU32At(offsets + Index * 4);
                 const size_t end = Index + 1 == fieldCount ? payload_.size() :
@@ -350,6 +360,7 @@ namespace akkaradb::query::detail {
                 else {
                     auto value = binpack::TypeAdapter<Value>::read(bytes);
                     if (!bytes.empty()) { throw std::runtime_error("AkkaraDB query: trailing BinPack field bytes"); }
+                    if (trace_) { ++trace_->materializedFields; }
                     return value;
                 }
             }
@@ -357,6 +368,10 @@ namespace akkaradb::query::detail {
             template <size_t Index>
             [[nodiscard]] const auto& cachedField() const {
                 using Value = decltype(field<Index>());
+                if (trace_) {
+                    if (cached_[Index]) { ++trace_->cacheHits; }
+                    else { ++trace_->cacheMisses; }
+                }
                 auto& slot = cache_[Index];
                 if constexpr (std::is_trivially_copyable_v<Value> && sizeof(Value) <= sizeof(slot.storage) &&
                     alignof(Value) <= alignof(Slot)) {
@@ -382,7 +397,7 @@ namespace akkaradb::query::detail {
                 static_assert(usesQueryOffsets<Field<Index>>);
                 using Nested = RawRecord<Field<Index>>;
                 auto& nested = nested_[nestedCount(std::make_index_sequence<Index>{})];
-                if (!nested) { nested = &store<Nested>(fieldBytes<Index>(), &arena()); }
+                if (!nested) { nested = &store<Nested>(fieldBytes<Index>(), &arena(), trace_); }
                 return *static_cast<const Nested*>(nested);
             }
 
@@ -482,6 +497,7 @@ namespace akkaradb::query::detail {
             [[nodiscard]] const Value& store(Args&&... args) const {
                 using Node = CachedValue<Value>;
                 auto* storage = arena().allocate(sizeof(Node), alignof(Node));
+                if (trace_) { trace_->fieldCacheArenaBytes += sizeof(Node); }
                 auto* node = std::construct_at(reinterpret_cast<Node*>(storage), cleanup_, std::forward<Args>(args)...);
                 cleanup_ = node;
                 return node->value;
@@ -495,6 +511,7 @@ namespace akkaradb::query::detail {
             mutable Cleanup* cleanup_ = nullptr;
             mutable core::BufferArena* cacheArena_;
             mutable std::optional<core::BufferArena> ownedArena_;
+            QueryReadTrace* trace_;
     };
 
     template <typename Entity, typename Callback>
@@ -859,16 +876,22 @@ namespace akkaradb::query::detail {
         return AotPredicate<Entity, Predicate, decltype(bounds), ReuseDecoded>{std::move(predicate), std::move(bounds), guardsOnly};
     }
 
-    template <typename Entity, typename Function>
+    template <typename Entity, typename Function, auto Member = nullptr>
     struct AotSelector {
         Function evaluate;
 
         [[nodiscard]] decltype(auto) operator()(const Entity& entity) const { return std::invoke(evaluate, entity); }
     };
 
-    template <typename Entity, typename Function>
+    template <typename Selector>
+    inline constexpr auto querySelectorMember = nullptr;
+
+    template <typename Entity, typename Function, auto Member>
+    inline constexpr auto querySelectorMember<AotSelector<Entity, Function, Member>> = Member;
+
+    template <typename Entity, auto Member = nullptr, typename Function>
     [[nodiscard]] auto makeAotSelector(Function function) {
-        return AotSelector<Entity, Function>{std::move(function)};
+        return AotSelector<Entity, Function, Member>{std::move(function)};
     }
 }
 

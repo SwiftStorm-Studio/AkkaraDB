@@ -208,9 +208,11 @@ stable literal and integral constant expressions. Calls in a bound
 expression stay in the predicate. Signedness-changing comparisons that
 lose the field's ordering keep a scan. Later bounds can narrow candidates
 only when all earlier conditions are proven guards. The planner combines bounds
-on the same index and can union indexed equality alternatives from `||`.
+on the same index and can union indexed equality or integral range alternatives from `||`.
 When costs based on complete index samples favor it, the planner can
-intersect multiple ordered, covered secondary equality streams. It compares
+intersect multiple ordered, covered secondary equality streams. A range that
+requires sorting can use a buffered intersection under the existing key
+budget. The planner compares
 primary-key overlap within these samples and uses individual indexes when
 the required sample is incomplete.
 The original predicate still evaluates each candidate, including the
