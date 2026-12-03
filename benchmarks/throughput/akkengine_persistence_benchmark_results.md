@@ -1,12 +1,3 @@
-<!--
-AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
-Copyright (C) 2026 Swift Storm Studio
-
-This Source Code Form is subject to the terms of the Mozilla Public
-License, v. 2.0. If a copy of the MPL was not distributed with this
-file, You can obtain one at http://mozilla.org/MPL/2.0/.
--->
-
 # AkkEngine ART 永続化ベンチマーク結果
 
 計測日 2026年11月28日。対象は `SPECv5` の `671b26d` を起点とするローカル作業ツリー。

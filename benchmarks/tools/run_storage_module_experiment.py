@@ -1,10 +1,3 @@
-# AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
-# Copyright (C) 2026 Swift Storm Studio
-#
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at http://mozilla.org/MPL/2.0/.
-
 """Measure direct MemTable/SST operations and collect separate Windows function profiles.
 
 python benchmarks/tools/run_storage_module_experiment.py BUILD_BIN NEW_RESULT_DIRECTORY
