@@ -9,6 +9,7 @@
 
 // akkengine/src/engine/AkkEngineRead.cpp
 #include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/QueryIndexReader.hpp"
 
 namespace akkaradb::engine {
     std::optional<std::vector<uint8_t>> AkkEngine::Impl::get(std::span<const uint8_t> key) {
@@ -307,11 +308,12 @@ namespace akkaradb::engine {
         if (clusterRuntime) {
             const uint64_t scanOptions = (keysOnly ? QUERY_KEYS_ONLY : 0) |
                 (maxRows < QUERY_KEYS_ONLY ? static_cast<uint64_t>(maxRows) : 0);
+            const auto partition = queryReadPartition(startKey, endKey);
             waitForVersionLogRecovery();
             std::vector<std::unique_ptr<QueryReader>> readers;
             if (opts.cluster.runtime.queryConsistencyMode == cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT) {
                 cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs, [this] { return placementClosing(); }};
-                readers = prepareGlobalQuery(startKey, endKey, false, scanOptions);
+                readers = prepareGlobalQuery(startKey, endKey, false, scanOptions, partition);
                 const auto context = cluster::detail::ReconfigurationDeadline::current();
                 opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(readers.size(), [&](size_t slot) {
                     cluster::detail::ReconfigurationDeadline scope{context};
@@ -320,7 +322,7 @@ namespace akkaradb::engine {
                 cluster::detail::ReconfigurationDeadline::check();
             }
             else {
-                const auto targets = rangeQueryPlan(startKey);
+                const auto targets = rangeQueryPlan(startKey, partition);
                 const auto context = cluster::detail::ReconfigurationDeadline::current();
                 readers.resize(targets.size());
                 opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(targets.size(), [&](size_t slot) {
@@ -341,6 +343,55 @@ namespace akkaradb::engine {
             );
         }
         return scanLocalStorage(arena, startKey, endKey);
+    }
+
+    std::array<core::ArenaGenerator<AkkEngine::ScanRecordView>, 2> detail::QueryIndexReader::scanConsistentPair(
+        AkkEngine& engine, const std::array<ReadRange, 2>& ranges) {
+        auto& impl = *engine.impl_;
+        auto operation = std::make_shared<AkkEngine::Impl::OperationGuard>(impl);
+        if (!impl.clusterRuntime || impl.opts.cluster.runtime.queryConsistencyMode != cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT) {
+            throw TransactionSnapshotUnavailable("AkkaraDB query: an enlisted global read cut is required");
+        }
+        if (&ranges[0].arena == &ranges[1].arena) {
+            throw std::invalid_argument("AkkaraDB query: paired ranges require distinct arenas");
+        }
+        std::array<AkkEngine::Impl::GlobalQueryRange, 2> requests;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto start = ranges[i].start;
+            const auto end = ranges[i].end;
+            if (!end.empty() && compareKey(start, end) > 0) {
+                throw std::invalid_argument("AkkaraDB query: reversed range bounds");
+            }
+            requests[i] = {start, end, impl.queryReadPartition(start, end)};
+        }
+        impl.throwIfBackgroundFailed();
+        impl.waitForVersionLogRecovery();
+        cluster::detail::ReconfigurationDeadline budget{impl.opts.cluster.runtime.forwardingTimeoutMs,
+            [&impl] { return impl.placementClosing(); }};
+        const auto context = cluster::detail::ReconfigurationDeadline::current();
+        auto readers = impl.prepareGlobalQueryRanges(requests);
+        std::vector<AkkEngine::Impl::QueryReader*> pending;
+        for (auto& group : readers) {
+            for (auto& reader : group) {
+                reader->operationLifetime = operation;
+                pending.push_back(reader.get());
+            }
+        }
+        impl.opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(pending.size(), [&](size_t slot) {
+            cluster::detail::ReconfigurationDeadline scope{context};
+            (void)pending[slot]->activate(false);
+        }, context.deadline);
+        cluster::detail::ReconfigurationDeadline::check();
+        std::array<core::ArenaGenerator<AkkEngine::ScanRecordView>, 2> result;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (readers[i].empty()) { continue; }
+            auto& arena = ranges[i].arena;
+            result[i] = core::ArenaGenerator<AkkEngine::ScanRecordView>::withArena(arena, [&] {
+                return impl.clusterScanGenerator(arena, std::move(readers[i]), operation, SIZE_MAX);
+            });
+        }
+        impl.scansTotal.fetch_add(result.size(), std::memory_order_relaxed);
+        return result;
     }
 
     ArenaGenerator<AkkEngine::ScanRecordView> AkkEngine::Impl::scanLocalStorage(

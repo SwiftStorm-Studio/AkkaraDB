@@ -1,7 +1,7 @@
 function(check_lambda case expected raw_count)
     file(REMOVE "${OUTPUT}")
     execute_process(
-            COMMAND "${CLANGXX}" -x c++ -std=c++23 -fsyntax-only "-DCONTRACT_CASE=${case}"
+            COMMAND "${CLANGXX}" ${CLANGXX_FLAGS} -x c++ -std=c++23 -fsyntax-only "-DCONTRACT_CASE=${case}"
                 -Xclang -load -Xclang "${PLUGIN}" -Xclang -add-plugin -Xclang akkara-query
                 -Xclang -plugin-arg-akkara-query -Xclang dump
                 -Xclang -plugin-arg-akkara-query -Xclang rewrite
@@ -39,8 +39,8 @@ function(check_lambda case expected raw_count)
         if(case EQUAL 45 AND NOT rewritten MATCHES "\\.get\\(\\)\\.compare")
             message(FATAL_ERROR "Expected compare to keep the original string when its result magnitude is observed")
         endif()
-        if(case EQUAL 46 AND NOT rewritten MATCHES "makeAotSelector<")
-            message(FATAL_ERROR "Expected a Raw projection in case 46")
+        if(case EQUAL 46 AND NOT rewritten MATCHES "makeAotSelector<[^\n]*::label>\\(")
+            message(FATAL_ERROR "Expected a direct string projection to retain its indexed field")
         endif()
         if(case EQUAL 52)
             string(REGEX MATCHALL "template joinOn<" join_guards "${rewritten}")
@@ -173,7 +173,7 @@ function(check_lambda case expected raw_count)
             endif()
         endif()
         execute_process(
-                COMMAND "${CLANGXX}" -std=c++23 -fsyntax-only "-DCONTRACT_CASE=${case}" "${OUTPUT}"
+                COMMAND "${CLANGXX}" ${CLANGXX_FLAGS} -std=c++23 -fsyntax-only "-DCONTRACT_CASE=${case}" "${OUTPUT}"
                 RESULT_VARIABLE compiled ERROR_VARIABLE diagnostic)
         if(NOT compiled EQUAL 0)
             message(FATAL_ERROR "Case ${case} generated invalid C++: ${diagnostic}")
@@ -263,3 +263,22 @@ check_lambda(83 "" 4)
 check_lambda(84 "implicit standard comparison of enum keys" 0)
 check_lambda(85 "" 3)
 check_lambda(86 "" 4)
+check_lambda(87 "" 2)
+check_lambda(88 "" 2)
+check_lambda(89 "" 2)
+check_lambda(90 "" 2)
+check_lambda(91 "" 2)
+check_lambda(92 "implicit standard accumulation of enum" 0)
+check_lambda(93 "unverified element types or policies" 0)
+check_lambda(94 "implicit standard comparison of enum" 0)
+check_lambda(95 "" 2)
+check_lambda(96 "expression may modify state" 0)
+check_lambda(97 "implicit standard boolean evaluation of enum results" 0)
+check_lambda(98 "implicit standard boolean evaluation of enum results" 0)
+check_lambda(99 "" 2)
+check_lambda(100 "" 2)
+check_lambda(101 "expression may modify state" 0)
+check_lambda(102 "implicit standard boolean evaluation of enum comparator results" 0)
+check_lambda(103 "implicit standard comparison of enum elements in a split view|expression may modify state" 0)
+check_lambda(104 "" 2)
+check_lambda(105 "expression may modify state" 0)

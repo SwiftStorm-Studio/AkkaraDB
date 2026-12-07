@@ -773,44 +773,81 @@ struct QueryReader {
     }
 };
 
-std::vector<std::unique_ptr<QueryReader>> prepareGlobalQuery(std::span<const uint8_t> start,
-    std::span<const uint8_t> end, bool countOnly, uint64_t scanOptions = 0) {
+struct GlobalQueryRange {
+    std::span<const uint8_t> start, end;
+    std::optional<uint16_t> partition = {};
+    bool countOnly = false;
+    uint64_t scanOptions = 0;
+
+    [[nodiscard]] bool empty() const { return !end.empty() && compareKey(start, end) == 0; }
+};
+
+using GlobalQueryReaders = std::vector<std::unique_ptr<QueryReader>>;
+
+[[nodiscard]] std::optional<uint16_t> queryReadPartition(std::span<const uint8_t> start,
+    std::span<const uint8_t> end) const {
+    // [key, key followed by zero) contains only the exact byte key.
+    if (usesPartitionRaft() && !end.empty() && end.size() - 1 == start.size() && end.back() == 0 &&
+        std::ranges::equal(start, end.first(start.size()))) { return partitionIndex(start); }
+    return std::nullopt;
+}
+
+std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQueryRange> ranges) {
     cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs,
         [this] { return placementClosing(); }};
-    if (!end.empty() && compareKey(start, end) == 0) { return {}; }
+    if (std::ranges::all_of(ranges, &GlobalQueryRange::empty)) { return std::vector<GlobalQueryReaders>(ranges.size()); }
     const auto context = cluster::detail::ReconfigurationDeadline::current();
     const auto executor = opts.cluster.runtime.nodeResourceBudget->queryExecutor();
     std::optional<cluster::ClusterTransactionId> barrier;
     std::shared_ptr<void> reservation;
     if (opts.cluster.runtime.globalSnapshotConflictPolicy == cluster::GlobalSnapshotConflictPolicy::BLOCK_WRITES) {
-        auto acquired = reserveGlobalQueryRange(start, end);
+        auto acquired = reserveGlobalQueryRanges(ranges);
         barrier = acquired.first; reservation = std::move(acquired.second);
     }
     for (;;) {
         cluster::detail::ReconfigurationDeadline::check();
         const auto epoch = clusterRuntime->configurationEpoch();
-        const auto targets = rangeQueryPlan(start);
-        std::vector<std::unique_ptr<QueryReader>> readers(targets.size());
-        executor->forEach(targets.size(), [&](size_t slot) {
+        struct Source { size_t range; PartitionRangeTarget target; };
+        std::vector<Source> sources;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto& range = ranges[i];
+            if (range.empty()) { continue; }
+            for (auto& target : rangeQueryPlan(range.start, range.partition)) {
+                sources.push_back({i, std::move(target)});
+            }
+        }
+        GlobalQueryReaders readers(sources.size());
+        executor->forEach(sources.size(), [&](size_t slot) {
             cluster::detail::ReconfigurationDeadline scope{context};
-            const auto& target = targets[slot];
-            readers[slot] = std::make_unique<QueryReader>(*this, target.node,
-                openQueryRequest(countOnly ? QueryAction::SNAPSHOT_COUNT : QueryAction::SNAPSHOT_SCAN,
-                    start, end, scanOptions, target.partitions));
+            const auto& [index, target] = sources[slot];
+            const auto& range = ranges[index];
+            readers[slot] = std::make_unique<QueryReader>(*this, target.node, openQueryRequest(
+                range.countOnly ? QueryAction::SNAPSHOT_COUNT : QueryAction::SNAPSHOT_SCAN,
+                range.start, range.end, range.scanOptions, target.partitions));
         }, context.deadline);
-        // All sources are pinned before validation. Unchanged stamps or a
-        // retained replicated range reservation prove a common read cut.
-        std::vector<uint8_t> valid(targets.size());
-        executor->forEach(targets.size(), [&](size_t slot) {
+        // Validate after every range is pinned. Two cursors on one owner can
+        // still have different cuts, so only a single cursor can use the shortcut.
+        std::vector<uint8_t> valid(sources.size());
+        executor->forEach(sources.size(), [&](size_t slot) {
             cluster::detail::ReconfigurationDeadline scope{context};
-            valid[slot] = readers[slot]->validate(targets.size() == 1, barrier) ? 1 : 0;
+            valid[slot] = readers[slot]->validate(sources.size() == 1, barrier) ? 1 : 0;
         }, context.deadline);
         cluster::detail::ReconfigurationDeadline::check();
         if (epoch == clusterRuntime->configurationEpoch() &&
-            std::ranges::all_of(valid, [](uint8_t value) { return value != 0; })) { return readers; }
+            std::ranges::all_of(valid, [](uint8_t value) { return value != 0; })) {
+            std::vector<GlobalQueryReaders> grouped(ranges.size());
+            for (size_t i = 0; i < sources.size(); ++i) { grouped[sources[i].range].push_back(std::move(readers[i])); }
+            return grouped;
+        }
         readers.clear();
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
+}
+
+GlobalQueryReaders prepareGlobalQuery(std::span<const uint8_t> start, std::span<const uint8_t> end,
+    bool countOnly, uint64_t scanOptions = 0, std::optional<uint16_t> partition = {}) {
+    const GlobalQueryRange range{start, end, partition, countOnly, scanOptions};
+    return std::move(prepareGlobalQueryRanges(std::span{&range, 1}).front());
 }
 
 std::optional<std::vector<uint8_t>> getAtValue(std::span<const uint8_t> key, uint64_t atSeq) {

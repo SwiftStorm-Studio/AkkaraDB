@@ -180,8 +180,8 @@ namespace akkaradb::engine::wal {
                 std::span<const uint8_t> storedValue = valueSpan;
                 if ((ehdr.flags & WAL_FLAG_REQUEST_APPLICATION) != 0) {
                     constexpr size_t prefix = 5 + WAL_REQUEST_METADATA_SIZE;
-                    if ((ehdr.flags & WAL_FLAG_SNAPSHOT_MASK) != 0 || value.size() < prefix ||
-                        !std::equal(value.begin(), value.begin() + 5, "AKLA1")) {
+                    if ((ehdr.flags & WAL_FLAG_SNAPSHOT_MASK) != 0 || value.size() < prefix
+                        || !std::equal(value.begin(), value.begin() + 5, "AKLA1")) {
                         throw std::runtime_error("WAL recovery found invalid request application envelope");
                     }
                     if (options.requestApplication) { options.requestApplication(valueSpan.subspan(5, WAL_REQUEST_METADATA_SIZE), ehdr.seq); }
@@ -248,7 +248,7 @@ namespace akkaradb::engine::wal {
         WalRecoveryResult result{};
         const auto generations = detail::readGenerations(options.walDir);
         const std::vector<SegmentFile> files = listSegments(options, result, generations);
-        bool skipShard = false;
+        auto skipShard = false;
         uint16_t skippedShard = 0;
         std::optional<size_t> corruptGeneration;
         for (const SegmentFile& segment : files) {

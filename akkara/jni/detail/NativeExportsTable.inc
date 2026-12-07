@@ -8,19 +8,17 @@
  */
 
 // jni/detail/NativeExportsTable.inc
-    JNIEXPORT jstring JNICALL Java_dev_swiftstorm_akkaradb_engine_NativeLibrary_nativeJniCompatLine(JNIEnv* env, jclass) {
+JNIEXPORT jstring JNICALL Java_dev_swiftstorm_akkaradb_engine_NativeLibrary_nativeJniCompatLine(JNIEnv* env, jclass) {
     return env->NewStringUTF(AKKARADB_JNI_COMPAT_LINE);
 }
 
-    JNIEXPORT jstring JNICALL Java_dev_swiftstorm_akkaradb_engine_NativeLibrary_nativeJniAbi(JNIEnv* env, jclass) {
-    return env->NewStringUTF(AKKARADB_JNI_ABI);
-}
+JNIEXPORT jstring JNICALL Java_dev_swiftstorm_akkaradb_engine_NativeLibrary_nativeJniAbi(JNIEnv* env, jclass) { return env->NewStringUTF(AKKARADB_JNI_ABI); }
 
-    JNIEXPORT jstring JNICALL Java_dev_swiftstorm_akkaradb_engine_NativeLibrary_nativeRequiredNativeGeneration(JNIEnv* env, jclass) {
+JNIEXPORT jstring JNICALL Java_dev_swiftstorm_akkaradb_engine_NativeLibrary_nativeRequiredNativeGeneration(JNIEnv* env, jclass) {
     return env->NewStringUTF(AKKARADB_REQUIRED_NATIVE_GENERATION);
 }
 
-    JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_AkkEngine_nativeOpen(JNIEnv* env, jclass, jobject optionsBuffer) {
+JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_AkkEngine_nativeOpen(JNIEnv* env, jclass, jobject optionsBuffer) {
     return guard(
         env,
         [&]() -> jlong {
@@ -31,7 +29,7 @@
     );
 }
 
-    JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeOpenTable(
+JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeOpenTable(
     JNIEnv* env,
     jobject,
     jlong engineHandle,
@@ -53,7 +51,7 @@
     );
 }
 
-    JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeRegisterIndex(
+JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeRegisterIndex(
     JNIEnv* env,
     jobject,
     jlong tableHandle,
@@ -78,7 +76,7 @@
     );
 }
 
-    JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativePutIndexed(
+JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativePutIndexed(
     JNIEnv* env,
     jobject,
     jlong tableHandle,
@@ -102,12 +100,7 @@
     );
 }
 
-    JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeRemoveIndexed(
-    JNIEnv* env,
-    jobject,
-    jlong tableHandle,
-    jobject pkBytes
-) {
+JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeRemoveIndexed(JNIEnv* env, jobject, jlong tableHandle, jobject pkBytes) {
     guard(
         env,
         [&]() {
@@ -123,7 +116,7 @@
     );
 }
 
-    JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeOpenIndexScan(
+JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeOpenIndexScan(
     JNIEnv* env,
     jobject,
     jlong tableHandle,
@@ -154,7 +147,7 @@
     );
 }
 
-    JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeOpenQueryIndexScan(
+JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeOpenQueryIndexScan(
     JNIEnv* env,
     jobject,
     jlong tableHandle,
@@ -180,9 +173,7 @@
             cursor->indexLookup->db = table->db;
             cursor->indexLookup->tablePrefix = table->tablePrefix;
             cursor->indexLookup->searchPrefixSize = startKey.size();
-            cursor->query = std::make_unique<RuntimeBytecodeQuery>(
-                parseQuery(readDirectBuffer(env, queryBytes), readDirectBuffer(env, schemaBytes))
-            );
+            cursor->query = std::make_unique<RuntimeBytecodeQuery>(parseQuery(readDirectBuffer(env, queryBytes), readDirectBuffer(env, schemaBytes)));
             cursor->rows = table->db->engine().scan(cursor->arena, startKey, endKey);
             cursor->it = cursor->rows.begin();
             return toHandle(cursor.release());
@@ -190,7 +181,7 @@
     );
 }
 
-    JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeCloseTable(JNIEnv* env, jobject, jlong tableHandle) {
+JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativeCloseTable(JNIEnv* env, jobject, jlong tableHandle) {
     guard(
         env,
         [&]() {

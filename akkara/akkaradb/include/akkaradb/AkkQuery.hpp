@@ -838,14 +838,15 @@ namespace akkaradb::query::detail {
         static constexpr auto elementMember = ElementMember;
         IndexOp op;
         Value value;
+        size_t quantifier = 0;
     };
 
     template <auto Field, auto ElementMember = nullptr, typename Value>
-    [[nodiscard]] auto makeCollectionIndexBound(IndexOp op, const Value& value) {
+    [[nodiscard]] auto makeCollectionIndexBound(IndexOp op, const Value& value, size_t quantifier = 0) {
         if constexpr (std::is_array_v<Value>) {
-            return CollectionIndexBound<Field, std::string, ElementMember>{op, std::string{value}};
+            return CollectionIndexBound<Field, std::string, ElementMember>{op, std::string{value}, quantifier};
         }
-        else { return CollectionIndexBound<Field, Value, ElementMember>{op, value}; }
+        else { return CollectionIndexBound<Field, Value, ElementMember>{op, value, quantifier}; }
     }
 
     template <typename... Bounds>
@@ -896,6 +897,8 @@ namespace akkaradb::query::detail {
 }
 
 namespace akkaradb::query {
+    enum class ExplainTerminal { primaryKeys, count, any };
+
     // Resolve unloaded references in the active read cut without changing the Ref objects.
     template <std::ranges::contiguous_range Range>
         requires std::ranges::sized_range<Range> && isRef<std::ranges::range_value_t<Range>>

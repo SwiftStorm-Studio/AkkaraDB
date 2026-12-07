@@ -14,6 +14,11 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
+#include <set>
+#include <span>
+#include <variant>
+#include <version>
 #include <utility>
 
 namespace akkaradb {
@@ -251,6 +256,13 @@ struct NestedContractRow {
     std::array<int, 2> fixed;
 };
 enum class ObservedEnum { a, b };
+enum ObservedTruth { truth = 1 };
+inline bool operator!(ObservedTruth) { ++globalState; return false; }
+#if CONTRACT_CASE == 103
+inline bool operator==(ObservedTruth lhs, int rhs) { ++globalState; return static_cast<int>(lhs) == rhs; }
+inline bool operator==(int lhs, ObservedTruth rhs) { return rhs == lhs; }
+inline bool operator==(ObservedTruth lhs, ObservedTruth rhs) { return lhs == static_cast<int>(rhs); }
+#endif
 inline bool operator==(ObservedEnum, ObservedEnum) { ++globalState; return true; }
 inline bool operator<(ObservedEnum lhs, ObservedEnum rhs) {
     ++globalState;
@@ -258,6 +270,18 @@ inline bool operator<(ObservedEnum lhs, ObservedEnum rhs) {
 }
 inline ObservedEnum operator+(ObservedEnum lhs, ObservedEnum) { ++globalState; return lhs; }
 struct EnumRow { std::vector<ObservedEnum> values; };
+#if CONTRACT_CASE == 105 && defined(__GLIBCXX__)
+using ObservedIterator = std::vector<ObservedEnum>::const_iterator;
+inline bool operator!=(ObservedIterator lhs, ObservedIterator rhs) {
+    ++globalState;
+    return lhs.base() != rhs.base();
+}
+#endif
+struct IsEven {
+    static constexpr bool even(int score) { return score % 2 == 0; }
+    template <typename T> bool operator()(const T& score) const { return even(score); }
+};
+struct ProjectedScore { int code; int points; };
 struct JoinBase { int id; };
 struct JoinDerived : JoinBase { int ownKey; };
 struct JoinMutable { mutable int id; };
@@ -443,6 +467,7 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
         return age > 4;
     });
     (void)table.query().select([](const ContractRow& row) { return std::pair{row.id, row.label}; });
+    (void)table.query().select([](const ContractRow& row) { return row.label; });
 #elif CONTRACT_CASE == 47
     akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
         return std::ranges::find(row.values, ObservedEnum::a) != row.values.end();
@@ -705,5 +730,168 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
     const akkaradb::PackedTable<FloatingRow> floats;
     floats.query([](const FloatingRow& row) { return std::isnan(row.value); });
     floats.query([](const FloatingRow& row) { return static_cast<bool>(row.value); });
+#elif CONTRACT_CASE == 87
+    table.query([](const ContractRow& row) -> bool {
+        return std::ranges::all_of(row.scores, [](int x) { return x >= 0; }) &&
+            std::ranges::any_of(row.scores, isHigh) &&
+            std::ranges::none_of(row.scores, [](int x) { return x < 0; }) &&
+            std::ranges::find(row.scores, 1) != row.scores.end() &&
+            std::ranges::find_if(row.scores, isHigh) != row.scores.end() &&
+            std::ranges::count(row.scores, 1) == std::ranges::count_if(row.scores, [](auto x) { return x == 1; }) &&
+            std::ranges::min(row.scores) <= std::ranges::max(row.scores) &&
+            std::ranges::min_element(row.scores) != std::ranges::max_element(row.scores) &&
+            std::ranges::equal(row.scores, row.scores) &&
+#if defined(__cpp_lib_ranges_contains)
+            std::ranges::contains(row.scores, 1) &&
+#endif
+#if defined(__cpp_lib_ranges_fold)
+            std::ranges::fold_left(row.scores, 0, std::plus<>{}) == 1 &&
+#endif
+            std::accumulate(row.scores.begin(), row.scores.end(), 0) == 1;
+    });
+#elif CONTRACT_CASE == 88
+    struct ViewRow { int id; std::vector<std::pair<int, int>> pairs; std::vector<std::vector<int>> groups; std::string label; };
+    const akkaradb::PackedTable<ViewRow> views;
+    views.query([](const ViewRow& row) -> bool {
+        return std::ranges::any_of(row.pairs | std::views::keys | std::views::filter([](int n) { return n > 0; }) |
+            std::views::transform([](int n) { return n + 1; }) | std::views::take(3) | std::views::drop(1) |
+            std::views::take_while([](int n) { return n < 20; }) | std::views::drop_while([](int n) { return n < 3; }),
+            [](int n) { return n == 4; }) &&
+            std::ranges::equal(row.pairs | std::views::values, row.pairs | std::views::elements<1>) &&
+            std::ranges::count(row.groups | std::views::join, 20) > 0 &&
+            std::ranges::distance(row.pairs | std::views::reverse) == 3 &&
+            std::ranges::distance(row.label | std::views::split(',')) == 2 &&
+#if defined(__cpp_lib_ranges_enumerate)
+            std::ranges::distance(row.pairs | std::views::enumerate) == 3 &&
+#endif
+#if defined(__cpp_lib_ranges_zip)
+            std::ranges::distance(std::views::zip(row.pairs, row.pairs)) == 3 &&
+#endif
+#if defined(__cpp_lib_ranges_chunk)
+            std::ranges::distance(row.pairs | std::views::chunk(2)) == 2 &&
+#endif
+#if defined(__cpp_lib_ranges_slide)
+            std::ranges::distance(row.pairs | std::views::slide(2)) == 2 &&
+#endif
+            row.id > 0;
+    });
+#elif CONTRACT_CASE == 89
+    const std::unordered_set<int> ages{18};
+    const std::set<int> numbers{2, 4};
+    const std::unordered_map<int, int> lookup{{1, 2}};
+    const std::map<int, int> ordered{{1, 2}};
+    const std::variant<unsigned, double> input{4U};
+    table.query([&](const ContractRow& row) -> bool {
+        const auto view = std::span<const int>{row.limits};
+        const auto magnitude = std::abs(row.age);
+        const auto angle = std::log(std::exp(1.0 + std::sqrt(std::pow(2.0, 2.0))));
+        const auto bounds = std::pair{std::floor(angle), std::ceil(angle)};
+        const auto values = std::tuple{std::get<0>(bounds), std::get<1>(bounds)};
+        return row.name.starts_with("v") && row.level.has_value() &&
+#if defined(__cpp_lib_string_contains)
+            row.label.contains('a') &&
+#endif
+            std::visit([](const auto& value) { return value > 0; }, input) &&
+            ages.contains(magnitude) && numbers.count(view[0]) == 1 &&
+            lookup.at(1) == ordered.at(1) && std::min(view[0], view[1]) <= std::max(view[0], view[1]) &&
+            std::clamp(std::get<0>(values), -1.0, 10.0) < std::round(std::get<1>(values)) &&
+            std::isfinite(angle) && !std::isnan(angle) && !std::isinf(angle);
+    });
+#elif CONTRACT_CASE == 90
+    table.query([](const ContractRow& row) -> bool {
+        const auto reversed = row.scores | std::views::drop(1) | std::views::reverse;
+        if (const auto count = std::ranges::count_if(reversed, IsEven{}); count > 2) {
+            const auto [id, age] = std::pair{row.id, row.age};
+            return id < age;
+        }
+        else { return row.age < 0; }
+    });
+#elif CONTRACT_CASE == 91
+    struct ScoreRow { int id; std::vector<ProjectedScore> scores; };
+    const akkaradb::PackedTable<ScoreRow> scores;
+    scores.query([](const ScoreRow& row) -> bool {
+        return std::ranges::any_of(row.scores, isHigh, &ProjectedScore::points);
+    });
+#elif CONTRACT_CASE == 92
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) {
+#if defined(__cpp_lib_ranges_fold)
+        return static_cast<int>(std::ranges::fold_left(row.values, ObservedEnum::a, std::plus<>{})) == 0;
+#else
+        return static_cast<int>(std::accumulate(row.values.begin(), row.values.end(), ObservedEnum::a, std::plus<>{})) == 0;
+#endif
+    });
+#elif CONTRACT_CASE == 93
+    const auto view = std::views::iota(0, 3) | std::views::transform([](int n) { return n + ++globalState; });
+    table.query([&view](const ContractRow& row) { return std::ranges::count(view, row.id) > 0; });
+#elif CONTRACT_CASE == 94
+    table.query([](const ContractRow& row) {
+        return std::ranges::equal(row.scores, row.scores, std::ranges::equal_to{},
+            [](int) { return ObservedEnum::a; }, [](int) { return ObservedEnum::a; });
+    });
+#elif CONTRACT_CASE == 95
+    table.query([](const ContractRow& row) -> bool {
+        int matches = 0;
+        for (const int n : row.scores) {
+            if (n < 2) { continue; }
+            if (++matches == 2) { break; }
+        }
+        const auto even = std::views::filter(IsEven{});
+        return matches == 2 && std::ranges::count(row.scores | even, 4) == 1;
+    });
+#elif CONTRACT_CASE == 96
+    table.query([&touched](const ContractRow& row) {
+        for (const int n : row.scores) { touched += n; }
+        return touched > 0;
+    });
+#elif CONTRACT_CASE == 97
+    table.query([](const ContractRow& row) {
+        return std::ranges::all_of(row.scores, [](int) { return truth; });
+    });
+#elif CONTRACT_CASE == 98
+    struct EnumTruthRow { int id; std::array<ObservedTruth, 2> flags; };
+    akkaradb::PackedTable<EnumTruthRow>{}.query([](const EnumTruthRow& row) {
+        return std::ranges::all_of(row.flags, std::identity{});
+    });
+#elif CONTRACT_CASE == 99
+    table.query([](const ContractRow& row) -> bool {
+        return std::ranges::all_of(row.scores, [](ObservedEnum value) { return static_cast<int>(value) == 0; },
+            [](int) { return ObservedEnum::a; });
+    });
+#elif CONTRACT_CASE == 100
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) -> bool {
+        const auto compare = [](ObservedEnum a, ObservedEnum b) { return static_cast<int>(a) < static_cast<int>(b); };
+        return static_cast<int>(std::ranges::max(row.values, compare)) >= 0 &&
+            static_cast<int>(std::min({ObservedEnum::a, ObservedEnum::b}, compare)) == 0 &&
+            std::ranges::equal(row.values.begin(), row.values.end(), row.values.begin(), row.values.end(),
+                [](ObservedEnum a, ObservedEnum b) { return static_cast<int>(a) == static_cast<int>(b); });
+    });
+#elif CONTRACT_CASE == 101
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) -> bool {
+        return std::ranges::equal(row.values, row.values, [](ObservedEnum, ObservedEnum) {
+            return ++globalState > 0;
+        });
+    });
+#elif CONTRACT_CASE == 102
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) -> bool {
+        return std::ranges::equal(row.values, row.values, [](ObservedEnum, ObservedEnum) { return truth; });
+    });
+#elif CONTRACT_CASE == 103
+    struct SplitRow { std::vector<ObservedTruth> values; };
+    akkaradb::PackedTable<SplitRow>{}.query([](const SplitRow& row) -> bool {
+        return std::ranges::distance(row.values | std::views::split(std::array{1})) > 0;
+    });
+#elif CONTRACT_CASE == 104
+    table.query([](const ContractRow& row) -> bool {
+        const auto tailInReverse = std::views::drop(1) | std::views::reverse;
+        return std::ranges::count(row.scores | tailInReverse, row.age) > 0;
+    });
+#elif CONTRACT_CASE == 105
+    akkaradb::PackedTable<EnumRow>{}.query([](const EnumRow& row) -> bool {
+#if defined(__GLIBCXX__)
+        return std::ranges::all_of(row.values, [](ObservedEnum) { return true; });
+#else
+        return std::ranges::all_of(row.values, [](ObservedEnum) { return ++globalState > 0; });
+#endif
+    });
 #endif
 }

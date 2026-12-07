@@ -494,7 +494,7 @@ std::unique_lock<std::timed_mutex> distributedConfigurationAdmission() {
     return guard;
 }
 
-std::pair<DistributedId, std::shared_ptr<void>> reserveGlobalQueryRange(std::span<const uint8_t> start, std::span<const uint8_t> end) {
+std::pair<DistributedId, std::shared_ptr<void>> reserveGlobalQueryRanges(std::span<const GlobalQueryRange> ranges) {
     DistributedId id{}; crypto::secureRandom(id);
     auto release = std::shared_ptr<void>{this, [this, id](void*) {
         try {
@@ -504,12 +504,20 @@ std::pair<DistributedId, std::shared_ptr<void>> reserveGlobalQueryRange(std::spa
     }};
     (void)distributedRpc({.action = DistributedAction::CREATE, .id = id,
         .argument = std::min(opts.cluster.runtime.forwardingTimeoutMs, opts.transactions.maxLifetimeMs)});
-    const auto count = usesPartitionRaft() ? clusterConfig.partition().partitionCount : 1;
+    const uint16_t count = usesPartitionRaft() ? clusterConfig.partition().partitionCount : 1;
     for (uint16_t index = 0; index < count; ++index) {
-        (void)distributedRpc({.action = DistributedAction::ENLIST, .id = id, .participant = index});
-        DistributedMessage message{.action = DistributedAction::LOCK_RANGE, .id = id, .participant = index, .argument = 1};
-        cluster::detail::transactionBytes(message.payload, start); cluster::detail::transactionBytes(message.payload, end);
-        (void)distributedRpc(message);
+        bool enlisted = false;
+        for (const auto& range : ranges) {
+            if (range.empty() || (range.partition && *range.partition != index)) { continue; }
+            if (!enlisted) {
+                (void)distributedRpc({.action = DistributedAction::ENLIST, .id = id, .participant = index});
+                enlisted = true;
+            }
+            DistributedMessage message{.action = DistributedAction::LOCK_RANGE, .id = id, .participant = index, .argument = 1};
+            cluster::detail::transactionBytes(message.payload, range.start);
+            cluster::detail::transactionBytes(message.payload, range.end);
+            (void)distributedRpc(message);
+        }
     }
     return {id, std::move(release)};
 }

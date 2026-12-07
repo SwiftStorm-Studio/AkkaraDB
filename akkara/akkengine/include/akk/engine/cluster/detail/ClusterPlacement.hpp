@@ -17,10 +17,27 @@
 #include <ranges>
 
 namespace akkaradb::engine::cluster::detail {
+    inline constexpr std::array<uint8_t, 8> colocatedIndexTag{'A', 'K', 'K', 'I', 'D', 'X', 1, 0};
+
+    [[nodiscard]] inline std::span<const uint8_t> colocatedIndexPrimaryKey(std::span<const uint8_t> key) {
+        constexpr size_t tagOffset = 8;
+        constexpr size_t headerSize = tagOffset + colocatedIndexTag.size() + 4;
+        if (key.size() <= headerSize || !std::ranges::equal(key.subspan(tagOffset, colocatedIndexTag.size()), colocatedIndexTag)) {
+            return {};
+        }
+        const size_t primarySize = key.back();
+        uint32_t valueSize = 0;
+        for (unsigned i = 0; i < 4; ++i) { valueSize |= uint32_t{key[headerSize - 4 + i]} << (8 * i); }
+        if (primarySize < 9 || primarySize > 16 || primarySize + 1 > key.size() - headerSize ||
+            valueSize != key.size() - headerSize - primarySize - 1) { return {}; }
+        return key.subspan(headerSize + valueSize, primarySize);
+    }
+
     inline uint16_t partitionForKey(std::span<const uint8_t> key, uint16_t count) {
         if (count == 0) { throw std::invalid_argument("Cluster placement: partitionCount must be nonzero"); }
         constexpr std::array<uint8_t, 5> domain{'A', 'K', 'P', 'T', '1'};
-        const std::array parts{std::span<const uint8_t>{domain}, key};
+        const auto primary = colocatedIndexPrimaryKey(key);
+        const std::array parts{std::span<const uint8_t>{domain}, primary.empty() ? key : primary};
         const auto digest = crypto::hash256(parts);
         const auto hash = static_cast<uint32_t>(digest[0]) | (static_cast<uint32_t>(digest[1]) << 8) |
             (static_cast<uint32_t>(digest[2]) << 16) | (static_cast<uint32_t>(digest[3]) << 24);

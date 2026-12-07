@@ -11,6 +11,7 @@
 #pragma once
 
 void put(const Entity& entity) {
+    if (distributedIndexed_) { mutateDistributedRow(entity.*PrimaryKeyPtr, &entity); return; }
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     const bool grouped = canGroupRowInsert();
     QueryIndexWrite indexWrite{*this, grouped};
@@ -143,6 +144,7 @@ void put(const Entity& entity) {
 }
 
 void remove(const PK& pk) {
+    if (distributedIndexed_) { mutateDistributedRow(pk, nullptr); return; }
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     const bool grouped = canGroupIndexDelete();
     QueryIndexWrite indexWrite{*this, grouped};
@@ -209,6 +211,7 @@ void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
         put(entity);
         return;
     }
+    if (distributedIndexed_) { mutateDistributedRow(newPk, &entity, &oldPk); return; }
 
     const bool lockRows = canGroupIndexDelete();
     const bool grouped = lockRows && hasAdvancedIndex();

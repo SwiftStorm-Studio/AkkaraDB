@@ -34,15 +34,17 @@ template <auto FieldPtr>
     if (!detail::incrementLexicographicBytes(scanEndBuffer_.data(), scanEndBuffer_.size())) { scanEndBuffer_.clear(); }
 
     core::BufferArena scanArena;
-    auto rows = engine_->scan(scanArena, scanStartBuffer_, scanEndBuffer_);
+    auto read = distributedIndexed_ ? requireDistributedIndexRead() : nullptr;
+    auto rows = read ? read->scan(scanArena, scanStartBuffer_, scanEndBuffer_) :
+        engine_->scan(scanArena, scanStartBuffer_, scanEndBuffer_);
     for (auto it = rows.begin(); !(it == rows.end()); ++it) {
         const auto& raw = *it;
         const auto key = raw.key;
-        if (key.size() <= scanStartBuffer_.size()) { continue; }
+        const auto pkBytes = indexPrimarySuffix(key, scanStartBuffer_.size());
+        if (pkBytes.empty()) { continue; }
 
         Entry entry;
-        const std::span<const uint8_t> pkBytes{key.data() + scanStartBuffer_.size(), key.size() - scanStartBuffer_.size()};
-        if (getByPkBytes(pkBytes, entry)) { return entry.value; }
+        if (getByPkBytes(pkBytes, entry, read.get())) { return entry.value; }
     }
     return std::nullopt;
 }

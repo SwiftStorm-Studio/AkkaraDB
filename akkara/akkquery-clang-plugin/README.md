@@ -28,9 +28,11 @@ The plugin recognizes these read-only operations:
 - Numeric operations including `std::abs`, `std::min`, `std::max`,
   `std::clamp`, `std::sqrt`, `std::pow`, and floating-point classification.
 - Read-only algorithms such as `std::accumulate`, `std::ranges::find`,
-  `std::ranges::count`, and `std::ranges::any_of`, including pipelines with
-  `std::views::filter`, `transform`, `take`, `drop`, `take_while`,
-  `drop_while`, and `reverse`.
+  `count`, `equal`, and `any_of`, including pipelines with `filter`,
+  `transform`, `take`, `drop`, `take_while`, `drop_while`, `reverse`,
+  `elements`, `keys`, `values`, `join`, and `split`. C++23 algorithms
+  and adaptors such as `contains`, `fold_left`, `enumerate`, `zip`,
+  `chunk`, and `slide` require the corresponding library support.
 
 Supported field types include numeric types, `std::string`, and BinPack
 containers such as `std::vector`, `std::array`, `std::optional`, maps,
@@ -92,10 +94,16 @@ and an entity with a custom Variant codec can use decoded evaluation.
 
 A user-defined function, function template, operator, or non-virtual const
 method can also be called if the plugin can verify its definition and
-transitive calls. This includes verified const function objects in known
-library callback positions. Helpers and inline lambdas can use multiple
-returns, initialized const locals, const structured bindings, and
-`if` or `if constexpr`. Multi-statement predicates can read raw fields.
+transitive calls. This includes verified const function objects and
+direct pointers to nonmutable fields in supported library callback
+positions. Helpers and inline lambdas can use multiple returns, initialized
+const locals, const structured bindings, and `if` or `if constexpr` with
+verified initializers. A const local view or adaptor can be reused when
+its standard-library construction and callbacks are verified in the same
+scope. An initialized arithmetic local can be updated directly, including
+inside a range-for over a verified const `std::vector` or `std::array`.
+The loop variable's initialization and resolved iterator operations are
+also checked. Multi-statement predicates can read raw fields.
 Bounds can come from a leading guard in a return expression or from a
 leading `if (condition) return false;` with a built-in integral comparison.
 An integral `constexpr` declaration can precede the guard when the bound
@@ -120,12 +128,17 @@ The plugin rejects writes, mutable lambdas, volatile accesses,
 atomic operations, I/O, `const_cast`, and unverified calls, conversions,
 and destructors. Supported standard-library calls also require known
 element operations, allocators, comparators, and callbacks. Standard
-operations that can implicitly compare enum values or sum them via
-`std::accumulate` or `std::reduce` are rejected. This includes `at()` and
+operations that can implicitly compare enum values, including enum results
+of projections, or accumulate them via `std::accumulate`, `std::reduce`,
+or `std::ranges::fold_left`, are rejected. Predicate callbacks with enum
+results also need an explicit conversion to `bool` so the library cannot
+call an unchecked logical operator. The comparison check includes `at()` and
 element-taking constructors on associative containers when the key contains
 an enum. Sequence positions use integer indices, and associative lookup
-compares only keys. An explicit operation in a checked callback lets the
-plugin verify the resolved operator. Standard-library algorithms and
+compares only keys. A verified comparator with a plain boolean result can
+compare enums explicitly. The plugin also checks user-defined operators
+resolved inside supported library implementations, including operators
+found through an iterator's associated element type. Standard-library algorithms and
 views are available when the configured library supplies them. Generic lambda
 validation examines instantiated bodies. Named predicates passed directly
 to `query()` or `where()` execute as ordinary decoded C++ predicates.

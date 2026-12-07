@@ -72,7 +72,7 @@ namespace akkaradb::cpu {
         if (length == 0) { return 0u; }
 
         const auto* p = reinterpret_cast<const uint8_t*>(data);
-        uint32_t crc = 0xFFFFFFFFu;
+        auto crc = 0xFFFFFFFFu;
 
         if (length > 256) {
             while (length != 0 && (reinterpret_cast<std::uintptr_t>(p) & 7u) != 0) {
@@ -91,7 +91,6 @@ namespace akkaradb::cpu {
         if (length >= 64) {
             const uint8_t* const end = p + length;
             const uint8_t* const limit = p + length - 64;
-            __m128i z0;
 
             __m512i x0 = _mm512_loadu_si512(p);
             __m512i y0;
@@ -111,7 +110,7 @@ namespace akkaradb::cpu {
             y0 = clmulLo(x0, k);
             k = clmulHi(x0, k);
             y0 = _mm512_xor_si512(y0, k);
-            z0 = _mm_ternarylogic_epi64(_mm512_castsi512_si128(y0), _mm512_extracti32x4_epi32(y0, 1), _mm512_extracti32x4_epi32(y0, 2), 0x96);
+            auto z0 = _mm_ternarylogic_epi64(_mm512_castsi512_si128(y0), _mm512_extracti32x4_epi32(y0, 1), _mm512_extracti32x4_epi32(y0, 2), 0x96);
             z0 = _mm_xor_si128(z0, _mm512_extracti32x4_epi32(x0, 3));
 
             crc = static_cast<uint32_t>(_mm_crc32_u64(0, static_cast<uint64_t>(_mm_cvtsi128_si64(z0))));

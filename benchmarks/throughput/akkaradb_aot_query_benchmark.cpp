@@ -105,7 +105,11 @@ namespace {
     }
 
     void measureIntersection(size_t rows, size_t samples, const std::string& payload) {
-        rows = std::min<size_t>(rows, 1000); // Keep complete index statistics for the overlap estimate.
+#ifdef AKKARADB_QUERY_BASELINE_BENCHMARK
+        rows = std::min<size_t>(rows, 1000); // The baseline needs complete index samples.
+#else
+        rows = std::min<size_t>(rows, 4096);
+#endif
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&IndexedRow::id>("aot_benchmark_intersection");
         auto composite = db->table<&IndexedRow::id>("aot_benchmark_composite_prefix");

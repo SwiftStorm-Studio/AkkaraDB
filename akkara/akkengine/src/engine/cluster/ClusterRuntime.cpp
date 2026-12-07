@@ -981,7 +981,7 @@ namespace akkaradb::engine::cluster {
     class ClusterRuntime::Impl {
         public:
             Impl(
-                std::filesystem::path dbDir,
+                const std::filesystem::path& dbDir,
                 ClusterConfig config,
                 uint64_t selfNodeId,
                 ClusterEngineCallbacks callbacks,

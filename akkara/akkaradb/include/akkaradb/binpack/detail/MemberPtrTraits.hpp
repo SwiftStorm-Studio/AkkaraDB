@@ -32,8 +32,10 @@ namespace akkaradb::binpack::detail {
     template <auto MPtr>
     [[nodiscard]] constexpr std::string_view memberName() noexcept {
         #if defined(_MSC_VER)
-        const std::string_view sig = __FUNCSIG__; auto end = std::string_view::npos; auto cc = std::string_view::npos; const auto ampLt =
-            sig.rfind("<&"); if (ampLt != std::string_view::npos) {
+        constexpr std::string_view sig = __FUNCSIG__;
+        auto end = std::string_view::npos;
+        auto cc = std::string_view::npos;
+        const auto ampLt = sig.rfind("<&"); if (ampLt != std::string_view::npos) {
             end = sig.find('>', ampLt);
             if (end == std::string_view::npos) { return {}; }
             cc = sig.rfind("::", end);

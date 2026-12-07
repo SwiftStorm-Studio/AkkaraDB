@@ -572,6 +572,7 @@ namespace {
         AKK_TEST_CHECK(ownedTarget.explain().starts_with("access=collection_index"));
         AKK_TEST_CHECK(high.explainAnalyze().find("actual_access=collection_index") != std::string::npos);
         AKK_TEST_CHECK(interval.explain().starts_with("access=collection_index"));
+        AKK_TEST_CHECK(interval.explainAnalyze().find("index_entries_read=3\n") != std::string::npos);
         AKK_TEST_CHECK(high.keyBufferBudget(0).explainAnalyze().find("actual_access=table_scan") != std::string::npos);
 #endif
         AKK_TEST_CHECK((admins.primaryKeys().toVector() == std::vector<uint64_t>{2}));
@@ -581,6 +582,22 @@ namespace {
         AKK_TEST_CHECK(high.primaryKeys().toVector() == high.keyBufferBudget(0).primaryKeys().toVector());
         AKK_TEST_CHECK((interval.primaryKeys().toVector() == std::vector<uint64_t>{2, 4}));
         AKK_TEST_CHECK((separate.primaryKeys().toVector() == std::vector<uint64_t>{2, 3, 4}));
+        const auto beforeGuard = table.query([](const Row& row) {
+            return std::ranges::any_of(row.scores, [](int score) { return (score < 80 ? throw score : true) && score >= 80; });
+        });
+        const auto afterGuard = table.query([](const Row& row) {
+            return std::ranges::any_of(row.scores, [](int score) { return score >= 80 && (score == 80 ? throw score : true); });
+        });
+        const auto firstThrown = [](const auto& query) {
+            try { (void)query.count(); }
+            catch (int score) { return score; }
+            return 0;
+        };
+        AKK_TEST_CHECK(firstThrown(beforeGuard) == 79 && firstThrown(afterGuard) == 80);
+        AKK_TEST_CHECK(beforeGuard.explain().starts_with("access=table_scan"));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(afterGuard.explain().starts_with("access=collection_index"));
+#endif
         AKK_TEST_CHECK((converted.primaryKeys().toVector() == std::vector<uint64_t>{2, 3, 4}));
         AKK_TEST_CHECK((byReference.primaryKeys().toVector() == std::vector<uint64_t>{3}));
         AKK_TEST_CHECK((none.primaryKeys().toVector() == std::vector<uint64_t>{1}));
@@ -1064,6 +1081,52 @@ namespace {
         AKK_TEST_CHECK(max.explain().starts_with("access=secondary_index"));
 #endif
         AKK_TEST_CHECK(max.count() == 1 && max.first()->id == 3);
+    }
+
+    void checkLibraryViewsAndProjections() {
+        enum class Band : unsigned { low, middle, high };
+        struct Score { int points; };
+        struct Row { uint64_t id; std::vector<int> samples; std::vector<Score> scores; std::vector<Band> bands; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_library_views");
+        table.put({1, {1, 4, 6}, {{70}, {95}}, {Band::high, Band::middle}});
+        table.put({2, {3, 9}, {{70}}, {Band::middle, Band::high}});
+        table.put({3, {}, {{95}}, {}});
+        table.put({4, {10, 5}, {{90}}, {Band::low, Band::middle}});
+        const auto checked = table.query([](const Row& row) {
+            const auto tail = row.samples | std::views::drop(1) | std::views::reverse;
+            if (const auto matches = std::ranges::count_if(tail, [](int n) { return n >= 4; }); matches > 0) {
+                return row.id != 0;
+            }
+            return false;
+        }).where([](const Row& row) {
+            return std::ranges::any_of(row.scores, [](int score) { return score >= 90; }, &Score::points);
+        });
+        const auto reference = [](const Row& row) {
+            return std::ranges::any_of(row.samples | std::views::drop(1), [](int n) { return n >= 4; }) &&
+                std::ranges::any_of(row.scores, [](const Score& score) { return score.points >= 90; });
+        };
+        const auto expected = table.query(reference).primaryKeys().toVector();
+        AKK_TEST_CHECK((expected == std::vector<uint64_t>{1, 4}));
+        AKK_TEST_CHECK(checked.primaryKeys().toVector() == expected);
+        AKK_TEST_CHECK(checked.erase().primaryKeys().toVector() == expected);
+        const auto byLoop = table.query([](const Row& row) {
+            bool matches = false;
+            bool first = true;
+            for (const int n : row.samples) {
+                if (first) { first = false; continue; }
+                if (n >= 4) { matches = true; break; }
+            }
+            return matches;
+        });
+        AKK_TEST_CHECK((byLoop.primaryKeys().toVector() == std::vector<uint64_t>{1, 2, 4}));
+        const auto byBand = table.query([](const Row& row) {
+            constexpr std::array order{Band::low, Band::middle};
+            return std::ranges::equal(row.bands, order, [](Band left, Band right) {
+                return static_cast<unsigned>(left) % 2 == static_cast<unsigned>(right) % 2;
+            });
+        });
+        AKK_TEST_CHECK((byBand.primaryKeys().toVector() == std::vector<uint64_t>{1, 4}));
     }
 
     constexpr uint64_t lastExactlyRepresentableConsecutiveInteger = uint64_t{1} << 53;
@@ -2256,13 +2319,69 @@ namespace {
         AKK_TEST_CHECK(trace.find("actual_access=index_intersection") != std::string::npos &&
             trace.find("actual_candidates=11") != std::string::npos);
 #endif
-        for (uint64_t id = 202; id <= 1024; ++id) { table.put({id, 2, 2, 2, 2, {}}); }
+        for (uint64_t id = 202; id <= 2048; ++id) { table.put({id, 2, 2, 2, 2, {}}); }
         table.analyzeQueryStatistics();
-        AKK_TEST_CHECK(!threeWay.explain().starts_with("access=index_intersection") && threeWay.count() == 4);
+        AKK_TEST_CHECK(threeWay.count() == 4);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(threeWay.explain().starts_with("access=index_intersection"));
+        AKK_TEST_CHECK(!threeWay.limit(1).explain().starts_with("access=index_intersection"));
+#endif
+        AKK_TEST_CHECK(threeWay.keyBufferBudget(0).count() == 4);
         auto unindexed = database->table<&Row::id>("query_intersection");
         unindexed.put({202, 1, 1, 1, 1, payload});
         AKK_TEST_CHECK(query.explain().starts_with("access=table_scan") && query.count() == 12);
         AKK_TEST_CHECK(threeWay.count() == 5);
+    }
+
+    void checkRangeAndCompositeCoverage() {
+        struct Row { uint64_t id; unsigned bucket; unsigned rank; std::string label; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_composite_cover");
+        table.indexed<&Row::bucket, &Row::rank, &Row::label>().indexed<&Row::rank>().indexed<&Row::label>();
+        const std::string embedded{"x\0y", 3};
+        table.put({1, 1, 8, embedded});
+        table.put({2, 1, 2, "low"});
+        table.put({3, 2, 6, "other"});
+        table.put({4, 1, 5, "middle"});
+        table.put({5, 1, 4, embedded});
+
+        const auto range = table.query([](const Row& row) { return row.rank >= 4U && row.rank < 7U; });
+        const auto composite = table.query([](const Row& row) { return row.bucket == 1U && row.rank >= 4U; });
+        const auto equal = table.query([embedded](const Row& row) { return row.label == embedded; });
+        const auto ranks = range.select([](const Row& row) { return row.rank; });
+        const auto labels = composite.offset(1).select([](const Row& row) { return row.label; });
+        const auto uncachedLabels = composite.keyBufferBudget(0).select([](const Row& row) { return row.label; });
+        const auto equalLabels = equal.select([](const Row& row) { return row.label; });
+        const auto impossible = table.query([first = 1U, second = 2U](const Row& row) {
+            return row.bucket == first && row.bucket == second;
+        });
+        const auto report = composite.explainAnalyzeSelect([](const Row& row) { return row.label; });
+        const auto fallbackReport = composite.keyBufferBudget(0).explainAnalyzeSelect([](const Row& row) { return row.label; });
+        const auto counted = composite.explainAnalyze(akkaradb::query::ExplainTerminal::count);
+        const auto keys = composite.offset(1).limit(1).explainAnalyze(akkaradb::query::ExplainTerminal::primaryKeys);
+        AKK_TEST_CHECK(!impossible.any());
+        AKK_TEST_CHECK(counted.find("matched_rows=3\n") != std::string::npos);
+        AKK_TEST_CHECK(keys.find("matched_rows=1\n") != std::string::npos);
+        AKK_TEST_CHECK((range.primaryKeys().toVector() == std::vector<uint64_t>{3, 4, 5}));
+        AKK_TEST_CHECK((ranks.toVector() == std::vector<unsigned>{6, 5, 4}));
+        AKK_TEST_CHECK(range.offset(2).count() == 1 && !range.offset(3).any());
+        AKK_TEST_CHECK((labels.toVector() == std::vector<std::string>{"middle", embedded}));
+        AKK_TEST_CHECK((composite.keyBufferBudget(0).primaryKeys().toVector() == std::vector<uint64_t>{1, 4, 5}));
+        AKK_TEST_CHECK((uncachedLabels.toVector() == std::vector<std::string>{embedded, "middle", embedded}));
+        AKK_TEST_CHECK((equal.primaryKeys().toVector() == std::vector<uint64_t>{1, 5}));
+        AKK_TEST_CHECK((equalLabels.toVector() == std::vector<std::string>{embedded, embedded}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        AKK_TEST_CHECK(impossible.explain().starts_with("access=empty"));
+        AKK_TEST_CHECK(report.find("actual_covering=yes") != std::string::npos &&
+            report.find("primary_row_lookups=0\n") != std::string::npos);
+        AKK_TEST_CHECK(fallbackReport.find("actual_access=table_scan") != std::string::npos &&
+            fallbackReport.find("actual_covering=no") != std::string::npos &&
+            fallbackReport.find("fallback=key_buffer_budget") != std::string::npos);
+        AKK_TEST_CHECK(counted.find("actual_covering=yes") != std::string::npos);
+        for (const auto& plan : {range.explain(), composite.explain(), equal.explain()}) {
+            AKK_TEST_CHECK(plan.find("covering_terminals=primaryKeys,count,any") != std::string::npos);
+        }
+#endif
     }
 }
 
@@ -2281,6 +2400,7 @@ int main() {
     checkDifferential();
     checkNumericSemantics();
     checkPredicateEffects();
+    checkLibraryViewsAndProjections();
     checkEvaluationPathParity();
     checkPartialOperations();
     checkCustomContainerAdapters();
@@ -2303,6 +2423,7 @@ int main() {
     checkBufferedReferences();
     checkExtendedPredicatesAndRelationalQuery();
     checkCostBasedIntersection();
+    checkRangeAndCompositeCoverage();
     checkRangePlansAndCoveringProjection();
     checkMalformedRawField();
 }

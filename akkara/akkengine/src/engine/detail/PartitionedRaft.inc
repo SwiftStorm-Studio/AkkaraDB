@@ -550,7 +550,8 @@ core::ArenaGenerator<ScanRecordView> partitionPublicLocalScan(std::vector<uint8_
 }
 
 struct PartitionRangeTarget { uint64_t node; std::vector<uint16_t> partitions; };
-std::vector<PartitionRangeTarget> rangeQueryPlan(std::span<const uint8_t> key) {
+std::vector<PartitionRangeTarget> rangeQueryPlan(std::span<const uint8_t> key,
+    std::optional<uint16_t> partition = {}) {
     std::vector<PartitionRangeTarget> out;
     if (!usesPartitionRaft()) {
         for (const auto target : queryTargets(key, true)) { out.push_back({target, {}}); }
@@ -561,13 +562,15 @@ std::vector<PartitionRangeTarget> rangeQueryPlan(std::span<const uint8_t> key) {
         [this] { return placementClosing(); }};
     const auto context = cluster::detail::ReconfigurationDeadline::current();
     const auto deadline = context.deadline;
-    std::vector<uint64_t> leaders(placement->partition().partitionCount);
+    const auto firstPartition = partition.value_or(0);
+    const size_t partitionCount = partition ? 1 : placement->partition().partitionCount;
+    std::vector<uint64_t> leaders(partitionCount);
     // The shared executor bounds work across concurrent queries. Its forEach
     // joins every submitted task even on failure, retaining this captured view.
     partitionQueryExecutor->forEach(leaders.size(), [&](size_t slot) {
         cluster::detail::ReconfigurationDeadline scope{context};
         cluster::detail::ReconfigurationDeadline::check();
-        const auto index = static_cast<uint16_t>(slot);
+        const auto index = static_cast<uint16_t>(firstPartition + slot);
         const auto response = partitionRpcLeader(index, partitionAdminHeader(PartitionAdmin::STATUS, index, 0), *placement, deadline);
         const auto target = response.target.nodeId;
         if (opts.cluster.runtime.queryConsistencyMode != cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT &&
@@ -578,8 +581,9 @@ std::vector<PartitionRangeTarget> rangeQueryPlan(std::span<const uint8_t> key) {
         leaders[slot] = target;
     }, deadline);
     cluster::detail::ReconfigurationDeadline::check();
-    for (uint16_t index = 0; index < leaders.size(); ++index) {
-        const auto target = leaders[index];
+    for (size_t slot = 0; slot < leaders.size(); ++slot) {
+        const auto index = static_cast<uint16_t>(firstPartition + slot);
+        const auto target = leaders[slot];
         auto found = std::ranges::find(out, target, &PartitionRangeTarget::node);
         if (found == out.end()) { out.push_back({target, {index}}); }
         else { found->partitions.push_back(index); }

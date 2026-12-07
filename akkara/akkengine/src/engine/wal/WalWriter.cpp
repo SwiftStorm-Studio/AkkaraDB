@@ -52,9 +52,7 @@ namespace akkaradb::engine::wal {
         static constexpr uint64_t SEGMENT_BYTES = 64ULL * 1024ULL * 1024ULL;
 
         [[nodiscard]] uint64_t nowUs() noexcept {
-            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::system_clock::now().time_since_epoch()
-            ).count());
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         }
 
         [[nodiscard]] uint16_t resolveAutoShardCount() noexcept {
@@ -80,17 +78,13 @@ namespace akkaradb::engine::wal {
         void normalizeOptions(WalOptions& options) {
             options.execution = resolveExecutionMode(options);
             options.syncPolicy = resolveSyncPolicy(options);
-            if (options.syncPolicy == WalSyncPolicy::NEVER && options.syncMode == WalSyncMode::SYNC) {
-                options.syncMode = WalSyncMode::OFF;
-            }
+            if (options.syncPolicy == WalSyncPolicy::NEVER && options.syncMode == WalSyncMode::SYNC) { options.syncMode = WalSyncMode::OFF; }
             else if (options.execution == WalExecutionMode::ASYNC) { options.syncMode = WalSyncMode::ASYNC; }
             else if (options.syncPolicy == WalSyncPolicy::NEVER) { options.syncMode = WalSyncMode::OFF; }
             else { options.syncMode = WalSyncMode::SYNC; }
         }
 
-        [[nodiscard]] uint32_t crc32cBytes(const uint8_t* data, size_t size) noexcept {
-            return cpu::CRC32C(reinterpret_cast<const std::byte*>(data), size);
-        }
+        [[nodiscard]] uint32_t crc32cBytes(const uint8_t* data, size_t size) noexcept { return cpu::CRC32C(reinterpret_cast<const std::byte*>(data), size); }
 
         void refreshSegmentCrc(WalSegmentHeader& header) noexcept {
             header.crc32c = 0;
@@ -108,9 +102,7 @@ namespace akkaradb::engine::wal {
             #endif
         }
 
-        void flushFile(FILE* file) {
-            if (std::fflush(file) != 0) { throw std::runtime_error("WAL flush failed"); }
-        }
+        void flushFile(FILE* file) { if (std::fflush(file) != 0) { throw std::runtime_error("WAL flush failed"); } }
 
         [[nodiscard]] FILE* openRw(const fs::path& path, bool exists) {
             #ifdef _WIN32
@@ -158,14 +150,11 @@ namespace akkaradb::engine::wal {
 
         [[nodiscard]] std::string segmentName(uint16_t shardId, uint64_t segmentId) {
             std::ostringstream os;
-            os << std::setfill('0') << std::setw(4) << shardId << "_" << std::hex << std::nouppercase << std::setw(16) << segmentId <<
-                ".akwal";
+            os << std::setfill('0') << std::setw(4) << shardId << "_" << std::hex << std::nouppercase << std::setw(16) << segmentId << ".akwal";
             return os.str();
         }
 
-        [[nodiscard]] fs::path segmentPath(const fs::path& walDir, uint16_t shardId, uint64_t segmentId) {
-            return walDir / segmentName(shardId, segmentId);
-        }
+        [[nodiscard]] fs::path segmentPath(const fs::path& walDir, uint16_t shardId, uint64_t segmentId) { return walDir / segmentName(shardId, segmentId); }
 
         struct SegmentScanResult {
             bool validHeader = false;
@@ -199,10 +188,7 @@ namespace akkaradb::engine::wal {
                 std::vector<uint8_t> key(ehdr.keyLen);
                 std::vector<uint8_t> value(ehdr.valueLen);
                 if (!readExact(file, key.data(), key.size()) || !readExact(file, value.data(), value.size())) { break; }
-                if (!ehdr.verifyChecksum(
-                    std::span<const uint8_t>{key.data(), key.size()},
-                    std::span<const uint8_t>{value.data(), value.size()}
-                )) { break; }
+                if (!ehdr.verifyChecksum(std::span<const uint8_t>{key.data(), key.size()}, std::span<const uint8_t>{value.data(), value.size()})) { break; }
 
                 if (result.firstSeq == 0 || ehdr.seq < result.firstSeq) { result.firstSeq = ehdr.seq; }
                 if (ehdr.seq > result.lastSeq) { result.lastSeq = ehdr.seq; }
@@ -223,8 +209,9 @@ namespace akkaradb::engine::wal {
                 uint8_t hdrBuf[WalSegmentHeader::SIZE]{};
                 if (!readExact(file, hdrBuf, WalSegmentHeader::SIZE)) { continue; }
                 const WalSegmentHeader hdr = WalSegmentHeader::deserialize(hdrBuf);
-                if (!hdr.verifyMagic() || !hdr.verifyVersion() || !hdr.verifyChecksum() || hdr.shardId != shardId ||
-                    hdr.segmentId < firstSegmentId) { continue; }
+                if (!hdr.verifyMagic() || !hdr.verifyVersion() || !hdr.verifyChecksum() || hdr.shardId != shardId || hdr.segmentId < firstSegmentId) {
+                    continue;
+                }
                 maxSegment = found ? std::max(maxSegment, hdr.segmentId) : hdr.segmentId;
                 found = true;
             }
@@ -262,11 +249,9 @@ namespace akkaradb::engine::wal {
 
             class ShardWriter {
                 public:
-                    ShardWriter(
-                        fs::path walDir, WalOptions options, uint16_t shardId, uint64_t firstSegmentId, std::atomic<bool>& anyAsyncShardFailed
-                    )
+                    ShardWriter(fs::path walDir, const WalOptions& options, uint16_t shardId, uint64_t firstSegmentId, std::atomic<bool>& anyAsyncShardFailed)
                         : walDir_{std::move(walDir)},
-                          options_{std::move(options)},
+                          options_{options},
                           shardId_{shardId},
                           anyAsyncShardFailed_{anyAsyncShardFailed},
                           injectedWriteFailureAfterEntries_{resolveInjectedWriteFailureAfterEntries()},
@@ -299,13 +284,12 @@ namespace akkaradb::engine::wal {
                                 entry.ack = std::make_shared<std::promise<void>>();
                                 ackFuture = entry.ack->get_future();
                             }
-                            const uint64_t entryBytes = static_cast<uint64_t>(entry.bytes.size());
                             {
+                                const auto entryBytes = entry.bytes.size();
                                 std::unique_lock lock{queueMutex_};
                                 const auto hasCapacity = [&] {
                                     const uint64_t pendingBytes = queueBytes_ + inFlightBytes_;
-                                    return pendingBytes + entryBytes <= options_.asyncMaxPendingBytes || (queue_.empty() && inFlightBytes_
-                                        == 0);
+                                    return pendingBytes + entryBytes <= options_.asyncMaxPendingBytes || (queue_.empty() && inFlightBytes_ == 0);
                                 };
                                 if (!hasCapacity() && options_.backpressure == WalBackpressureMode::FAIL_FAST) {
                                     throw std::runtime_error("WAL async queue is full");
@@ -323,8 +307,8 @@ namespace akkaradb::engine::wal {
 
                         std::lock_guard fileLock{fileMutex_};
                         writeOneLocked(entry);
-                        const bool needsSync = options_.syncPolicy == WalSyncPolicy::ALWAYS ||
-                            (options_.syncPolicy == WalSyncPolicy::ON_SYNC_ACK && ack == WalAppendAck::SYNCED);
+                        const bool needsSync = options_.syncPolicy == WalSyncPolicy::ALWAYS || (options_.syncPolicy == WalSyncPolicy::ON_SYNC_ACK && ack ==
+                            WalAppendAck::SYNCED);
                         if (needsSync) { updateHeaderLocked(); }
                         flushFile(file_);
                         batchesFlushed_.fetch_add(1, std::memory_order_relaxed);
@@ -392,21 +376,21 @@ namespace akkaradb::engine::wal {
 
                     [[nodiscard]] WalWriterSnapshot snapshot() const noexcept {
                         WalWriterSnapshot out{
-                            1,
-                            entriesWritten_.load(std::memory_order_relaxed),
-                            bytesWritten_.load(std::memory_order_relaxed),
-                            batchesFlushed_.load(std::memory_order_relaxed),
-                            syncsExecuted_.load(std::memory_order_relaxed),
-                            segmentRotations_.load(std::memory_order_relaxed),
-                            asyncFailures_.load(std::memory_order_relaxed),
-                            0,
-                            0,
-                            0,
-                            true
+                            .shardCount = 1,
+                            .entriesWritten = entriesWritten_.load(std::memory_order_relaxed),
+                            .bytesWritten = bytesWritten_.load(std::memory_order_relaxed),
+                            .batchesFlushed = batchesFlushed_.load(std::memory_order_relaxed),
+                            .syncsExecuted = syncsExecuted_.load(std::memory_order_relaxed),
+                            .segmentRotations = segmentRotations_.load(std::memory_order_relaxed),
+                            .asyncFailures = asyncFailures_.load(std::memory_order_relaxed),
+                            .pendingEntries = 0,
+                            .pendingBytes = 0,
+                            .inFlightBytes = 0,
+                            .healthy = true
                         };
                         if (options_.execution == WalExecutionMode::ASYNC) {
                             std::lock_guard lock{queueMutex_};
-                            out.pendingEntries = static_cast<uint64_t>(queue_.size());
+                            out.pendingEntries = queue_.size();
                             out.pendingBytes = queueBytes_;
                             out.inFlightBytes = inFlightBytes_;
                             out.healthy = asyncError_ == nullptr;
@@ -430,8 +414,7 @@ namespace akkaradb::engine::wal {
 
                         if (exists) {
                             uint8_t hdrBuf[WalSegmentHeader::SIZE]{};
-                            if (std::fseek(file_, 0, SEEK_SET) != 0 || std::fread(hdrBuf, 1, WalSegmentHeader::SIZE, file_) !=
-                                WalSegmentHeader::SIZE) {
+                            if (std::fseek(file_, 0, SEEK_SET) != 0 || std::fread(hdrBuf, 1, WalSegmentHeader::SIZE, file_) != WalSegmentHeader::SIZE) {
                                 throw std::runtime_error("WAL failed to read segment header: " + path_.string());
                             }
                             header_ = WalSegmentHeader::deserialize(hdrBuf);
@@ -439,8 +422,7 @@ namespace akkaradb::engine::wal {
                                 closeFile(file_);
                                 throw std::runtime_error("WAL: incompatible segment version; recreate the pre-release database");
                             }
-                            if (!header_.verifyMagic() || !header_.verifyChecksum() || header_.shardId !=
-                                shardId_) {
+                            if (!header_.verifyMagic() || !header_.verifyChecksum() || header_.shardId != shardId_) {
                                 closeFile(file_);
                                 if (segmentId_ == UINT64_MAX) { throw std::runtime_error("WAL: segment ID exhausted"); }
                                 ++segmentId_;
@@ -448,19 +430,17 @@ namespace akkaradb::engine::wal {
                                 return;
                             }
 
-                            const SegmentScanResult scan = scanSegmentSequences(path_);
-                            if (header_.publishedBytes < WalSegmentHeader::SIZE || header_.publishedBytes > scan.validBytes ||
-                                checkpointBytes_ > scan.validBytes || (checkpoint &&
-                                    (checkpoint->shardId != header_.shardId || checkpoint->segmentId != header_.segmentId))) {
+                            const auto [validHeader, validBytes, firstSeq, lastSeq] = scanSegmentSequences(path_);
+                            if (header_.publishedBytes < WalSegmentHeader::SIZE || header_.publishedBytes > validBytes || checkpointBytes_ > validBytes || (checkpoint && (checkpoint->shardId != header_.shardId || checkpoint->segmentId != header_.segmentId))) {
                                 closeFile(file_);
                                 throw std::runtime_error("WAL: published record prefix is missing or corrupt");
                             }
-                            if (scan.validHeader) {
-                                header_.firstSeq = scan.firstSeq;
-                                header_.lastSeq = scan.lastSeq;
+                            if (validHeader) {
+                                header_.firstSeq = firstSeq;
+                                header_.lastSeq = lastSeq;
                             }
                             const uint64_t fileSize = fs::file_size(path_);
-                            currentSize_ = scan.validHeader ? scan.validBytes : fileSize;
+                            currentSize_ = validHeader ? validBytes : fileSize;
                             if (currentSize_ < fileSize) { truncateFile(file_, currentSize_); }
                             if (currentSize_ >= segmentBytes_) {
                                 rotateLocked();
@@ -510,11 +490,10 @@ namespace akkaradb::engine::wal {
                     }
 
                     void writeOneLocked(const PendingEntry& entry) {
-                        if (entry.bytes.size() + WalSegmentHeader::SIZE > segmentBytes_) {
-                            throw std::invalid_argument("WAL entry exceeds segment capacity");
+                        if (entry.bytes.size() + WalSegmentHeader::SIZE > segmentBytes_) { throw std::invalid_argument("WAL entry exceeds segment capacity"); }
+                        if (injectedWriteFailureAfterEntries_ != 0 && entriesWritten_.load(std::memory_order_relaxed) >= injectedWriteFailureAfterEntries_) {
+                            throw std::runtime_error("WAL injected write failure");
                         }
-                        if (injectedWriteFailureAfterEntries_ != 0 && entriesWritten_.load(std::memory_order_relaxed) >=
-                            injectedWriteFailureAfterEntries_) { throw std::runtime_error("WAL injected write failure"); }
                         if (currentSize_ + entry.bytes.size() > segmentBytes_ && currentSize_ > WalSegmentHeader::SIZE) { rotateLocked(); }
 
                         if (header_.firstSeq == 0 || entry.seq < header_.firstSeq) { header_.firstSeq = entry.seq; }
@@ -522,7 +501,7 @@ namespace akkaradb::engine::wal {
                         writeAll(file_, entry.bytes.data(), entry.bytes.size());
                         currentSize_ += entry.bytes.size();
                         entriesWritten_.fetch_add(1, std::memory_order_relaxed);
-                        bytesWritten_.fetch_add(static_cast<uint64_t>(entry.bytes.size()), std::memory_order_relaxed);
+                        bytesWritten_.fetch_add(entry.bytes.size(), std::memory_order_relaxed);
                     }
 
                     [[nodiscard]] bool queuedWrittenAckLocked() const noexcept {
@@ -540,14 +519,11 @@ namespace akkaradb::engine::wal {
                                     std::unique_lock lock{queueMutex_};
                                     queueCv_.wait(lock, [this] { return !queue_.empty() || !running_; });
                                     if (!running_ && queue_.empty()) { break; }
-                                    if (running_ && !queuedWrittenAckLocked() && queue_.size() < options_.groupN && queueBytes_ < options_.
-                                        groupBytes) {
+                                    if (running_ && !queuedWrittenAckLocked() && queue_.size() < options_.groupN && queueBytes_ < options_.groupBytes) {
                                         queueCv_.wait_for(
                                             lock,
                                             std::chrono::microseconds(options_.groupMicros),
-                                            [this] {
-                                                return queue_.size() >= options_.groupN || queueBytes_ >= options_.groupBytes || !running_;
-                                            }
+                                            [this] { return queue_.size() >= options_.groupN || queueBytes_ >= options_.groupBytes || !running_; }
                                         );
                                     }
                                     inFlight_ = true;
@@ -564,8 +540,9 @@ namespace akkaradb::engine::wal {
                                         bool needsSync = forceSync;
                                         for (const PendingEntry& entry : batch) { writeOneLocked(entry); }
                                         for (const PendingEntry& entry : batch) {
-                                            if (options_.syncPolicy == WalSyncPolicy::ON_SYNC_ACK && entry.ackMode ==
-                                                WalAppendAck::SYNCED) { needsSync = true; }
+                                            if (options_.syncPolicy == WalSyncPolicy::ON_SYNC_ACK && entry.ackMode == WalAppendAck::SYNCED) {
+                                                needsSync = true;
+                                            }
                                         }
                                         if (needsSync) { updateHeaderLocked(); }
                                         flushFile(file_);
@@ -706,11 +683,9 @@ namespace akkaradb::engine::wal {
                 uint64_t precomputedFp64,
                 WalAppendAck ack
             ) {
-                const uint64_t fp64 = precomputedFp64 != 0
-                                          ? precomputedFp64
-                                          : (key.empty() ? 0 : core::computeKeyFp64(key.data(), key.size()));
+                const uint64_t fp64 = precomputedFp64 != 0 ? precomputedFp64 : (key.empty() ? 0 : core::computeKeyFp64(key.data(), key.size()));
                 const uint16_t shardId = shardFor(fp64, options_.shardCount);
-                PendingEntry entry{seq, serializeEntry(key, value, seq, fp64, flags), nullptr, ack};
+                PendingEntry entry{.seq = seq, .bytes = serializeEntry(key, value, seq, fp64, flags), .ack = nullptr, .ackMode = ack};
                 shards_[shardId]->append(std::move(entry), ack);
             }
 
@@ -785,7 +760,7 @@ namespace akkaradb::engine::wal {
     WalWriter::WalWriter() = default;
 
     std::unique_ptr<WalWriter> WalWriter::create(std::filesystem::path walDir, WalOptions options) {
-        auto writer = std::unique_ptr < WalWriter > (new WalWriter{});
+        auto writer = std::unique_ptr<WalWriter>(new WalWriter{});
         writer->impl_ = std::make_unique<Impl>(std::move(walDir), std::move(options));
         return writer;
     }

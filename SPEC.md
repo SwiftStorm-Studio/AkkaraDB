@@ -4673,18 +4673,23 @@ candidate.
 Call `table.analyzeQueryStatistics()` to collect key samples, row and index
 entry counts, and mean encoded row and key sizes at a local read cut. Regular
 secondary and collection indexes also record distinct indexed values and the
-16 most frequent values. Run it between
+16 most frequent values. The ordered sample provides a bounded histogram with
+approximately equal numbers of keys per bucket. Run it between
 operations on that table handle. The samples belong to that handle and can
 be refreshed explicitly as the data distribution changes. They influence
 cost only. The estimated cost includes scan work, random row reads, sorting,
-and the requested row goal. The planner can merge-intersect multiple covered
+the key buffer budget, the requested row goal, and an engine-wide estimate of
+the MemTable and SST mix. The planner can merge-intersect multiple covered
 equality streams ordered by primary key. An intersection with an unordered
-range can instead buffer ordered primary keys under the key budget. It estimates overlap by comparing the
-primary keys retained in complete index samples (up to 1,023 entries per
-index) and adds streams when their estimated benefit exceeds their scan cost.
-Each stream holds one current candidate, and the full predicate runs for each
-matching row. With incomplete key samples the planner can select individual
-indexes. It uses fixed priorities when the required samples are unavailable.
+range can instead buffer ordered primary keys under the key budget. It
+estimates overlap from complete index samples when available. On larger
+tables it samples up to 1,024 primary keys by hash and records those same
+rows in each eligible single-valued secondary index, which lets overlap
+estimates retain correlation across indexes. The planner adds a stream
+when its estimated benefit exceeds its scan cost. Each ordered stream
+holds one current candidate, and the full predicate runs for each matching
+row. Missing overlap samples leave individual indexes available. Fixed
+priorities apply when the required cost statistics are unavailable.
 `explain()` includes the execution mode, plan selection reason, estimates when
 available, the candidate access paths, selected index and encoded bounds, and snapshot
 mode. Snapshot availability and candidate-buffer usage are checked during
@@ -4743,8 +4748,9 @@ element comparison, a same-type `std::ranges::contains`, or a same-type
 Integral comparisons must preserve element ordering after promotions, and
 the bound must fit the stored element type. A leading comparison within an
 `any_of` callback can narrow candidates while the full callback checks all
-remaining conditions on that element. Separate quantifiers retain their
-independent element semantics. Range scans buffer, sort, and deduplicate
+remaining conditions on that element. Consecutive safe comparisons within
+one `any_of` intersect posting bounds for the same indexed element field.
+Separate quantifiers retain their independent element semantics. Range scans buffer, sort, and deduplicate
 candidate primary keys under the existing key budget. Automatic access
 always evaluates the original predicate on candidates and uses the same
 standalone snapshot and coverage checks as secondary access. Named
@@ -4754,21 +4760,29 @@ With complete key samples, collection range costing estimates matching index
 entries and distinct primary candidates separately. Incomplete samples cap
 the candidate estimate by the sampled table cardinality.
 Without current index coverage it evaluates membership on the loaded rows.
-Explicit `queryElement(...)` and a single elidable equality on an indexed
-built-in integer field can answer `primaryKeys()`, `count()`, and `any()`
-using a certificate that checks both missing and extra index entries.
+Explicit `queryElement(...)` equality and a single fully covered predicate
+can answer `primaryKeys()`, `count()`, and `any()` using an index certificate
+that checks both missing and extra entries.
 Non-grouped writes invalidate the exact certificate. The ordinary
 candidate-selection certificate still permits validating rows through the
 full predicate when available.
 
-A single elidable predicate on an integral primary key can also use a
-key-only primary scan. On a supported standalone engine, a rewritten
-direct integral primary-key projection can read from the key-only path.
-A rewritten projection of the exact indexed integral field can use the
-covered secondary equality scan. These paths preserve offset and limit.
-Additional filters require normal row evaluation. `explain()` reports
-terminal covering eligibility as `covering_terminals`.
-`explainAnalyze()` profiles the row-producing path.
+A key-only plan can use exact integral primary or secondary ranges,
+string equality or prefix bounds, and composite bounds that account for
+every guard in the predicate. A rewritten direct integral or string
+projection can also read a field encoded in the selected index key. The
+same planner costs these paths without charging for primary row lookups.
+Key and field projections preserve primary-key order, offset, and limit.
+If sorting the covering keys exceeds the budget, execution evaluates the
+rows on the same read cut before yielding results. Additional filters
+use normal row evaluation. `explain()` reports terminal covering eligibility
+as `covering_terminals`.
+`explainAnalyze()` profiles the row-producing path. Pass
+`query::ExplainTerminal::primaryKeys`, `count`, or `any` to profile that
+terminal, or use `explainAnalyzeSelect(selector)` for projection. These forms
+report the actual access path, snapshot, covering use, and runtime fallback,
+including work spent reading discarded index keys. An unfiltered engine count
+reports the result and access mode. It leaves per-row and index counters at zero.
 
 For table handles eligible for grouped standalone mutations, per-row
 locking serializes index maintenance and new inserts use the atomic group.
@@ -4928,7 +4942,11 @@ queries use the engine's configured read-cut policy. Primary-key bounds use
 existing point routing and range delivery. Where the query has no predicates,
 `primaryKeys()` requests only encoded primary keys from owners, and `count()`
 merges owner counts without fetching candidate values. An unfiltered scan
-in primary-key order can cap each owner at offset plus limit. The coordinator still
+in primary-key order can cap each owner at offset plus limit. In partitioned
+Raft clusters, a query with a proven primary-key equality can open a cursor on
+only the partition that owns the encoded key. Both per-partition and global
+snapshot queries retain their normal read-cut rules. Ordinary key ranges still
+contact all partitions. The coordinator still
 performs the ordered merge, enforces the global cap, and leaves the packed
 table pipeline to apply the offset and limit. A scan releases owner cursors
 at its global cap, normal completion, or an error, including when the caller
@@ -4942,12 +4960,52 @@ shared coverage proof across index and primary owners. Arbitrary projections,
 custom partial reductions, and top-K with user-defined ordering currently run
 at the coordinator.
 
-Distributed secondary indexes, arbitrary field-slice projections, partial
+Distributed secondary equality is available for explicitly declared
+distributed indexed tables. Arbitrary field-slice projections, partial
 aggregation beyond count, and distributed top-K beyond an unfiltered
 primary-key slice are future work. Cluster JOIN currently uses the
 coordinator's read-only transaction path. Owner-side JOIN execution and
 cross-owner index probes would require the same read cut and coverage
 throughout the plan.
+
+The internal query reader can prepare two related ranges on a single
+`GLOBAL_SNAPSHOT` read cut. All owner cursors are pinned before their
+stamps are validated, and both streams are activated before the caller
+receives them. Under `BLOCK_WRITES` the same replicated reservation covers
+both ranges, restricted to their owning partitions when the bounds identify
+exact keys. This establishes a common cut for the related records. Index
+coverage must also be established at that cut before selecting an index.
+
+#### Distributed indexed tables
+
+For partitioned Raft with `TWO_PHASE_COMMIT` and `GLOBAL_SNAPSHOT`,
+`db.distributedIndexedTable<&Row::id, &Row::bucket>("events")` opens
+or creates a table with integral or string secondary fields and an integral
+primary key. All writers open the same logical name, row schema and field
+set. The logical table uses a versioned physical namespace. Postings keep
+their index and value prefix for range scans and carry the full primary key
+as their placement key. This places postings and their primary rows in
+the same data Raft group. Deploy the build to every node before creating
+or moving these tables.
+
+Row insertion, deletion, and primary-key changes reserve the old primary
+record before deriving the index changes. The existing cluster transaction
+publishes the row, postings, and stable row-ID mappings together. Posting
+and row changes are applied by their owning data group, and the transaction
+coordinator also covers row-ID metadata and cross-partition primary-key
+moves. The query planner uses the persisted readiness marker to admit
+secondary equality. It scans the bounded posting range and reads its
+primary rows in one serializable read transaction, retaining primary-key
+order and evaluating the C++ residual on the coordinator.
+
+To import an existing ordinary packed table, quiesce its writers and call
+`db.rebuildDistributedIndexedTable<&Row::id, &Row::bucket>("source", "events")`.
+The import requires a fresh target and publishes the readiness marker with
+the rebuilt data. The source table remains available under its existing
+name. The initial import is bounded by cluster transaction limits and
+assigns new stable row IDs. A failed or oversized import never publishes
+a partial target. Use the packed-table APIs for these namespaces so that
+the readiness and posting invariants participate in every mutation.
 
 #### Proposed distributed operation descriptors
 
@@ -5010,8 +5068,8 @@ MemTable workload. Its arguments are row count, sample count, payload bytes,
 and minimum score (0–99). It compares decoded, typed and erased Raw, cached
 and uncached field reads, string materialization and byte-view operations,
 primary and secondary lookups, ordered unions, and cost-based planning. The
-cost-based intersection benchmark uses at most 1,000 rows so every index key
-fits in the statistics sample.
+cost-based intersection benchmark uses up to 4,096 rows to exercise both
+complete and sampled overlap estimates.
 The benchmark also compares materialized and lazy collection pipelines and
 decoded and raw nested-field access. The executable checks each path's plan and expected match count before
 timing. The named decoded baseline stays decoded in a rewrite build, and

@@ -21,6 +21,7 @@
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akk/engine/detail/QueryIndexReader.hpp"
+#include "akk/engine/cluster/detail/ClusterPlacement.hpp"
 #include "akk/core/buffer/BufferArena.hpp"
 #include "akk/core/record/KeyFingerprint.hpp"
 
@@ -265,6 +266,9 @@ namespace akkaradb {
         Entity >, "index field must belong to the table entity" ) ;
         const std::string_view fieldName = binpack::detail::memberName<FieldPtr>();
         const auto prefix = makeIndexPrefix(tableName_, fieldName);
+        if (distributedIndexed_ && std::ranges::find(distributedIndexes_, prefix) == distributedIndexes_.end()) {
+            throw std::invalid_argument("PackedTable: field is outside the distributed index schema");
+        }
         using Field = binpack::detail::memberOf<FieldPtr>;
         constexpr bool queryEligible = std::is_integral_v<Field> || std::is_same_v<Field, std::string>;
 
@@ -302,6 +306,7 @@ namespace akkaradb {
 
     template <auto First, auto Second, auto... Rest>
     PackedTable& indexed() {
+        if (distributedIndexed_) { throw std::logic_error("PackedTable: distributed composite indexes are unavailable"); }
         static_assert((std::is_same_v<binpack::detail::classOf<First>, Entity> &&
             std::is_same_v<binpack::detail::classOf<Second>, Entity> &&
             (std::is_same_v<binpack::detail::classOf<Rest>, Entity> && ...)), "index fields must belong to the table entity");
@@ -340,6 +345,7 @@ namespace akkaradb {
 
     template <auto FieldPtr>
     PackedTable& prefixIndexed() {
+        if (distributedIndexed_) { throw std::logic_error("PackedTable: distributed prefix indexes are unavailable"); }
         static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
         Entity >, "prefix index field must belong to the table entity" ) ;
         using Field = binpack::detail::memberOf<FieldPtr>;
@@ -367,6 +373,7 @@ namespace akkaradb {
 
     template <auto FieldPtr, auto ElementMember = nullptr>
     PackedTable& collectionIndexed() {
+        if (distributedIndexed_) { throw std::logic_error("PackedTable: distributed collection indexes are unavailable"); }
         static_assert(std::is_same_v<binpack::detail::classOf<FieldPtr>, Entity>, "index field must belong to the table entity");
         using Collection = binpack::detail::memberOf<FieldPtr>;
         using Element = typename Collection::value_type;
@@ -455,6 +462,8 @@ namespace akkaradb {
     std::array<uint8_t, 8> nextRowIdKey_{};
     std::shared_ptr<detail::PackedTableWriters> writers_;
     bool atomicPutSupported_ = false;
+    bool distributedIndexed_ = false;
+    std::vector<std::array<uint8_t, 8>> distributedIndexes_;
     std::vector<IndexDef> indexes_;
     std::optional<QueryStatistics> queryStatistics_;
     std::vector<PrefixIndexDef> prefixIndexes_;
@@ -502,6 +511,7 @@ namespace akkaradb {
     #include "detail/PTUpdateHooks.hpp"
     #include "detail/PTIndexedLookup.hpp"
     #include "detail/PTCodec.hpp"
+    #include "detail/PTDistributedIndex.hpp"
 };
 
 } // namespace akkaradb

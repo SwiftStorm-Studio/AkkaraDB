@@ -81,14 +81,21 @@ static void encodePrimaryKeyBytes(const Key& pk, Out& out) {
     else { binpack::BinPack::encodeInto(pk, out); }
 }
 
-[[nodiscard]] bool getByPkBytes(std::span<const uint8_t> pkBytes, Entry& out) const {
+[[nodiscard]] bool getByPkBytes(std::span<const uint8_t> pkBytes, Entry& out,
+    query::detail::QueryReadContext* snapshot = nullptr) const {
     pkKeyBuffer_.clear();
     pkKeyBuffer_.reserve(8 + pkBytes.size());
     pkKeyBuffer_.insert(pkKeyBuffer_.end(), pkPrefix_.begin(), pkPrefix_.end());
     pkKeyBuffer_.insert(pkKeyBuffer_.end(), pkBytes.begin(), pkBytes.end());
 
     std::span<const uint8_t> valueSpan;
-    if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, valueSpan)) { return false; }
+    std::optional<std::vector<uint8_t>> snapshotValue;
+    if (snapshot) {
+        snapshotValue = snapshot->get(pkKeyBuffer_);
+        if (!snapshotValue) { throw std::runtime_error("PackedTable: distributed posting has no primary row"); }
+        valueSpan = *snapshotValue;
+    }
+    else if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, valueSpan)) { return false; }
     out = Entry{decodePrimaryKeyBytes(pkBytes), binpack::BinPack::decode<Entity>(valueSpan)};
     attachRefBindings(out.value);
     sealImmutableFields(out.value);
@@ -325,10 +332,15 @@ void removeRowIdMapping(const PK& pk, RowId rowId) {
 template <typename Out>
 void makeIndexSearchPrefix(const std::array<uint8_t, 8>& prefix, std::span<const uint8_t> fieldBytes, Out& out) const {
     out.clear();
-    out.resize(12 + fieldBytes.size());
-    std::memcpy(out.data(), prefix.data(), prefix.size());
-    detail::writeLe32(static_cast<uint32_t>(fieldBytes.size()), out.data() + 8);
-    if (!fieldBytes.empty()) { std::memcpy(out.data() + 12, fieldBytes.data(), fieldBytes.size()); }
+    out.insert(out.end(), prefix.begin(), prefix.end());
+    if (distributedIndexed_) {
+        constexpr auto tag = engine::cluster::detail::colocatedIndexTag;
+        out.insert(out.end(), tag.begin(), tag.end());
+    }
+    const auto lengthOffset = out.size();
+    out.resize(lengthOffset + 4 + fieldBytes.size());
+    detail::writeLe32(static_cast<uint32_t>(fieldBytes.size()), out.data() + lengthOffset);
+    if (!fieldBytes.empty()) { std::memcpy(out.data() + lengthOffset + 4, fieldBytes.data(), fieldBytes.size()); }
 }
 
 template <typename Out>
@@ -364,7 +376,11 @@ void makeIndexKey(
 ) const {
     if (pkKey.size() < pkPrefix_.size()) { throw std::invalid_argument("PackedTable: malformed primary key"); }
     makeIndexSearchPrefix(prefix, fieldBytes, out);
-    out.insert(out.end(), pkKey.begin() + static_cast<std::ptrdiff_t>(pkPrefix_.size()), pkKey.end());
+    if (distributedIndexed_) {
+        out.insert(out.end(), pkKey.begin(), pkKey.end());
+        out.push_back(static_cast<uint8_t>(pkKey.size()));
+    }
+    else { out.insert(out.end(), pkKey.begin() + static_cast<std::ptrdiff_t>(pkPrefix_.size()), pkKey.end()); }
 }
 
 void makePrefixIndexKey(

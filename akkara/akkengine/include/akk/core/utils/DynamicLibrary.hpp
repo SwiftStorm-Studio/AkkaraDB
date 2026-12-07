@@ -43,7 +43,7 @@ namespace akkaradb::core {
             [[nodiscard]] static DynamicLibrary open(const std::filesystem::path& path, std::string& error) {
                 error.clear();
                 #ifdef _WIN32
-                HMODULE handle = ::LoadLibraryW(path.wstring().c_str()); if (handle == nullptr) {
+                HMODULE handle = LoadLibraryW(path.wstring().c_str()); if (handle == nullptr) {
                     error = "LoadLibraryW failed for " + path.string() + ": " + lastNativeError();
                     return {};
                 } return DynamicLibrary{handle};

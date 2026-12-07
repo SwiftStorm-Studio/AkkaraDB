@@ -446,7 +446,7 @@ namespace akkaradb::engine::cluster {
                 }
                 if (entry.kind != RaftEntryKind::MUTATION || entry.op == ReplOpType::TRANSACTION) { return true; }
                 return entry.key.size() <= UINT16_MAX && entry.value.size() <= UINT16_MAX - entry.key.size() &&
-                    ((entry.flags & core::MemHdr16::FLAG_BLOB) == 0 || runtimeOptions_.raftBlobPolicy != RaftBlobPolicy::RAFT_LOG || hasRaftBlobStorage(callbacks_));
+                    ((entry.flags & MemHdr16::FLAG_BLOB) == 0 || runtimeOptions_.raftBlobPolicy != RaftBlobPolicy::RAFT_LOG || hasRaftBlobStorage(callbacks_));
             }
 
             #include "detail/raft/RaftPeerTransport.inc"

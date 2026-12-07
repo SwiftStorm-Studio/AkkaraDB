@@ -53,10 +53,7 @@ void verifyQueryIndex(const Index& index) const {
         if (index.encodeElements && !canGroupIndexDelete()) { return; }
     }
     auto& coverage = writers_->registerQueryIndex(index.prefix);
-    if constexpr (std::is_same_v<Index, IndexDef>) {
-        if (coverage.exact()) { return; }
-    }
-    else if (coverage.covered()) { return; }
+    if (coverage.exact()) { return; }
     const auto generation = coverage.invalidations.load();
     const auto exactGeneration = coverage.exactInvalidations.load();
     const auto stamp = writers_->idleWriteStamp();
@@ -86,23 +83,23 @@ void verifyQueryIndex(const Index& index) const {
                 index.encodeField(entity, field);
                 makePrefixIndexKey(index.prefix, field, row.key, key);
                 if (!snapshot->get(key)) { return; }
+                ++expectedEntries;
             }
         }
         scanArena.reset();
         scratch.reset();
     }
-    bool exact = false;
+    bool exact = true;
+    const auto indexEnd = nextKeyPrefix(index.prefix);
+    for (const auto& row : snapshot->scan(scanArena, index.prefix, indexEnd)) {
+        if (row.key.size() < index.prefix.size() ||
+            !std::ranges::equal(row.key.first(index.prefix.size()), index.prefix)) { break; }
+        if (expectedEntries == 0) { exact = false; break; }
+        --expectedEntries;
+        scanArena.reset();
+    }
+    exact = exact && expectedEntries == 0;
     if constexpr (std::is_same_v<Index, IndexDef>) {
-        exact = true;
-        const auto indexEnd = nextKeyPrefix(index.prefix);
-        for (const auto& row : snapshot->scan(scanArena, index.prefix, indexEnd)) {
-            if (row.key.size() < index.prefix.size() ||
-                !std::ranges::equal(row.key.first(index.prefix.size()), index.prefix)) { break; }
-            if (expectedEntries == 0) { exact = false; break; }
-            --expectedEntries;
-            scanArena.reset();
-        }
-        exact = exact && expectedEntries == 0;
         if (index.encodeElements && !exact) { return; }
     }
     // A later incompatible or failed write can invalidate the proof even as it is published.
@@ -115,7 +112,9 @@ void verifyQueryIndex(const Index& index) const {
 struct QueryKeySample {
     std::array<uint8_t, 8> prefix;
     size_t entries = 0;
+    size_t stride = 1;
     std::vector<std::vector<uint8_t>> keys;
+    std::optional<std::vector<std::vector<uint8_t>>> jointKeys;
     double meanKeyBytes = 0;
     std::optional<size_t> distinctValues;
     std::vector<std::pair<std::vector<uint8_t>, size_t>> frequentValues;
@@ -125,6 +124,8 @@ struct QueryStatistics {
     QueryKeySample primary;
     std::vector<QueryKeySample> indexes;
     double meanRowBytes = 0;
+    double diskFraction = 0;
+    size_t jointSampleRows = 0;
     uint64_t writeStamp = 0;
 };
 
@@ -145,6 +146,7 @@ struct QueryAccess {
     std::optional<double> estimatedCandidates{};
     std::optional<double> estimatedIndexEntries{};
     std::optional<double> estimatedCost{};
+    size_t quantifier = 0;
 
     [[nodiscard]] bool secondary() const {
         return kind == QueryAccessKind::secondary || kind == QueryAccessKind::prefix || kind == QueryAccessKind::composite ||
@@ -187,7 +189,11 @@ void addQueryAccess(const query::detail::IndexBound<Member, Value>& bound, std::
                 case IndexOp::equal:
                 case IndexOp::prefix:
                     plan.start = boundary;
-                    plan.end = nextKeyPrefix(boundary);
+                    if (plan.kind == QueryAccessKind::primary && bound.op == IndexOp::equal) {
+                        plan.end = boundary;
+                        plan.end.push_back(0);
+                    }
+                    else { plan.end = nextKeyPrefix(boundary); }
                     break;
                 case IndexOp::greater:
                 case IndexOp::greaterEqual:
@@ -218,7 +224,7 @@ void addQueryAccess(const query::detail::IndexBound<Member, Value>& bound, std::
 
         if (bound.op != IndexOp::prefix) {
             const auto idx = std::ranges::find(indexes_, field, &IndexDef::fieldName);
-            if (idx != indexes_.end()) {
+            if (idx != indexes_.end() && (!distributedIndexed_ || equality)) {
                 std::vector<uint8_t> encoded;
                 encodeIndexFieldValue(value, encoded);
                 std::vector<uint8_t> boundary;
@@ -303,16 +309,38 @@ void addQueryAccess(const query::detail::CollectionIndexBound<Member, Value, Ele
     if constexpr (query::detail::usesQueryOffsets<Entity> && query::detail::queryElementMinimumWidth<Field>() != 0 &&
         ((std::is_integral_v<Element> && std::is_integral_v<Value>) ||
             (std::is_same_v<Element, std::string> && std::is_same_v<Value, std::string>))) {
-        if (auto access = collectionQueryAccess(bound)) { plans.push_back(std::move(*access)); }
+        if (auto access = collectionQueryAccess(bound)) {
+            if (bound.quantifier) {
+                const auto existing = std::ranges::find_if(plans, [&](const QueryAccess& plan) {
+                    return plan.kind == QueryAccessKind::collection && plan.quantifier == bound.quantifier &&
+                        plan.prefix == access->prefix;
+                });
+                if (existing != plans.end()) {
+                    existing->start = std::max(existing->start, access->start);
+                    if (!access->end.empty() && (existing->end.empty() || access->end < existing->end)) { existing->end = access->end; }
+                    existing->needsSort = existing->needsSort && access->needsSort;
+                    existing->score = std::max(existing->score, access->score);
+                    return;
+                }
+                access->quantifier = bound.quantifier;
+            }
+            plans.push_back(std::move(*access));
+        }
     }
 }
 
+template <typename Field>
+static constexpr bool canCoverQueryField = (std::is_integral_v<Field> && binpack::detail::canReuseQueryScalar<Field>) ||
+    std::is_same_v<Field, std::string>;
+
 template <typename Bounds>
-void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& plans) const {
+void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& plans, bool covering = false) const {
     using query::detail::IndexOp;
     struct Segment {
         std::optional<std::vector<uint8_t>> equality;
         std::vector<std::pair<IndexOp, std::vector<uint8_t>>> intervals;
+        size_t bounds = 0;
+        bool contradictory = false;
     };
     for (const auto& index : prefixIndexes_) {
         if (index.compositeFields.empty()) { continue; }
@@ -340,24 +368,56 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
                         else { return; }
                     }
                     else { encodeCompositeSegment(static_cast<const Field&>(bound.value), encoded); }
-                    if (bound.op == IndexOp::equal) { segment.equality = std::move(encoded); }
+                    if constexpr (canCoverQueryField<Field>) { ++segment.bounds; }
+                    if (bound.op == IndexOp::equal) {
+                        if (segment.equality && *segment.equality != encoded) { segment.contradictory = true; }
+                        else { segment.equality = std::move(encoded); }
+                    }
                     else { segment.intervals.emplace_back(bound.op, std::move(encoded)); }
                 }
             }
         };
         std::apply([&](const auto&... bound) { (collect(bound), ...); }, bounds);
+        // These are necessary leading guards, even when the predicate has a residual.
+        const bool contradictory = std::ranges::any_of(segments, [](const Segment& segment) {
+            if (segment.contradictory) { return true; }
+            if (!segment.equality) { return false; }
+            const auto& key = *segment.equality;
+            return std::ranges::any_of(segment.intervals, [&](const auto& interval) {
+                const auto& [op, bound] = interval;
+                switch (op) {
+                    case IndexOp::greater: return key <= bound;
+                    case IndexOp::greaterEqual: return key < bound;
+                    case IndexOp::less: return key >= bound;
+                    case IndexOp::lessEqual: return key > bound;
+                    case IndexOp::prefix: return key.size() < bound.size() ||
+                        !std::ranges::equal(std::span{key}.first(bound.size()), bound);
+                    case IndexOp::equal: return false;
+                }
+                return false;
+            });
+        });
         auto prefix = std::vector<uint8_t>{index.prefix.begin(), index.prefix.end()};
+        if (contradictory) {
+            plans.push_back({.kind = QueryAccessKind::composite, .prefix = index.prefix,
+                .start = prefix, .end = prefix, .score = 85, .coversPredicate = covering});
+            continue;
+        }
         auto it = segments.begin();
+        size_t covered = 0;
         for (; it != segments.end() && it->equality; ++it) {
             prefix.insert(prefix.end(), it->equality->begin(), it->equality->end());
+            covered += it->bounds;
         }
         if (it == segments.end()) {
             plans.push_back({.kind = QueryAccessKind::composite, .prefix = index.prefix, .start = prefix,
-                .end = nextKeyPrefix(prefix), .pkOffset = prefix.size(), .score = 85});
+                .end = nextKeyPrefix(prefix), .pkOffset = prefix.size(), .score = 85,
+                .coversPredicate = covering && covered == std::tuple_size_v<Bounds>});
         }
         else if (it != segments.begin() || !it->intervals.empty()) {
             QueryAccess plan{.kind = QueryAccessKind::composite, .prefix = index.prefix, .start = prefix,
                 .end = nextKeyPrefix(prefix), .score = 65, .needsSort = true};
+            plan.coversPredicate = covering && covered + it->bounds == std::tuple_size_v<Bounds>;
             const auto widths = std::span{index.compositeWidths}.subspan(static_cast<size_t>(it - segments.begin()));
             if (std::ranges::find(widths, 0) == widths.end()) {
                 plan.pkOffset = prefix.size();
@@ -414,8 +474,13 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
     if (sample->keys.empty()) { return 0; }
     const auto first = std::ranges::lower_bound(sample->keys, access.start);
     const auto last = access.end.empty() ? sample->keys.end() : std::ranges::lower_bound(sample->keys, access.end);
-    double entries = std::max(1.0, static_cast<double>(last - first) * static_cast<double>(sample->entries) /
-        static_cast<double>(sample->keys.size()));
+    const auto rank = [&](auto boundary, const std::vector<uint8_t>& key) {
+        if (boundary == sample->keys.end()) { return static_cast<double>(sample->entries); }
+        const auto index = static_cast<double>(boundary - sample->keys.begin());
+        const auto bucketPosition = sample->stride == 1 || *boundary == key ? index : std::max(0.0, index - 0.5);
+        return bucketPosition * static_cast<double>(sample->stride);
+    };
+    double entries = std::max(1.0, rank(last, access.end) - rank(first, access.start));
     if (!access.needsSort && access.pkOffset == access.start.size() && access.end == nextKeyPrefix(access.start)) {
         const auto found = std::ranges::find_if(sample->frequentValues, [&](const auto& value) { return value.first == access.start; });
         if (found != sample->frequentValues.end()) { entries = static_cast<double>(found->second); }
@@ -439,12 +504,15 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
     return std::min(entries * ratio, static_cast<double>(stats.primary.entries));
 }
 
-[[nodiscard]] static std::optional<std::vector<std::span<const uint8_t>>> completeQueryIndexKeys(
-    const QueryAccess& access, const QueryStatistics& stats) {
+[[nodiscard]] static std::optional<std::vector<std::span<const uint8_t>>> sampledQueryIndexKeys(
+    const QueryAccess& access, const QueryStatistics& stats, bool jointSample) {
     const auto sample = std::ranges::find(stats.indexes, access.prefix, &QueryKeySample::prefix);
-    if (sample == stats.indexes.end() || sample->keys.size() != sample->entries) { return std::nullopt; }
-    const auto first = std::ranges::lower_bound(sample->keys, access.start);
-    const auto last = access.end.empty() ? sample->keys.end() : std::ranges::lower_bound(sample->keys, access.end);
+    if (sample == stats.indexes.end() || (jointSample ? !sample->jointKeys : sample->keys.size() != sample->entries)) {
+        return std::nullopt;
+    }
+    const auto& keys = jointSample ? *sample->jointKeys : sample->keys;
+    const auto first = std::ranges::lower_bound(keys, access.start);
+    const auto last = access.end.empty() ? keys.end() : std::ranges::lower_bound(keys, access.end);
     std::vector<std::span<const uint8_t>> suffixes;
     suffixes.reserve(static_cast<size_t>(last - first));
     for (auto it = first; it != last; ++it) {
@@ -468,13 +536,21 @@ void analyzeQueryStatistics() {
 
     QueryStatistics stats{};
     stats.writeStamp = *stamp;
+    // Storage mix is an engine-wide cost hint, independent of index coverage.
+    const auto storage = engine_->stats();
+    const auto diskBytes = static_cast<double>(storage.sst.bytes);
+    const auto storageBytes = diskBytes + static_cast<double>(storage.memtable.approxBytes);
+    if (storageBytes > 0) { stats.diskFraction = diskBytes / storageBytes; }
     core::BufferArena scratch;
     double totalBytes = 0;
-    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary, bool countValues = false) {
+    constexpr size_t jointSampleLimit = 1024;
+    std::vector<uint64_t> primaryHashes;
+    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary, bool countValues = false, bool joint = false) {
         QueryKeySample result{};
         result.prefix = prefix;
+        if (joint) { result.jointKeys.emplace(); }
+        std::unordered_set<uint64_t> sampledHashes;
         if (countValues) { result.distinctValues = 0; }
-        size_t stride = 1;
         double keyBytes = 0;
         std::vector<uint8_t> value;
         size_t occurrences = 0;
@@ -493,16 +569,36 @@ void analyzeQueryStatistics() {
         for (const auto& row : snapshot->scan(scratch, prefix, nextKeyPrefix(prefix))) {
             if (row.key.size() < prefix.size() ||
                 std::memcmp(row.key.data(), prefix.data(), prefix.size()) != 0) { break; }
-            if (result.entries % stride == 0) { result.keys.emplace_back(row.key.begin(), row.key.end()); }
+            if (result.entries % result.stride == 0) { result.keys.emplace_back(row.key.begin(), row.key.end()); }
             if (result.keys.size() == 1024) {
                 for (size_t i = 1; i < 512; ++i) { result.keys[i] = std::move(result.keys[2 * i]); }
                 result.keys.resize(512);
-                stride *= 2;
+                result.stride *= 2;
             }
-            if (primary) { totalBytes += static_cast<double>(row.key.size()) + static_cast<double>(row.value.size()); }
+            if (primary) {
+                totalBytes += static_cast<double>(row.key.size()) + static_cast<double>(row.value.size());
+                const auto hash = computeKeyFp64(row.key.subspan(prefix.size()));
+                if (primaryHashes.size() < jointSampleLimit) {
+                    primaryHashes.push_back(hash);
+                    std::ranges::push_heap(primaryHashes);
+                }
+                else if (hash < primaryHashes.front()) {
+                    std::ranges::pop_heap(primaryHashes);
+                    primaryHashes.back() = hash;
+                    std::ranges::push_heap(primaryHashes);
+                }
+            }
             if (countValues && row.key.size() >= 12) {
                 const size_t width = binpack::detail::readU32At(row.key.data() + 8);
                 if (width < row.key.size() - 12) {
+                    if (result.jointKeys) {
+                        const auto hash = computeKeyFp64(row.key.subspan(12 + width));
+                        if (std::ranges::binary_search(primaryHashes, hash)) {
+                            // A scalar index should have at most one posting for this primary key.
+                            if (sampledHashes.insert(hash).second) { result.jointKeys->emplace_back(row.key.begin(), row.key.end()); }
+                            else { result.jointKeys.reset(); }
+                        }
+                    }
                     const auto current = row.key.first(12 + width);
                     if (!std::ranges::equal(current, value)) {
                         finishValue();
@@ -518,12 +614,17 @@ void analyzeQueryStatistics() {
         }
         scratch.reset();
         finishValue();
+        if (result.jointKeys && result.jointKeys->size() != primaryHashes.size()) { result.jointKeys.reset(); }
         if (result.entries != 0) { result.meanKeyBytes = keyBytes / static_cast<double>(result.entries); }
         return result;
     };
     stats.primary = sample(pkPrefix_, true);
     if (stats.primary.entries != 0) { stats.meanRowBytes = totalBytes / static_cast<double>(stats.primary.entries); }
-    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false, true)); }
+    std::ranges::sort(primaryHashes);
+    primaryHashes.erase(std::unique(primaryHashes.begin(), primaryHashes.end()), primaryHashes.end());
+    stats.jointSampleRows = primaryHashes.size();
+    const bool joint = stats.primary.keys.size() != stats.primary.entries;
+    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false, true, joint && !index.encodeElements)); }
     for (const auto& index : prefixIndexes_) { stats.indexes.push_back(sample(index.prefix, false)); }
     queryStatistics_ = std::move(stats);
 }

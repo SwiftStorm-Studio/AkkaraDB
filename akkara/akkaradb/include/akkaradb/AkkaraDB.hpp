@@ -204,6 +204,75 @@ namespace akkaradb {
 
             template <auto PrimaryKeyPtr>
             [[nodiscard]] PackedTable<PrimaryKeyPtr> table(std::string name) {
+                if (name.starts_with(distributedTableNamespace)) {
+                    throw std::invalid_argument("AkkaraDB: reserved distributed table name");
+                }
+                return makeTable<PrimaryKeyPtr>(std::move(name));
+            }
+
+            template <auto PrimaryKeyPtr, auto... Fields>
+            [[nodiscard]] PackedTable<PrimaryKeyPtr> distributedIndexedTable(std::string name) {
+                auto out = makeDistributedIndexedTable<PrimaryKeyPtr, Fields...>(std::move(name));
+                out.initializeDistributedIndex();
+                return out;
+            }
+
+            template <auto PrimaryKeyPtr, auto... Fields>
+            [[nodiscard]] PackedTable<PrimaryKeyPtr> rebuildDistributedIndexedTable(std::string sourceName, std::string name) {
+                auto source = table<PrimaryKeyPtr>(std::move(sourceName));
+                auto out = makeDistributedIndexedTable<PrimaryKeyPtr, Fields...>(std::move(name));
+                out.importDistributedIndex(source);
+                return out;
+            }
+
+            [[nodiscard]] Schema schema();
+
+        private:
+            static constexpr std::string_view distributedTableNamespace = ":akkara:distributed-index:v1:";
+
+            template <auto PrimaryKeyPtr, auto... Fields>
+            [[nodiscard]] PackedTable<PrimaryKeyPtr> makeDistributedIndexedTable(std::string name) {
+                using Table = PackedTable<PrimaryKeyPtr>;
+                using Entity = binpack::detail::classOf<PrimaryKeyPtr>;
+                using Key = binpack::detail::memberOf<PrimaryKeyPtr>;
+                static_assert(sizeof...(Fields) != 0 && std::is_integral_v<Key> && !std::is_same_v<Key, bool> && sizeof(Key) <= 8 &&
+                    ((std::is_same_v<binpack::detail::classOf<Fields>, Entity> &&
+                      Table::template compositeField<binpack::detail::memberOf<Fields>>) && ...),
+                    "A distributed index requires an integral primary key and integral or string index fields");
+                static_assert(!Table::template hasQueryRefs<Entity>(), "Distributed indexed tables cannot contain Ref fields");
+                if (!engine::detail::QueryIndexReader::supportsDistributedIndexes(engine())) {
+                    throw std::invalid_argument("AkkaraDB: distributed indexes require partitioned Raft, TWO_PHASE_COMMIT and GLOBAL_SNAPSHOT");
+                }
+                const auto keyEncoding = []<typename Field> {
+                    if constexpr (std::is_same_v<Field, std::string>) { return std::string{"string"}; }
+                    if constexpr (std::is_same_v<Field, bool>) { return std::string{"bool"}; }
+                    return std::string{std::is_signed_v<Field> ? "i" : "u"} + std::to_string(sizeof(Field));
+                };
+                std::array fields{std::pair{binpack::detail::memberName<Fields>(),
+                    keyEncoding.template operator()<binpack::detail::memberOf<Fields>>()}...};
+                const auto fieldName = [](const auto& field) { return field.first; };
+                std::ranges::sort(fields, {}, fieldName);
+                if (fields.front().first.empty() || std::ranges::adjacent_find(fields, {}, fieldName) != fields.end()) {
+                    throw std::invalid_argument("AkkaraDB: distributed index fields must be distinct named members");
+                }
+                std::string physicalName{distributedTableNamespace};
+                const auto append = [&](std::string_view part) {
+                    physicalName += std::to_string(part.size()) + ":";
+                    physicalName += part;
+                };
+                append(name);
+                append(binpack::detail::memberName<PrimaryKeyPtr>());
+                append(keyEncoding.template operator()<Key>());
+                for (const auto& [field, encoding] : fields) { append(field); append(encoding); }
+                auto out = makeTable<PrimaryKeyPtr>(std::move(physicalName));
+                out.distributedIndexed_ = true;
+                for (const auto& field : fields) { out.distributedIndexes_.push_back(Table::makeIndexPrefix(out.tableName_, field.first)); }
+                (out.template indexed<Fields>(), ...);
+                return out;
+            }
+
+            template <auto PrimaryKeyPtr>
+            [[nodiscard]] PackedTable<PrimaryKeyPtr> makeTable(std::string name) {
                 using Table = PackedTable<PrimaryKeyPtr>;
                 Table out;
                 out.engine_ = &engine();
@@ -222,9 +291,6 @@ namespace akkaradb {
                 return out;
             }
 
-            [[nodiscard]] Schema schema();
-
-        private:
             AkkaraDB() = default;
 
             #ifdef _MSC_VER

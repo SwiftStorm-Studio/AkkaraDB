@@ -38,7 +38,9 @@ class Index {
                     : table_{table},
                       searchPrefixSize_{searchPrefixSize},
                       scanArena_{std::make_unique<core::BufferArena>()},
-                      rows_{table_->engine_->scan(*scanArena_, startKey, endKey)},
+                      read_{table_->distributedIndexed_ ? table_->requireDistributedIndexRead() : nullptr},
+                      rows_{read_ ? read_->scan(*scanArena_, startKey, endKey) :
+                          table_->engine_->scan(*scanArena_, startKey, endKey)},
                       it_{rows_.begin()} { advance(); }
 
                 void advance() {
@@ -46,25 +48,28 @@ class Index {
                     while (!(it_ == rows_.end())) {
                         const auto& raw = *it_;
                         const auto key = raw.key;
-                        if (key.size() <= searchPrefixSize_) {
+                        const auto pkBytes = table_->indexPrimarySuffix(key, searchPrefixSize_);
+                        if (pkBytes.empty()) {
                             ++it_;
                             continue;
                         }
 
-                        std::span pkBytes{key.data() + searchPrefixSize_, key.size() - searchPrefixSize_};
                         Entry entry;
-                        if (table_->getByPkBytes(pkBytes, entry)) {
+                        if (table_->getByPkBytes(pkBytes, entry, read_.get())) {
                             pending_ = std::move(entry);
                             ++it_;
                             return;
                         }
                         ++it_;
                     }
+                    rows_ = {};
+                    read_.reset();
                 }
 
                 PackedTable* table_;
                 size_t searchPrefixSize_;
                 std::unique_ptr<core::BufferArena> scanArena_;
+                std::shared_ptr<query::detail::QueryReadContext> read_;
                 core::ArenaGenerator<engine::AkkEngine::ScanRecordView> rows_;
                 core::ArenaGenerator<engine::AkkEngine::ScanRecordView>::iterator it_;
                 std::optional<Entry> pending_;

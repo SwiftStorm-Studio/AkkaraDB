@@ -63,8 +63,11 @@ namespace akkaradb::engine {
                 });
             }
             if (!unresolved.empty()) {
-                throw std::runtime_error("AkkEngine: sequence " + std::to_string(*std::min_element(unresolved.begin(), unresolved.end())) +
-                    " requires recovery; complete WAL redo is missing");
+                throw std::runtime_error(
+                    "AkkEngine: sequence "
+                    + std::to_string(*std::ranges::min_element(unresolved))
+                    + " requires recovery; complete WAL redo is missing"
+                    );
             }
             return markers;
         }

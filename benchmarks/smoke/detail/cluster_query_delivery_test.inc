@@ -131,5 +131,48 @@ void testPartitionQueryDelivery(bool global = false) {
         }
         AKK_CLUSTER_CHECK((keys == std::vector<std::string>{"new", "row-0"}));
     }
+    engines[0]->put(bytesOf("row-0-child"), bytesOf("different key"));
+    {
+        akkaradb::core::BufferArena arena;
+        const auto scanExact = [&](const std::string& key) {
+            const auto start = bytesOf(key);
+            std::vector<uint8_t> end{start.begin(), start.end()};
+            end.push_back(0);
+            return engines[2]->scan(arena, start, end);
+        };
+        auto exact = scanExact("row-0");
+        engines[0]->put(bytesOf("row-0"), bytesOf("later"));
+        size_t rows = 0;
+        for (const auto& record : exact) {
+            AKK_CLUSTER_CHECK(textOf(record.key) == "row-0");
+            AKK_CLUSTER_CHECK(textOf(record.value) == "after");
+            ++rows;
+        }
+        AKK_CLUSTER_CHECK(rows == 1);
+        auto missing = scanExact("row-0-");
+        AKK_CLUSTER_CHECK(missing.begin() == missing.end());
+        auto current = scanExact("row-0");
+        const auto first = current.begin();
+        AKK_CLUSTER_CHECK(first != current.end() && textOf(first->value) == "later");
+    }
+    if (global) {
+        using Reader = akkaradb::engine::detail::QueryIndexReader;
+        const std::string left = "row-0", right = "row-1";
+        const auto leftKey = bytesOf(left), rightKey = bytesOf(right);
+        std::vector<uint8_t> leftEnd{leftKey.begin(), leftKey.end()}, rightEnd{rightKey.begin(), rightKey.end()};
+        leftEnd.push_back(0);
+        rightEnd.push_back(0);
+        std::array<akkaradb::core::BufferArena, 2> arenas;
+        auto snapshots = Reader::scanConsistentPair(*engines[2],
+            {{{arenas[0], leftKey, leftEnd}, {arenas[1], rightKey, rightEnd}}});
+        engines[0]->put(leftKey, bytesOf("paired"));
+        engines[0]->put(rightKey, bytesOf("paired"));
+        const std::array expected{"later", "before"};
+        for (size_t i = 0; i < snapshots.size(); ++i) {
+            size_t rows = 0;
+            for (const auto& row : snapshots[i]) { AKK_CLUSTER_CHECK(textOf(row.value) == expected[i]); ++rows; }
+            AKK_CLUSTER_CHECK(rows == 1);
+        }
+    }
     for (auto& engine : engines) { engine->close(); }
 }

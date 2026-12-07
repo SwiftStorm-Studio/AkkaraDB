@@ -329,6 +329,62 @@ void testGlobalQueryWriteBarrier(bool streaming) {
         snapshot = {}; engine.put(bytesOf(first), bytesOf("before"));
     }
     {
+        const auto& key = engine.revisionStreamId(bytesOf(first)) == 1 ? second : first;
+        const auto start = bytesOf(key);
+        std::vector<uint8_t> end{start.begin(), start.end()};
+        end.push_back(0);
+        const auto targets = ClusterRouter{fixture.config}.writeTargets(start);
+        AKK_CLUSTER_CHECK(targets.size() == 1);
+        auto& owner = *fixture.engines.at(targets.front().nodeId - 1);
+        factory.hook->captures.store(0);
+        akkaradb::core::BufferArena arena;
+        auto snapshot = owner.scan(arena, start, end);
+        AKK_CLUSTER_CHECK(factory.hook->captures.load() == 0);
+        engine.put(start, bytesOf("after point snapshot"));
+        size_t rows = 0;
+        for (const auto& row : snapshot) {
+            AKK_CLUSTER_CHECK(textOf(row.key) == key && textOf(row.value) == "before");
+            ++rows;
+        }
+        AKK_CLUSTER_CHECK(rows == 1);
+    }
+    {
+        using Reader = akkaradb::engine::detail::QueryIndexReader;
+        engine.put(bytesOf(first), bytesOf("paired before"));
+        engine.put(bytesOf(second), bytesOf("paired before"));
+        const auto left = bytesOf(first);
+        const auto right = bytesOf(second);
+        std::vector<uint8_t> leftEnd{left.begin(), left.end()}, rightEnd{right.begin(), right.end()};
+        leftEnd.push_back(0);
+        rightEnd.push_back(0);
+        std::array<akkaradb::core::BufferArena, 2> arenas;
+        std::array<std::future<void>, 2> writes;
+        bool bothReserved = false;
+        {
+            std::lock_guard lock{factory.hook->mutex};
+            factory.hook->beforeValidation = [&] {
+                if (writes[0].valid()) { return; }
+                writes[0] = std::async(std::launch::async, [&] { engine.put(left, bytesOf("paired after")); });
+                writes[1] = std::async(std::launch::async, [&] { engine.put(right, bytesOf("paired after")); });
+                bothReserved = writes[0].wait_for(100ms) == std::future_status::timeout &&
+                    writes[1].wait_for(100ms) == std::future_status::timeout;
+            };
+        }
+        auto snapshots = Reader::scanConsistentPair(engine, {{{arenas[0], left, leftEnd}, {arenas[1], right, rightEnd}}});
+        { std::lock_guard lock{factory.hook->mutex}; factory.hook->beforeValidation = {}; }
+        AKK_CLUSTER_CHECK(bothReserved);
+        for (auto& write : writes) { write.get(); }
+        const std::array keys{left, right};
+        for (size_t i = 0; i < snapshots.size(); ++i) {
+            size_t rows = 0;
+            for (const auto& row : snapshots[i]) {
+                AKK_CLUSTER_CHECK(std::ranges::equal(row.key, keys[i]) && textOf(row.value) == "paired before");
+                ++rows;
+            }
+            AKK_CLUSTER_CHECK(rows == 1);
+        }
+    }
+    {
         std::lock_guard lock{factory.hook->mutex};
         factory.hook->beforeValidation = [] { throw std::runtime_error("injected global query validation failure"); };
     }
@@ -360,6 +416,143 @@ void testGlobalQueryWriteBarrier(bool streaming) {
     }
 }
 
+void testPairedGlobalQueryRetry() {
+    GlobalQueryFactoryScope factory;
+    ClusterTransactionFixture fixture{makeTempDir("paired-global-query-retry"), true, false, 300000, false, 0,
+        [](size_t, akkaradb::engine::AkkEngineOptions& options) {
+            options.cluster.runtime.queryResultMode = QueryResultMode::STREAMING;
+            options.cluster.runtime.queryConsistencyMode = QueryConsistencyMode::GLOBAL_SNAPSHOT;
+        }};
+    auto& engine = *fixture.engines[0];
+    auto ready = fixture.begin();
+    ready.rollback();
+    const auto [first, second] = clusterTransactionKeys(fixture.config, "paired-retry-");
+    const auto left = bytesOf(first), right = bytesOf(second);
+    engine.put(left, bytesOf("before"));
+    engine.put(right, bytesOf("before"));
+    unsigned validations = 0;
+    {
+        std::lock_guard lock{factory.hook->mutex};
+        factory.hook->beforeValidation = [&] {
+            if (validations++ != 0) { return; }
+            engine.put(left, bytesOf("after"));
+            engine.put(right, bytesOf("after"));
+        };
+    }
+    std::vector<uint8_t> leftEnd{left.begin(), left.end()}, rightEnd{right.begin(), right.end()};
+    leftEnd.push_back(0);
+    rightEnd.push_back(0);
+    std::array<akkaradb::core::BufferArena, 2> arenas;
+    using Reader = akkaradb::engine::detail::QueryIndexReader;
+    auto snapshots = Reader::scanConsistentPair(engine, {{{arenas[0], left, leftEnd}, {arenas[1], right, rightEnd}}});
+    { std::lock_guard lock{factory.hook->mutex}; factory.hook->beforeValidation = {}; }
+    AKK_CLUSTER_CHECK(validations >= 2);
+    for (auto& snapshot : snapshots) {
+        size_t rows = 0;
+        for (const auto& row : snapshot) { AKK_CLUSTER_CHECK(textOf(row.value) == "after"); ++rows; }
+        AKK_CLUSTER_CHECK(rows == 1);
+    }
+}
+
+void testDistributedSecondaryIndex() {
+    using namespace akkaradb;
+    struct Row { uint64_t id; unsigned bucket; std::string label; };
+    ClusterTransactionFixture fixture{makeTempDir("distributed-secondary-index"), true, false, 300000, false, 0,
+        [](size_t, engine::AkkEngineOptions& options) {
+            options.cluster.runtime.queryConsistencyMode = QueryConsistencyMode::GLOBAL_SNAPSHOT;
+            options.cluster.runtime.queryResultMode = QueryResultMode::STREAMING;
+        }};
+    auto ready = fixture.begin();
+    ready.rollback();
+    auto coordinator = AkkaraDB::fromEngine(std::move(fixture.engines[0]));
+    auto other = AkkaraDB::fromEngine(std::move(fixture.engines[1]));
+    {
+        auto table = coordinator->distributedIndexedTable<&Row::id, &Row::bucket, &Row::label>("rows");
+        auto writer = other->distributedIndexedTable<&Row::id, &Row::label, &Row::bucket>("rows");
+        table.put({1, 7, "red"});
+        writer.put({2, 7, "blue"});
+        writer.put({3, 8, "red"});
+
+        const auto filter = query::detail::makeIndexedAotPredicate<Row>([](const auto& row) {
+            if constexpr (query::detail::isIndexProbe<decltype(row)>) {
+                return std::tuple{query::detail::makeIndexBound<&Row::bucket>(query::detail::IndexOp::equal, 7U)};
+            }
+            else {
+                return query::detail::makeAotField<1>(row, [](const Row& decoded) -> const unsigned& {
+                    return decoded.bucket;
+                }).get() == 7U;
+            }
+        }, false);
+        const auto selected = table.query(filter);
+        AKK_CLUSTER_CHECK(selected.explainAnalyze().find("actual_access=secondary_index") != std::string::npos);
+        AKK_CLUSTER_CHECK((selected.primaryKeys().toVector() == std::vector<uint64_t>{1, 2}));
+        AKK_CLUSTER_CHECK((selected.offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{2}));
+        uint64_t firstError = 0;
+        try {
+            (void)selected.where([](const Row& row) -> bool { throw row.id; }).count();
+        }
+        catch (uint64_t id) { firstError = id; }
+        AKK_CLUSTER_CHECK(firstError == 1);
+        AKK_CLUSTER_CHECK(table.findBy<&Row::label>(std::string{"red"})->id == 1);
+        {
+            auto labels = table.index<&Row::label>().find(std::string{"red"});
+            AKK_CLUSTER_CHECK(labels.hasNext() && labels.next().id == 1);
+            AKK_CLUSTER_CHECK(labels.hasNext() && labels.next().id == 3 && !labels.hasNext());
+        }
+
+        const auto oldRowId = table.rowIdOf(3);
+        writer.put({1, 9, "green"});
+        writer.remove(2);
+        writer.updatePrimaryKey(3, {4, 7, "red"});
+        AKK_CLUSTER_CHECK((selected.primaryKeys().toVector() == std::vector<uint64_t>{4}));
+        AKK_CLUSTER_CHECK(table.rowIdOf(4) == oldRowId && !table.get(3) && !table.get(2));
+        {
+            const auto held = selected.begin();
+            AKK_CLUSTER_CHECK(held != selected.end() && (*held).id == 4);
+            bool conflicted = false;
+            try { writer.put({4, 99, "red"}); }
+            catch (const engine::TransactionConflict&) { conflicted = true; }
+            AKK_CLUSTER_CHECK(conflicted);
+            AKK_CLUSTER_CHECK(selected.explainAnalyze().find("actual_access=table_scan") != std::string::npos);
+        }
+
+        core::BufferArena arena;
+        size_t postings = 0;
+        for (const auto& entry : coordinator->engine().scan(arena)) {
+            const auto primary = engine::cluster::detail::colocatedIndexPrimaryKey(entry.key);
+            if (!primary.empty()) {
+                AKK_CLUSTER_CHECK(coordinator->engine().revisionStreamId(entry.key) ==
+                    coordinator->engine().revisionStreamId(primary));
+                ++postings;
+            }
+        }
+        AKK_CLUSTER_CHECK(postings == 4);
+
+        auto source = coordinator->table<&Row::id>("legacy-rows");
+        source.put({11, 7, "legacy"});
+        source.put({22, 8, "legacy"});
+        auto rebuilt = coordinator->rebuildDistributedIndexedTable<&Row::id, &Row::bucket>("legacy-rows", "rebuilt");
+        AKK_CLUSTER_CHECK((rebuilt.query(filter).primaryKeys().toVector() == std::vector<uint64_t>{11}));
+        AKK_CLUSTER_CHECK(rebuilt.count() == 2 && source.count() == 2);
+        bool reused = false;
+        try {
+            (void)coordinator->rebuildDistributedIndexedTable<&Row::id, &Row::bucket>("legacy-rows", "rebuilt");
+        }
+        catch (const std::invalid_argument&) { reused = true; }
+        AKK_CLUSTER_CHECK(reused);
+    }
+    other->close();
+    coordinator->close();
+    fixture.close();
+    fixture.open();
+    auto reopenedReady = fixture.begin();
+    reopenedReady.rollback();
+    auto reopened = AkkaraDB::fromEngine(std::move(fixture.engines[0]));
+    auto table = reopened->distributedIndexedTable<&Row::id, &Row::bucket, &Row::label>("rows");
+    AKK_CLUSTER_CHECK(table.findBy<&Row::label>(std::string{"red"})->id == 4);
+    AKK_CLUSTER_CHECK(table.get(1)->bucket == 9 && table.count() == 2);
+}
+
 void runGlobalQueryConsistencyTests() {
     testGlobalQueryValidation();
     testGlobalQueryRetries(false, false); testGlobalQueryRetries(true, true);
@@ -368,6 +561,8 @@ void runGlobalQueryConsistencyTests() {
 void runGlobalQueryDeliveryTests() {
     testQueryDeliverySnapshots(false, true); testQueryDeliverySnapshots(true, true);
     testPartitionQueryDelivery(true);
+    testPairedGlobalQueryRetry();
+    testDistributedSecondaryIndex();
 }
 void runGlobalQueryMirrorTests() {
     testNativeClusterQueries(ReplicationMode::MIRROR, false, false, false, true);

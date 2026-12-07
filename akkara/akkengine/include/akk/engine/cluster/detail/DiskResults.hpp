@@ -28,14 +28,17 @@ namespace akkaradb::engine::cluster::detail {
             std::shared_ptr<DiskResults> owner;
             std::shared_ptr<AkkEngine::Transaction> transaction;
             uint64_t generation = 0, sequence = 0, floor = 0, count = 0, bytes = 0;
-            bool forEach(const Visitor& visitor) const {
-                core::BufferArena arena;
+            [[nodiscard]] bool forEach(const Visitor& visitor) const {
+                BufferArena arena;
                 const auto start = prefix('R', generation), end = prefix('R', generation + 1);
-                for (const auto& row : transaction->scan(arena, start, end)) {
-                    if ((row.key.size() != 33 && row.key.size() != 41) || row.value.size() < 8) { throw std::runtime_error("Result store: malformed record"); }
-                    Record record{integer(row.key.subspan(9, 8)), integer(row.value.first(8)),
-                        {row.value.begin() + 8, row.value.end()}};
-                    if (record.expires > floor && !visitor(row.key.subspan(17), record)) { return false; }
+                for (const auto& [key, value] : transaction->scan(arena, start, end)) {
+                    if ((key.size() != 33 && key.size() != 41) || value.size() < 8) { throw std::runtime_error("Result store: malformed record"); }
+                    Record record{
+                        .expires = integer(key.subspan(9, 8)),
+                        .sequence = integer(value.first(8)),
+                        .value = {value.begin() + 8, value.end()}
+                    };
+                    if (record.expires > floor && !visitor(key.subspan(17), record)) { return false; }
                     arena.reset();
                 }
                 return true;
@@ -111,7 +114,7 @@ namespace akkaradb::engine::cluster::detail {
             options.transactions.maxLifetimeMs = 3'600'000;
             options.transactions.maxPinnedBytes = 64ull * 1024 * 1024;
             engine_ = AkkEngine::open(std::move(options));
-            const std::array<uint8_t, 1> formatKey{'F'};
+            constexpr std::array<uint8_t, 1> formatKey{'F'};
             const std::vector<uint8_t> format{'A','K','D','R','1'};
             if (const auto saved = engine_->get(formatKey)) {
                 if (*saved != format) { throw std::runtime_error("Result store: incompatible storage format"); }
@@ -250,7 +253,7 @@ namespace akkaradb::engine::cluster::detail {
             std::lock_guard lock{mutex_}; gcBefore_ = std::max(gcBefore_, generation_); gcCv_.notify_all();
         }
     private:
-        void garbageCollectionLoop(std::stop_token stop) {
+        void garbageCollectionLoop(const std::stop_token& stop) {
             try {
                 uint64_t completed = 0;
                 while (!stop.stop_requested()) {

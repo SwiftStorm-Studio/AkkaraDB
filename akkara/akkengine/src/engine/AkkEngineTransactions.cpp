@@ -38,6 +38,11 @@ namespace akkaradb::engine {
             !engine.impl_->opts.cluster.runtime.transactions.participantOnly;
     }
 
+    bool detail::QueryIndexReader::supportsDistributedIndexes(const AkkEngine& engine) noexcept {
+        return supportsClusterTransactions(engine) && engine.impl_->usesPartitionRaft() &&
+            engine.impl_->opts.cluster.runtime.queryConsistencyMode == cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT;
+    }
+
     core::ArenaGenerator<AkkEngine::ScanRecordView> detail::QueryIndexReader::scanRange(AkkEngine& engine,
         core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end,
         bool keysOnly, size_t maxRows) {
