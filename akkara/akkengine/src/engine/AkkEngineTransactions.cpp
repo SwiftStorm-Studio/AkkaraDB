@@ -33,6 +33,10 @@ namespace akkaradb::engine {
             impl.opts.runtime.sequence.allocation == AkkEngineOptions::SequenceAllocationMode::GLOBAL_ATOMIC;
     }
 
+    bool detail::QueryIndexReader::clustered(const AkkEngine& engine) noexcept {
+        return engine.impl_ && static_cast<bool>(engine.impl_->clusterRuntime);
+    }
+
     bool detail::QueryIndexReader::supportsClusterTransactions(const AkkEngine& engine) noexcept {
         return engine.impl_ && engine.impl_->distributedTransactionsEnabled() &&
             !engine.impl_->opts.cluster.runtime.transactions.participantOnly;
@@ -47,6 +51,15 @@ namespace akkaradb::engine {
         core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end,
         bool keysOnly, size_t maxRows) {
         return engine.impl_->scan(arena, start, end, keysOnly, maxRows);
+    }
+
+    core::ArenaGenerator<AkkEngine::ScanRecordView> detail::QueryIndexReader::scanProjected(AkkEngine& engine,
+        core::BufferArena& arena, std::span<const uint8_t> start, std::span<const uint8_t> end,
+        size_t maxRows, OffsetProjection projection) {
+        if (!projection.valid() || (projection.reduction != OffsetProjection::Reduction::none && maxRows != SIZE_MAX)) {
+            throw std::invalid_argument("Cluster query: incompatible projected scan options");
+        }
+        return engine.impl_->scan(arena, start, end, false, maxRows, projection);
     }
 
     class detail::QueryIndexReader::State {

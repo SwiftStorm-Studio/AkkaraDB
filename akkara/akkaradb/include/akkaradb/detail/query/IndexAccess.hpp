@@ -116,9 +116,30 @@ struct QueryKeySample {
     std::vector<std::vector<uint8_t>> keys;
     std::optional<std::vector<std::vector<uint8_t>>> jointKeys;
     double meanKeyBytes = 0;
+    double meanValueBytes = 0;
     std::optional<size_t> distinctValues;
     std::vector<std::pair<std::vector<uint8_t>, size_t>> frequentValues;
 };
+
+[[nodiscard]] static std::optional<size_t> skipIndexString(std::span<const uint8_t> key, size_t start) {
+    for (size_t i = start; i + 1 < key.size(); ++i) {
+        if (key[i] != 0) { continue; }
+        if (key[i + 1] == 0) { return i + 2; }
+        if (key[i + 1] != 255) { break; }
+        ++i;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] static size_t compositePrimaryOffset(std::span<const uint8_t> key, size_t offset,
+    std::span<const size_t> widths) {
+    for (const auto width : widths) {
+        if (offset >= key.size() || width > key.size() - offset) { return 0; }
+        offset = width ? offset + width : skipIndexString(key, offset).value_or(0);
+        if (!offset) { return 0; }
+    }
+    return offset;
+}
 
 struct QueryStatistics {
     QueryKeySample primary;
@@ -147,6 +168,7 @@ struct QueryAccess {
     std::optional<double> estimatedIndexEntries{};
     std::optional<double> estimatedCost{};
     size_t quantifier = 0;
+    size_t fixedOrderFields = 0;
 
     [[nodiscard]] bool secondary() const {
         return kind == QueryAccessKind::secondary || kind == QueryAccessKind::prefix || kind == QueryAccessKind::composite ||
@@ -224,12 +246,13 @@ void addQueryAccess(const query::detail::IndexBound<Member, Value>& bound, std::
 
         if (bound.op != IndexOp::prefix) {
             const auto idx = std::ranges::find(indexes_, field, &IndexDef::fieldName);
-            if (idx != indexes_.end() && (!distributedIndexed_ || equality)) {
+            if (idx != indexes_.end() && (!distributedIndexed_ || equality ||
+                (std::is_integral_v<Field> && !std::same_as<Field, bool>))) {
                 std::vector<uint8_t> encoded;
                 encodeIndexFieldValue(value, encoded);
                 std::vector<uint8_t> boundary;
                 makeIndexSearchPrefix(idx->prefix, encoded, boundary);
-                const std::vector<uint8_t> base(boundary.begin(), boundary.begin() + 12);
+                const std::vector<uint8_t> base(boundary.begin(), boundary.end() - encoded.size());
                 build({.kind = QueryAccessKind::secondary, .prefix = idx->prefix, .pkOffset = boundary.size(),
                     .score = equality ? 75u : 25u, .needsSort = !equality}, base, boundary);
             }
@@ -412,12 +435,13 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
         if (it == segments.end()) {
             plans.push_back({.kind = QueryAccessKind::composite, .prefix = index.prefix, .start = prefix,
                 .end = nextKeyPrefix(prefix), .pkOffset = prefix.size(), .score = 85,
-                .coversPredicate = covering && covered == std::tuple_size_v<Bounds>});
+                .coversPredicate = covering && covered == std::tuple_size_v<Bounds>, .fixedOrderFields = segments.size()});
         }
         else if (it != segments.begin() || !it->intervals.empty()) {
             QueryAccess plan{.kind = QueryAccessKind::composite, .prefix = index.prefix, .start = prefix,
                 .end = nextKeyPrefix(prefix), .score = 65, .needsSort = true};
             plan.coversPredicate = covering && covered + it->bounds == std::tuple_size_v<Bounds>;
+            plan.fixedOrderFields = static_cast<size_t>(it - segments.begin());
             const auto widths = std::span{index.compositeWidths}.subspan(static_cast<size_t>(it - segments.begin()));
             if (std::ranges::find(widths, 0) == widths.end()) {
                 plan.pkOffset = prefix.size();
@@ -545,13 +569,14 @@ void analyzeQueryStatistics() {
     double totalBytes = 0;
     constexpr size_t jointSampleLimit = 1024;
     std::vector<uint64_t> primaryHashes;
-    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary, bool countValues = false, bool joint = false) {
+    const auto sample = [&](const std::array<uint8_t, 8>& prefix, bool primary, const PrefixIndexDef* prefixIndex = nullptr,
+                            bool joint = false) {
         QueryKeySample result{};
         result.prefix = prefix;
         if (joint) { result.jointKeys.emplace(); }
         std::unordered_set<uint64_t> sampledHashes;
-        if (countValues) { result.distinctValues = 0; }
-        double keyBytes = 0;
+        if (!primary) { result.distinctValues = 0; }
+        double keyBytes = 0, valueBytes = 0;
         std::vector<uint8_t> value;
         size_t occurrences = 0;
         const auto finishValue = [&] {
@@ -588,18 +613,27 @@ void analyzeQueryStatistics() {
                     std::ranges::push_heap(primaryHashes);
                 }
             }
-            if (countValues && row.key.size() >= 12) {
-                const size_t width = binpack::detail::readU32At(row.key.data() + 8);
-                if (width < row.key.size() - 12) {
+            if (!primary) {
+                size_t offset = 0;
+                if (prefixIndex) {
+                    offset = prefixIndex->compositeWidths.empty() ? skipIndexString(row.key, prefix.size()).value_or(0) :
+                        compositePrimaryOffset(row.key, prefix.size(), prefixIndex->compositeWidths);
+                }
+                else if (row.key.size() >= 12) {
+                    const auto width = binpack::detail::readU32At(row.key.data() + 8);
+                    if (width < row.key.size() - 12) { offset = 12 + width; }
+                }
+                if (offset > prefix.size() && offset < row.key.size()) {
+                    valueBytes += static_cast<double>(offset - (prefixIndex ? prefix.size() : 12));
                     if (result.jointKeys) {
-                        const auto hash = computeKeyFp64(row.key.subspan(12 + width));
+                        const auto hash = computeKeyFp64(row.key.subspan(offset));
                         if (std::ranges::binary_search(primaryHashes, hash)) {
                             // A scalar index should have at most one posting for this primary key.
                             if (sampledHashes.insert(hash).second) { result.jointKeys->emplace_back(row.key.begin(), row.key.end()); }
                             else { result.jointKeys.reset(); }
                         }
                     }
-                    const auto current = row.key.first(12 + width);
+                    const auto current = row.key.first(offset);
                     if (!std::ranges::equal(current, value)) {
                         finishValue();
                         value.assign(current.begin(), current.end());
@@ -615,7 +649,11 @@ void analyzeQueryStatistics() {
         scratch.reset();
         finishValue();
         if (result.jointKeys && result.jointKeys->size() != primaryHashes.size()) { result.jointKeys.reset(); }
-        if (result.entries != 0) { result.meanKeyBytes = keyBytes / static_cast<double>(result.entries); }
+        if (result.entries != 0) {
+            const auto entries = static_cast<double>(result.entries);
+            result.meanKeyBytes = keyBytes / entries;
+            result.meanValueBytes = valueBytes / entries;
+        }
         return result;
     };
     stats.primary = sample(pkPrefix_, true);
@@ -624,8 +662,8 @@ void analyzeQueryStatistics() {
     primaryHashes.erase(std::unique(primaryHashes.begin(), primaryHashes.end()), primaryHashes.end());
     stats.jointSampleRows = primaryHashes.size();
     const bool joint = stats.primary.keys.size() != stats.primary.entries;
-    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false, true, joint && !index.encodeElements)); }
-    for (const auto& index : prefixIndexes_) { stats.indexes.push_back(sample(index.prefix, false)); }
+    for (const auto& index : indexes_) { stats.indexes.push_back(sample(index.prefix, false, nullptr, joint && !index.encodeElements)); }
+    for (const auto& index : prefixIndexes_) { stats.indexes.push_back(sample(index.prefix, false, &index, joint)); }
     queryStatistics_ = std::move(stats);
 }
 

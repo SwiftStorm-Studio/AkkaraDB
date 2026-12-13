@@ -83,14 +83,14 @@ class RequestAuthority {
     }
     void rebuildPending() {
         pending_.clear(); const auto snapshot = receipts_->capture();
-        snapshot.forEach([&](auto key, const detail::DiskResults::Record& record) {
+        static_cast<void>(snapshot.forEach([&](auto key, const detail::DiskResults::Record& record) {
             if (key.size() != 24) { throw std::runtime_error("Request authority: invalid retained key"); }
             const auto receipt = decodeReceipt(record.value);
             if (!receipt.applied) {
                 ClusterRequestId id; std::copy_n(key.begin(), 16, id.nonce.begin()); id.expiresAtUnixMs = readLe64(key, 16); pending_.insert(id);
             }
             return true;
-        });
+        }));
     }
     void installSnapshot(uint64_t sequence) {
         std::optional<State> state; std::optional<detail::DiskResults::Import> target;

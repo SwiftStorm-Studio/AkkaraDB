@@ -887,6 +887,9 @@ namespace akkaradb::query::detail {
     template <typename Selector>
     inline constexpr auto querySelectorMember = nullptr;
 
+    template <auto... Members>
+    struct QueryFields {};
+
     template <typename Entity, typename Function, auto Member>
     inline constexpr auto querySelectorMember<AotSelector<Entity, Function, Member>> = Member;
 

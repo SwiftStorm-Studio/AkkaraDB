@@ -1252,14 +1252,7 @@ namespace akkara::query_plugin {
                     prefix_ += projection ? "makeAotSelector<" :
                         (indexBounds_.empty() ? "makeAotPredicate<" : "makeIndexedAotPredicate<");
                     prefix_ += entityType;
-                    if (select && (op_->getReturnType()->isIntegerType() || narrowString(op_->getReturnType()))) {
-                        if (const auto* value = returnedExpression(body)) {
-                            if (const auto* field = directField(value->IgnoreUnlessSpelledInSource()); field &&
-                                ast_.hasSameUnqualifiedType(field->getType(), op_->getReturnType())) {
-                                prefix_ += ", &" + entityType + "::" + field->getNameAsString();
-                            }
-                        }
-                    }
+                    if (select) { prefix_ += selectorFields(body, entityType); }
                     prefix_ += projection ? ">(" : ", true>(";
                     if (!indexBounds_.empty()) {
                         indexCode_ = " if constexpr (::akkaradb::query::detail::isIndexProbe<decltype(" +
@@ -1333,6 +1326,37 @@ namespace akkara::query_plugin {
                 }
 
             private:
+                [[nodiscard]] std::string selectorFields(const clang::Stmt* body, const std::string& entity) const {
+                    const auto* result = returnedExpression(body);
+                    if (!result) { return {}; }
+                    const auto fieldFor = [&](const clang::Expr* expr, clang::QualType type) {
+                        const auto* field = directField(expr->IgnoreUnlessSpelledInSource());
+                        return field && !type->isReferenceType() &&
+                            (type->isIntegerType() || narrowString(type)) &&
+                            ast_.hasSameUnqualifiedType(field->getType(), type) ? field : nullptr;
+                    };
+                    const auto output = op_->getReturnType();
+                    if (const auto* field = fieldFor(result, output)) { return ", &" + entity + "::" + field->getNameAsString(); }
+                    const auto* product = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(output->getAsCXXRecordDecl());
+                    const auto* construction = llvm::dyn_cast<clang::CXXConstructExpr>(result->IgnoreUnlessSpelledInSource());
+                    if (!product || !product->isInStdNamespace() || !isSystemDeclaration(product) || !construction ||
+                        !oneOf(product->getName(), {"pair", "tuple"})) { return {}; }
+                    auto types = product->getTemplateArgs().asArray();
+                    if (types.size() == 1 && types.front().getKind() == clang::TemplateArgument::Pack) {
+                        types = types.front().getPackAsArray();
+                    }
+                    if (types.empty() || types.size() != construction->getNumArgs()) { return {}; }
+                    std::string metadata = ", ::akkaradb::query::detail::QueryFields<";
+                    for (unsigned i = 0; i < types.size(); ++i) {
+                        if (types[i].getKind() != clang::TemplateArgument::Type) { return {}; }
+                        const auto* field = fieldFor(construction->getArg(i), types[i].getAsType());
+                        if (!field) { return {}; }
+                        if (i) { metadata += ", "; }
+                        metadata += "&" + entity + "::" + field->getNameAsString();
+                    }
+                    return metadata + ">{}";
+                }
+
                 [[nodiscard]] std::string fieldDeclarations() const {
                     std::string declarations;
                     for (const auto& fields : fields_) {
@@ -2407,7 +2431,7 @@ namespace akkara::query_plugin {
                     const bool order = name == "orderBy" || name == "thenBy";
                     const bool top = name == "topK";
                     const bool group = name == "groupBy" || name == "groupReduce";
-                    const auto argc = group ? (name == "groupBy" ? 4u : 5u) : (distinct || top) ? 3u : order ? 2u : 1u;
+                    const auto argc = group ? (name == "groupBy" ? 5u : 6u) : distinct ? 4u : top ? 3u : order ? 2u : 1u;
                     if (call->getNumArgs() != argc) { return true; }
                     const bool select = oneOf(name, {"select", "explainAnalyzeSelect"});
                     const bool projection = distinct || order || top || group || select || oneOf(name, {"sum", "average", "min", "max"});
@@ -2437,7 +2461,8 @@ namespace akkara::query_plugin {
                         genericQueryEntity(*call, *lambda, entity) : GenericQueryEntity{};
                     RawLambda lowering{context_, *lambda, specialization, std::move(genericEntityType)};
                     const auto& effects = validation.effects();
-                    const bool generated = lowering.analyze(effects, projection, false, select);
+                    const bool generated = lowering.analyze(effects, projection, false,
+                        select || order || top || oneOf(name, {"sum", "average", "min", "max"}));
                     if (dump_) {
                         auto& diagnostics = context_.getDiagnostics();
                         const auto id = diagnostics.getCustomDiagID(clang::DiagnosticsEngine::Remark,

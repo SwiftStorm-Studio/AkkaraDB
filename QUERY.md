@@ -42,6 +42,8 @@ table.query([threshold](const User& user) {
 
 # Phase 1 — Semantic Correctness
 
+**実装済み**
+
 Priority: P0
 
 ## 1.1 C++セマンティクスの完全性
@@ -145,6 +147,8 @@ return user.optional.value() > 0
 ---
 
 # Phase 2 — BinPack Native Evaluation
+
+**実装済み**
 
 Priority: P1
 
@@ -311,6 +315,8 @@ Raw PredicateとDecoded Predicateが同じクエリに存在する場合、可�
 
 # Phase 3 — C++ Standard Library Coverage
 
+**実装済み**
+
 Priority: P1
 
 ## 3.1 標準ライブラリ対応範囲の拡張
@@ -455,7 +461,8 @@ table.query([](const User& user) {
 - Structured Binding
 - 安全なスコープ内計算
 
-将来的には、外部への副作用を持たないローカル状態の変更やrange-based forも検討する。
+初期化済みの算術ローカル変数は、そのスコープ内で直接更新できる。
+range-based for は、イテレータ演算を検証できる const の `std::vector` と `std::array` に対応する。
 
 ただし、最初から任意のC++コードを許可しようとしない。
 
@@ -485,6 +492,8 @@ Compile-time errorとOptimization Remarkを区別する。
 
 # Phase 4 — Query Planner and Optimizer
 
+**実装済み（ローカル Native）**
+
 Priority: P1
 
 ## 4.1 Access Path Selection
@@ -503,7 +512,7 @@ Priority: P1
 - Index Intersection
 - Covering Index Scan
 
-未実装のAccess Pathは段階的に追加する。
+ローカル Native では上記の経路を同じプランナーで選択する。実行時に索引のカバレッジと読み取り時点を検証し、キー予算を超えた場合は同じ読み取り時点で行スキャンに切り替える。
 
 ## 4.2 Compound Predicate Optimization
 
@@ -526,6 +535,8 @@ return user.age >= minAge
 - 残余条件の評価
 
 例外、評価順序、参照キャプチャのセマンティクスを維持すること。
+
+連続する `where()` の全条件を同じ索引の境界で保証できる場合は、`primaryKeys()`・`count()`・`any()` と、索引内に収まる射影をカバーできる。
 
 ## 4.3 Cost-Based Optimization
 
@@ -552,6 +563,8 @@ Indexが存在することを理由に、常にIndexを選択してはならな�
 
 統計の欠落や陳腐化は性能にのみ影響し、クエリ結果の正当性には影響しないこと。
 
+サンプルは主キーと各索引の件数・キーサイズ、行サイズ、索引値の種類数・頻度・平均サイズを保持する。`OR` の各枝と統合後の経路も比較し、一部の索引に統計がなくても他の推定値を使う。
+
 ## 4.4 Collection-aware Index
 
 長期的には以下のクエリに対するIndex利用を検討する。
@@ -575,6 +588,8 @@ return std::ranges::any_of(
 例えばscoresの各要素をインデックス化し、候補となるUserを取得する。
 
 任意のLambda ExpressionからIndex条件を抽出できると仮定せず、安全に解析可能なパターンから対応する。
+
+現在の対象は、登録したコレクション要素またはその直接メンバーに対する明示的な等値検索と、安全な `any_of`・`contains`・`find` の自動抽出。
 
 ## 4.5 Explain and Explain Analyze
 
@@ -615,7 +630,13 @@ return std::ranges::any_of(
 
 # Phase 5 — Query Composition and Relational Operations
 
+**実装済み（Native）**
+
 Priority: P2
+
+Native のインライン射影は、同じ索引で取得できるフィールドと主キーの `std::pair`・`std::tuple` をカバーできる。
+ローカルで昇順と同値行の順序を保証できる場合は索引順を利用できる。二次索引順は取得件数またはバッファ予算の指定があるときに検討し、降順やカスタム比較ではヒープまたは全件ソートを使う。
+ソート・グループ化・重複排除のバイト予算と実行時の整列方式は、[Native C++ Queries の実装仕様](SPEC.md#183-native-c-queries)を参照。
 
 以下のAPI例は設計候補であり、既存APIとの整合性を検討してから確定すること。
 
@@ -707,6 +728,8 @@ table.query(predicate)
 
 # Phase 6 — JOIN and Ref-aware Query
 
+**実装済み（ローカル JOIN・Ref）**
+
 Priority: P2
 
 ## 6.1 Native Lambda JOIN
@@ -781,6 +804,12 @@ JOINおよびRef Resolutionでは、複数テーブルにまたがる読み取�
 # Phase 7 — Distributed Native AOT Query
 
 Priority: P3
+
+実装済みの範囲は、主キー境界によるキー取得、昇順主キーの Top-K、分散索引テーブルでの二次索引等値・整数範囲、および等値の索引項目だけで完結するキー取得・射影。`count()` は主キーまたは二次索引の境界で条件全体が確定するときにオーナーで集計する。二次索引では公開マーカーと集計範囲を同じグローバル読み取り時点で確認する。
+
+主キー範囲だけで条件が確定する場合、AOT で選択フィールドが分かる単一フィールド射影と `std::pair`・`std::tuple` 射影は、オーナーで BinPack の必要なフィールドだけを残して返す。主キー以外の単一の固定幅整数フィールドに対する、入力にオフセットや件数制限がない `min(selector)`・`max(selector)` は、オーナーごとの部分結果をコーディネーターで統合する。旧オーナーには従来の行取得で再要求する。
+
+任意の計算を伴う射影のオーナー実行、対応範囲を超える部分集約、任意順の分散 Top-K、オーナー側 JOIN、事前コンパイル済みモジュールの配備は今後の範囲。
 
 ## 7.1 基本方針
 

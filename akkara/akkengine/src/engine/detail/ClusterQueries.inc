@@ -14,6 +14,9 @@ static constexpr size_t QUERY_PAGE_BYTES = 1024 * 1024;
 // The previously unused sequence word in range-scan requests carries an
 // optional key-only bit and an owner row cap. Older owners return full rows.
 static constexpr uint64_t QUERY_KEYS_ONLY = uint64_t{1} << 63;
+using OffsetProjection = detail::QueryIndexReader::OffsetProjection;
+static constexpr size_t QUERY_PROJECTION_BYTES = 2 * sizeof(uint32_t) + sizeof(uint64_t);
+static constexpr size_t QUERY_REDUCTION_BYTES = sizeof(uint32_t);
 #include "ClusterQuerySources.inc"
 struct RemoteQueryPins {
     Impl* engine;
@@ -189,12 +192,63 @@ static core::ArenaGenerator<std::vector<uint8_t>> encodeQueryHistory(core::Arena
         co_yield std::move(bytes);
     }
 }
+static std::optional<uint64_t> projectQueryRecord(std::vector<uint8_t>& value, OffsetProjection projection) {
+    const auto fieldCount = projection.fieldCount;
+    const size_t header = (2 + static_cast<size_t>(fieldCount)) * sizeof(uint32_t);
+    uint32_t magic, size;
+    size_t cursor = 0;
+    if (value.size() < header || !pullU32(value, cursor, magic) || magic != projection.magic ||
+        !pullU32(value, cursor, size) || value.size() - header != size) { return std::nullopt; }
+
+    std::array<uint32_t, 65> offsets;
+    for (size_t i = 0; i < fieldCount; ++i) {
+        if (!pullU32(value, cursor, offsets[i])) { return std::nullopt; }
+    }
+    offsets[fieldCount] = size;
+    uint64_t order = 0;
+    if (projection.reduction != OffsetProjection::Reduction::none) {
+        const auto field = static_cast<size_t>(std::countr_zero(projection.mask));
+        const auto start = offsets[field], end = offsets[field + 1];
+        if (start > end || end > size || end - start != projection.width) { return std::nullopt; }
+        for (unsigned i = 0; i < projection.width; ++i) {
+            order |= static_cast<uint64_t>(value[header + start + i]) << (8 * i);
+        }
+        if (projection.signedOrder) { order ^= uint64_t{1} << (8 * projection.width - 1); }
+    }
+    std::array<uint32_t, 64> projectedOffsets;
+    uint32_t retained = 0;
+    for (size_t i = 0; i < fieldCount; ++i) {
+        if (offsets[i] > offsets[i + 1]) { return order; }
+        projectedOffsets[i] = retained;
+        if (projection.mask & (uint64_t{1} << i)) { retained += offsets[i + 1] - offsets[i]; }
+    }
+    if (retained == size) { return order; }
+    std::vector<uint8_t> projected;
+    projected.reserve(header + retained);
+    pushU32(projected, magic);
+    pushU32(projected, retained);
+    for (size_t i = 0; i < fieldCount; ++i) { pushU32(projected, projectedOffsets[i]); }
+    for (size_t i = 0; i < fieldCount; ++i) {
+        if (projection.mask & (uint64_t{1} << i)) {
+            projected.insert(projected.end(), value.begin() + header + offsets[i], value.begin() + header + offsets[i + 1]);
+        }
+    }
+    value = std::move(projected);
+    return order;
+}
+
 core::ArenaGenerator<std::vector<uint8_t>> encodeQueryRecords(core::ArenaGenerator<OwnedQueryRecord> records,
-    bool countOnly, bool stripe, bool filterOwner, std::shared_ptr<void> gcPin, uint64_t epoch, uint64_t scanOptions = 0) {
+    bool countOnly, bool stripe, bool filterOwner, std::shared_ptr<void> gcPin, uint64_t epoch, uint64_t scanOptions = 0,
+    OffsetProjection projection = {}) {
     (void)gcPin;
     const bool includeValues = !countOnly && !(scanOptions & QUERY_KEYS_ONLY);
+    const bool reduce = projection.reduction != OffsetProjection::Reduction::none;
+    const bool minimum = projection.reduction == OffsetProjection::Reduction::minimum;
+    std::optional<uint64_t> bestOrder;
+    std::vector<uint8_t> best;
     auto rowsLeft = scanOptions & ~QUERY_KEYS_ONLY;
     for (const auto& record : records) {
+        if (reduce) { cluster::detail::ReconfigurationDeadline::check(); }
         if (epoch != clusterRuntime->configurationEpoch()) { throw std::runtime_error("Cluster query: configuration changed while reading fixed sources"); }
         if (filterOwner && clusterRuntime->ownerNodeId(record.key) != nodeId) { continue; }
         std::vector<uint8_t> key, value;
@@ -211,11 +265,22 @@ core::ArenaGenerator<std::vector<uint8_t>> encodeQueryRecords(core::ArenaGenerat
                 value = std::move(*decoded);
             }
         } else { key = record.key; if (includeValues) { value = materializeQueryValue(record.flags, record.value, record.blobs); } }
+        const auto order = projection.mask ? projectQueryRecord(value, projection) : std::nullopt;
+        if (reduce && order && bestOrder && (minimum ? *order >= *bestOrder : *order <= *bestOrder)) { continue; }
         std::vector<uint8_t> bytes;
         if (!countOnly) { pushU64(bytes, key.size()); pushU64(bytes, value.size()); bytes.insert(bytes.end(), key.begin(), key.end()); bytes.insert(bytes.end(), value.begin(), value.end()); }
+        if (reduce && order) {
+            bestOrder = order;
+            best = std::move(bytes);
+            continue;
+        }
         co_yield std::move(bytes);
+        // Let the coordinator apply the ordinary field decoder to a malformed
+        // candidate. A partial extremum must never hide a decode failure.
+        if (reduce) { co_return; }
         if (rowsLeft != 0 && --rowsLeft == 0) { co_return; }
     }
+    if (bestOrder) { co_yield std::move(best); }
 }
 
 cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request) {
@@ -425,7 +490,25 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
             expectedPartitions.push_back(static_cast<uint16_t>(index));
         }
     }
-    if (position != input.value.size()) { throw std::invalid_argument("Cluster query: trailing query payload"); }
+    OffsetProjection projection;
+    if (position != input.value.size()) {
+        if ((action != QueryAction::SCAN && action != QueryAction::SNAPSHOT_SCAN) || (seq & QUERY_KEYS_ONLY) ||
+            !pullU32(input.value, position, projection.magic) || !pullU32(input.value, position, projection.fieldCount) ||
+            !pullU64(input.value, position, projection.mask)) {
+            throw std::invalid_argument("Cluster query: invalid scan projection");
+        }
+        if (position != input.value.size()) {
+            uint32_t reduction = 0;
+            if (seq != 0 || !pullU32(input.value, position, reduction) || position != input.value.size() ||
+                (reduction & 0xFFFE0000U) != 0 || (reduction & 0xFF) == 0) {
+                throw std::invalid_argument("Cluster query: invalid scan reduction");
+            }
+            projection.reduction = static_cast<OffsetProjection::Reduction>(reduction & 0xFF);
+            projection.width = static_cast<uint8_t>(reduction >> 8);
+            projection.signedOrder = (reduction & (1U << 16)) != 0;
+        }
+        if (!projection.valid()) { throw std::invalid_argument("Cluster query: invalid scan projection"); }
+    }
     const bool stripe = clusterReplicationMode == cluster::ReplicationMode::STRIPE;
     const bool partition = clusterReplicationMode == cluster::ReplicationMode::PARTITIONED;
     if (epoch != clusterRuntime->configurationEpoch()) { throw std::runtime_error("Cluster query: configuration changed"); }
@@ -492,7 +575,7 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
             auto finish = stripe ? (end.empty() ? std::vector<uint8_t>{0, 'A', 'K', 'S', 'M', '2'} : stripeMetaKey(end)) : end;
             const auto scanOptions = action == QueryAction::SCAN || action == QueryAction::SNAPSHOT_SCAN ? seq : 0;
             producer = encodeQueryRecords(captureQueryRecords(begin, finish, expectedPartitions, snapshot ? &session->stamps : nullptr), countOnly,
-                stripe, partition && !usesPartitionRaft(), std::move(gcPin), epoch, scanOptions);
+                stripe, partition && !usesPartitionRaft(), std::move(gcPin), epoch, scanOptions, projection);
         }
         if (streaming) {
             session->awaitingAcceptance = snapshot;
@@ -594,7 +677,7 @@ std::vector<uint64_t> queryTargets(std::span<const uint8_t> key, bool range) {
 }
 
 cluster::ForwardRequest openQueryRequest(QueryAction action, std::span<const uint8_t> key,
-    std::span<const uint8_t> end, uint64_t seq, std::span<const uint16_t> partitions = {}) {
+    std::span<const uint8_t> end, uint64_t seq, std::span<const uint16_t> partitions = {}, OffsetProjection projection = {}) {
     cluster::ForwardRequest request;
     auto& entry = request.entries.emplace_back();
     entry.key.assign(key.begin(), key.end());
@@ -612,6 +695,15 @@ cluster::ForwardRequest openQueryRequest(QueryAction action, std::span<const uin
         pushU32(entry.value, static_cast<uint32_t>(partitions.size()));
         for (const auto index : partitions) { pushU32(entry.value, index); }
     }
+    if (projection.mask) {
+        pushU32(entry.value, projection.magic);
+        pushU32(entry.value, projection.fieldCount);
+        pushU64(entry.value, projection.mask);
+        if (projection.reduction != OffsetProjection::Reduction::none) {
+            pushU32(entry.value, static_cast<uint32_t>(projection.reduction) |
+                (static_cast<uint32_t>(projection.width) << 8) | (projection.signedOrder ? 1U << 16 : 0));
+        }
+    }
     return request;
 }
 
@@ -627,8 +719,20 @@ struct QueryReader {
     bool prefetchEnabled = false;
     std::future<cluster::ForwardResponse> prefetched;
     std::shared_ptr<void> prefetchLease;
-    QueryReader(Impl& impl, uint64_t node, cluster::ForwardRequest request) : engine{&impl}, target{node} {
-        const auto response = engine->sendReadQuery(target, std::move(request));
+    QueryReader(Impl& impl, uint64_t node, cluster::ForwardRequest request, OffsetProjection projection = {}) : engine{&impl}, target{node} {
+        const auto response = [&] {
+            if (!projection.mask) { return engine->sendReadQuery(target, std::move(request)); }
+            try { return engine->sendReadQuery(target, request); }
+            catch (const std::runtime_error& error) {
+                // Older owners reject the extension before capturing a cut or allocating a cursor.
+                if (std::string_view{error.what()} != "Cluster query failed: Cluster query: trailing query payload") { throw; }
+                auto& payload = request.entries.front().value;
+                const auto extension = QUERY_PROJECTION_BYTES +
+                    (projection.reduction == OffsetProjection::Reduction::none ? 0 : QUERY_REDUCTION_BYTES);
+                payload.resize(payload.size() - extension);
+                return engine->sendReadQuery(target, std::move(request));
+            }
+        }();
         if (response.value.size() != 32) { throw std::runtime_error("Cluster query: invalid cursor response"); }
         std::copy_n(response.value.begin(), token.size(), token.begin());
         size_t cursor = token.size();
@@ -778,6 +882,7 @@ struct GlobalQueryRange {
     std::optional<uint16_t> partition = {};
     bool countOnly = false;
     uint64_t scanOptions = 0;
+    OffsetProjection projection = {};
 
     [[nodiscard]] bool empty() const { return !end.empty() && compareKey(start, end) == 0; }
 };
@@ -823,7 +928,7 @@ std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQ
             const auto& range = ranges[index];
             readers[slot] = std::make_unique<QueryReader>(*this, target.node, openQueryRequest(
                 range.countOnly ? QueryAction::SNAPSHOT_COUNT : QueryAction::SNAPSHOT_SCAN,
-                range.start, range.end, range.scanOptions, target.partitions));
+                range.start, range.end, range.scanOptions, target.partitions, range.projection), range.projection);
         }, context.deadline);
         // Validate after every range is pinned. Two cursors on one owner can
         // still have different cuts, so only a single cursor can use the shortcut.
@@ -845,8 +950,8 @@ std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQ
 }
 
 GlobalQueryReaders prepareGlobalQuery(std::span<const uint8_t> start, std::span<const uint8_t> end,
-    bool countOnly, uint64_t scanOptions = 0, std::optional<uint16_t> partition = {}) {
-    const GlobalQueryRange range{start, end, partition, countOnly, scanOptions};
+    bool countOnly, uint64_t scanOptions = 0, std::optional<uint16_t> partition = {}, OffsetProjection projection = {}) {
+    const GlobalQueryRange range{start, end, partition, countOnly, scanOptions, projection};
     return std::move(prepareGlobalQueryRanges(std::span{&range, 1}).front());
 }
 

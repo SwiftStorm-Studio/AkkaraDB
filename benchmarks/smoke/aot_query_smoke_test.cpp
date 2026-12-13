@@ -2346,6 +2346,9 @@ namespace {
         table.put({5, 1, 4, embedded});
 
         const auto range = table.query([](const Row& row) { return row.rank >= 4U && row.rank < 7U; });
+        const auto chained = table.query([](const Row& row) { return row.rank >= 4U; })
+            .where([](const Row& row) { return row.rank < 7U; });
+        const auto mixed = chained.where([](const Row& row) { return row.label != "middle"; });
         const auto composite = table.query([](const Row& row) { return row.bucket == 1U && row.rank >= 4U; });
         const auto equal = table.query([embedded](const Row& row) { return row.label == embedded; });
         const auto ranks = range.select([](const Row& row) { return row.rank; });
@@ -2363,6 +2366,8 @@ namespace {
         AKK_TEST_CHECK(counted.find("matched_rows=3\n") != std::string::npos);
         AKK_TEST_CHECK(keys.find("matched_rows=1\n") != std::string::npos);
         AKK_TEST_CHECK((range.primaryKeys().toVector() == std::vector<uint64_t>{3, 4, 5}));
+        AKK_TEST_CHECK((chained.erase().offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{4}));
+        AKK_TEST_CHECK((mixed.primaryKeys().toVector() == std::vector<uint64_t>{3, 5}));
         AKK_TEST_CHECK((ranks.toVector() == std::vector<unsigned>{6, 5, 4}));
         AKK_TEST_CHECK(range.offset(2).count() == 1 && !range.offset(3).any());
         AKK_TEST_CHECK((labels.toVector() == std::vector<std::string>{"middle", embedded}));
@@ -2378,14 +2383,109 @@ namespace {
             fallbackReport.find("actual_covering=no") != std::string::npos &&
             fallbackReport.find("fallback=key_buffer_budget") != std::string::npos);
         AKK_TEST_CHECK(counted.find("actual_covering=yes") != std::string::npos);
+        const auto chainedTrace = chained.erase().explainAnalyze(akkaradb::query::ExplainTerminal::count);
+        AKK_TEST_CHECK(chainedTrace.find("actual_covering=yes") != std::string::npos);
+        AKK_TEST_CHECK(chainedTrace.find("primary_row_lookups=0\n") != std::string::npos);
+        AKK_TEST_CHECK(mixed.explainAnalyze(akkaradb::query::ExplainTerminal::count).find("actual_covering=no") != std::string::npos);
         for (const auto& plan : {range.explain(), composite.explain(), equal.explain()}) {
             AKK_TEST_CHECK(plan.find("covering_terminals=primaryKeys,count,any") != std::string::npos);
         }
 #endif
     }
+
+    void checkCostBasedUnion() {
+        struct Row { uint64_t id; unsigned rank; std::string label; std::string payload; };
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto table = db->table<&Row::id>("query_union_cost");
+        auto writer = db->table<&Row::id>("query_union_cost");
+        table.indexed<&Row::label>().prefixIndexed<&Row::label>();
+        writer.indexed<&Row::label>().prefixIndexed<&Row::label>().indexed<&Row::rank>();
+        const std::string payload(4096, 'x');
+        const std::string label{"a\0b", 3};
+        for (uint64_t i = 1; i <= 200; ++i) {
+            writer.put({i, i == 2 ? 1U : 0U, i <= 2 ? label : "common", payload});
+        }
+        const auto prefix = table.query([label](const Row& row) { return row.label.starts_with(label); });
+        const auto either = table.query([label](const Row& row) { return row.label == label || row.id == 2ULL; });
+        table.analyzeQueryStatistics();
+        AKK_TEST_CHECK((either.primaryKeys().toVector() == std::vector<uint64_t>{1, 2}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        const auto prefixPlan = prefix.explain();
+        AKK_TEST_CHECK(prefixPlan.starts_with("access=prefix_index"));
+        AKK_TEST_CHECK(prefixPlan.find("index_distinct_values=2\n") != std::string::npos);
+        AKK_TEST_CHECK(prefixPlan.find("index_mean_value_bytes=") != std::string::npos);
+        const auto plan = either.explain();
+        AKK_TEST_CHECK(plan.starts_with("access=index_union"));
+        AKK_TEST_CHECK(plan.find("index=label\n") != std::string::npos);
+        const auto lower = prefixPlan.find("lower_bound=");
+        AKK_TEST_CHECK(lower != std::string::npos);
+        const auto prefixLower = prefixPlan.substr(lower, prefixPlan.find('\n', lower) - lower);
+        AKK_TEST_CHECK(plan.find(prefixLower + "0000\n") != std::string::npos);
+        AKK_TEST_CHECK(plan.find("estimated_cost=") != std::string::npos);
+        AKK_TEST_CHECK(either.explainAnalyze().find("primary_row_lookups=2\n") != std::string::npos);
+#endif
+        table.indexed<&Row::rank>();
+        const auto partiallySampled = table.query([label](const Row& row) { return row.rank == 1U && row.label == label; });
+        AKK_TEST_CHECK((partiallySampled.primaryKeys().toVector() == std::vector<uint64_t>{2}));
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+        const auto partialPlan = partiallySampled.explain();
+        AKK_TEST_CHECK(partialPlan.find("reason=estimated_cost\n") != std::string::npos);
+        AKK_TEST_CHECK(partialPlan.find("index=label\n") != std::string::npos);
+#endif
+    }
+}
+
+static void checkPhaseFiveIndexPipelines() {
+    struct Row { uint64_t id; unsigned bucket; int rank; std::string name; };
+    auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+    auto table = db->table<&Row::id>("phase5_index_pipeline");
+    table.indexed<&Row::bucket, &Row::rank, &Row::name>();
+    table.put({1, 1, 8, "Z"});
+    table.put({2, 1, 3, "B"});
+    table.put({3, 2, 1, "A"});
+    table.put({4, 1, 3, "A"});
+    table.put({5, 1, 3, "A"});
+    const auto query = table.query([](const Row& row) { return row.bucket == 1U; }).erase();
+    const auto projected = query.select([](const Row& row) { return std::pair{row.id, row.name}; });
+    const auto profile = query.explainAnalyzeSelect([](const Row& row) { return std::pair{row.id, row.name}; });
+    const auto tupleProfile = table.query().explainAnalyzeSelect([](const Row& row) { return std::tuple{row.name, row.id, row.rank}; });
+    const auto ordered = query.orderBy([](const Row& row) { return row.rank; }).thenBy([](const Row& row) { return row.name; });
+    const auto firstIDs = ordered.offset(1).limit(2).select([](const Row& row) { return row.id; }).toVector();
+    const auto orderProfile = ordered.limit(2).explainAnalyze();
+    const auto desc = query.topK(2, [](const Row& row) { return row.rank; }, std::greater<>{});
+    const auto descIDs = desc.select([](const Row& row) { return row.id; }).toVector();
+    const auto total = query.sum([](const Row& row) { return row.rank; });
+    AKK_TEST_CHECK((projected.toVector() == std::vector<std::pair<uint64_t, std::string>>{{1, "Z"}, {2, "B"}, {4, "A"}, {5, "A"}}));
+    AKK_TEST_CHECK((firstIDs == std::vector<uint64_t>{5, 2}));
+    AKK_TEST_CHECK((descIDs == std::vector<uint64_t>{1, 2}));
+    AKK_TEST_CHECK(total == 17);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+    AKK_TEST_CHECK(profile.find("actual_covering=yes") != std::string::npos);
+    AKK_TEST_CHECK(profile.find("primary_row_lookups=0") != std::string::npos);
+    AKK_TEST_CHECK(tupleProfile.find("actual_covering=yes") != std::string::npos);
+    AKK_TEST_CHECK(tupleProfile.find("primary_row_lookups=0") != std::string::npos);
+    AKK_TEST_CHECK(orderProfile.find("ordering=index_order") != std::string::npos);
+    AKK_TEST_CHECK(orderProfile.find("rows_read=2\n") != std::string::npos);
+    AKK_TEST_CHECK(orderProfile.find("peak_order_buffer_bytes=0") != std::string::npos);
+    AKK_TEST_CHECK(desc.explainAnalyze().find("ordering=top_k_heap") != std::string::npos);
+#endif
+    const auto exceedsBudget = [](const auto& pipeline) {
+        try { (void)pipeline.toVector(); }
+        catch (const std::length_error&) { return true; }
+        return false;
+    };
+    AKK_TEST_CHECK(exceedsBudget(desc.byteBufferBudget(0)));
+    const auto unique = query.distinct([](const Row& row) { return row.name; }, std::less<>{}, 10, 0);
+    const auto grouped = query.groupBy([](const Row& row) { return row.name; }, std::less<>{}, 10, 10, 0);
+    const auto reduced = query.groupReduce([](const Row& row) { return row.bucket; }, std::string{},
+        [](std::string& state, const Row&) { state.append(1024, 'x'); }, std::less<>{}, 10, 512);
+    AKK_TEST_CHECK(exceedsBudget(unique));
+    AKK_TEST_CHECK(exceedsBudget(grouped));
+    AKK_TEST_CHECK(exceedsBudget(reduced));
 }
 
 int main() {
+    checkPhaseFiveIndexPipelines();
     checkQuery();
     checkStandardLibrary();
     checkIndexedQuery();
@@ -2424,6 +2524,7 @@ int main() {
     checkExtendedPredicatesAndRelationalQuery();
     checkCostBasedIntersection();
     checkRangeAndCompositeCoverage();
+    checkCostBasedUnion();
     checkRangePlansAndCoveringProjection();
     checkMalformedRawField();
 }

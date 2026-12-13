@@ -15,6 +15,7 @@
 #include <chrono>
 #include <iostream>
 #include <ranges>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -336,6 +337,44 @@ namespace {
     }
 }
 
+static void measureIndexOrdering(size_t rows, size_t samples, const std::string& payload) {
+    auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+    auto table = db->table<&Row::id>("aot_order_benchmark");
+    table.indexed<&Row::score, &Row::name>();
+    using Entry = std::pair<uint64_t, unsigned>;
+    std::vector<Entry> expected;
+    for (uint64_t id = 1; id <= rows; ++id) {
+        const auto score = id % 20 == 0 ? static_cast<unsigned>(id % 13) : 13U;
+        table.put({id, score, payload, {}});
+        expected.emplace_back(id, score);
+    }
+    std::ranges::stable_sort(expected, std::less<>{}, &Entry::second);
+    const auto read = [](const Row& row) { return Entry{row.id, row.score}; };
+    const auto indexed = table.query().orderBy([](const Row& row) { return row.score; })
+        .thenBy([](const Row& row) { return row.name; });
+    const auto sort = table.query().orderBy(&Row::score).thenBy(&Row::name);
+    const auto validateFull = [&](const auto& actual) {
+        if (actual != expected) { throw std::runtime_error("full index ordering changed"); }
+    };
+    const auto validateTop = [&](const auto& actual) {
+        if (!std::ranges::equal(actual, std::span{expected}.first(16))) { throw std::runtime_error("top-K index ordering changed"); }
+    };
+    measureStage("skew_sort_all", samples, [&] { return sort.select(read).toVector(); }, validateFull);
+    measureStage("skew_order_all", samples, [&] { return indexed.select(read).toVector(); }, validateFull);
+    measureStage("skew_heap_top_16", samples, [&] { return sort.limit(16).select(read).toVector(); }, validateTop);
+    measureStage("skew_index_top_16", samples, [&] { return indexed.limit(16).select(read).toVector(); }, validateTop);
+#ifdef AKKARADB_EXPECT_AOT_REWRITE
+    const auto boundedOrder = indexed.rowBufferBudget(0);
+    measureStage("skew_index_order_all_bounded", samples, [&] { return boundedOrder.select(read).toVector(); }, validateFull);
+    if (indexed.explainAnalyze().find("ordering=full_sort") == std::string::npos) {
+        throw std::runtime_error("unbounded ordering benchmark used secondary index lookups");
+    }
+    if (indexed.limit(16).explainAnalyze().find("ordering=index_order") == std::string::npos) {
+        throw std::runtime_error("index ordering benchmark used the sort fallback");
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 5) { throw std::invalid_argument("usage: benchmark [rows] [samples] [payload-size] [min-score]"); }
@@ -573,6 +612,7 @@ int main(int argc, char** argv) {
             if (entries.size() != expected) { throw std::runtime_error("collection result changed"); }
         });
         measureReferences(rows, samples);
+        measureIndexOrdering(rows, samples, name);
     }
     catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

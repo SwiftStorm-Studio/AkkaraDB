@@ -4671,9 +4671,10 @@ earlier term keep that evaluation order. The full predicate evaluates every
 candidate.
 
 Call `table.analyzeQueryStatistics()` to collect key samples, row and index
-entry counts, and mean encoded row and key sizes at a local read cut. Regular
-secondary and collection indexes also record distinct indexed values and the
-16 most frequent values. The ordered sample provides a bounded histogram with
+entry counts, and mean encoded row and key sizes at a local read cut.
+Secondary, collection, prefix, and composite indexes also record distinct
+indexed values, mean encoded value size, and the 16 most frequent values.
+The ordered sample provides a bounded histogram with
 approximately equal numbers of keys per bucket. Run it between
 operations on that table handle. The samples belong to that handle and can
 be refreshed explicitly as the data distribution changes. They influence
@@ -4686,10 +4687,13 @@ estimates overlap from complete index samples when available. On larger
 tables it samples up to 1,024 primary keys by hash and records those same
 rows in each eligible single-valued secondary index, which lets overlap
 estimates retain correlation across indexes. The planner adds a stream
-when its estimated benefit exceeds its scan cost. Each ordered stream
+when its estimated benefit exceeds its scan cost. An index union uses the
+estimated key work to choose an access for each branch and charges for the
+postings read before deduplication. Each ordered stream
 holds one current candidate, and the full predicate runs for each matching
-row. Missing overlap samples leave individual indexes available. Fixed
-priorities apply when the required cost statistics are unavailable.
+row. Missing overlap samples leave individual indexes available. When an
+access lacks statistics, the planner can still compare the other costed
+paths. Fixed priorities apply when the available index paths all lack costs.
 `explain()` includes the execution mode, plan selection reason, estimates when
 available, the candidate access paths, selected index and encoded bounds, and snapshot
 mode. Snapshot availability and candidate-buffer usage are checked during
@@ -4774,8 +4778,10 @@ projection can also read a field encoded in the selected index key. The
 same planner costs these paths without charging for primary row lookups.
 Key and field projections preserve primary-key order, offset, and limit.
 If sorting the covering keys exceeds the budget, execution evaluates the
-rows on the same read cut before yielding results. Additional filters
-use normal row evaluation. `explain()` reports terminal covering eligibility
+rows on the same read cut before yielding results. Consecutive guard-only
+filters can share a covering scan when each is fully represented by bounds
+on the same index. Other filter combinations use normal row evaluation.
+`explain()` reports terminal covering eligibility
 as `covering_terminals`.
 `explainAnalyze()` profiles the row-producing path. Pass
 `query::ExplainTerminal::primaryKeys`, `count`, or `any` to profile that
@@ -4800,6 +4806,10 @@ Supported inline selectors, including the selectors passed to `sum()`,
 predicates. Named selectors and builds without the plugin evaluate decoded
 entities. An eligible inline table `distinct(key)` selector reads its key
 before entity materialization and only materializes the first row of each key.
+For a compatible exact index, inline selectors can project a single field or
+a `std::pair` or `std::tuple` constructed directly from covered fields and
+the primary key. Covering results use the normal primary-key order. Inline
+scalar aggregations can consume the same covered values.
 Projection, reduction, distinct, and downstream limits consume a
 single traversal. A limit can propagate a row goal through a one-to-one
 projection. Unfiltered and typed or erased predicate chains use the same
@@ -4812,21 +4822,39 @@ selects the first ten matches for `p`. On a typed result pipeline such as
 in call order. JOIN filters and slices also apply in call order.
 
 `orderBy()` and `thenBy()` evaluate keys once in source order and preserve
-source order among equal keys. Sorting keeps each row's persisted immutable
-fields intact. Standard ascending or descending comparisons of integral
+source order among equal keys. A local table can stream ascending rewritten
+selectors in primary or exact secondary index order when the index matches
+all varying sort terms and preserves primary-key order for ties. Equality
+bounds can fix leading fields of a composite index. Indexed top-K stops at
+the requested offset and limit. Secondary-index ordering is considered for
+a finite result limit or an explicit sort buffer budget. An unbounded
+secondary ordering uses the sorter. Sorting keeps each row's persisted
+immutable fields intact. Standard ascending or descending comparisons of integral
 and string keys can use an offset-plus-limit heap. Other comparisons use the
 same full sort for limited and unlimited traversals, so a limit preserves
 comparator calls for a given input. Comparators must define a strict weak
 ordering. `groupBy()` emits groups in first-seen key order and preserves
 each group's row order. `groupReduce()` retains one accumulator per group.
 Ordering, grouping, and distinct support row or key count budgets.
+`OrderedQuery::byteBufferBudget(bytes)` limits retained sort keys and rows.
+The final optional byte budget on `distinct()`, `groupBy()`, and
+`groupReduce()` limits retained keys, rows, or group states. Exceeding these
+limits raises `std::length_error`. Byte accounting estimates retained
+payloads from object sizes and owned string and vector capacities, including
+supported standard wrappers. User-defined objects contribute their inline
+size. Allocator metadata, temporary values and returned results are outside
+this accounting.
+`OrderedQuery::explainAnalyze()` executes the query and reports the actual
+strategy, records consumed by the ordering stage, and peak retained sort
+bytes. Rewritten table ordering also reports full entity decodes.
 Rewritten table `orderBy()`, `thenBy()`, and `topK()` can read keys
 directly from BinPack. The sorter stores owned encoded bytes for retained
 rows that have yet to be decoded and materializes those rows on output
 within the source query's reference context. A selector requiring the
 entity loads it in source order, and subsequent keys reuse that entity.
 Eligible table grouping selectors also read raw keys. Group rows and native
-reducers still receive entities, loaded after the group's budget check.
+reducers still receive entities. A byte budget on a group state is checked
+again after the reducer updates that state.
 
 Projection outputs, buffered rows, stored sort/group/distinct keys, and
 aggregation states must own their data. The type check follows standard
@@ -4939,11 +4967,13 @@ that binding.
 `AkkaraDB::fromEngine()` takes ownership of a configured engine, including
 cluster engines, and exposes the same packed-table API. Ordinary distributed
 queries use the engine's configured read-cut policy. Primary-key bounds use
-existing point routing and range delivery. Where the query has no predicates,
+existing point routing and range delivery. With an unfiltered view or
+guard-only bounds that cover the entire predicate on the primary key,
 `primaryKeys()` requests only encoded primary keys from owners, and `count()`
-merges owner counts without fetching candidate values. An unfiltered scan
-in primary-key order can cap each owner at offset plus limit. In partitioned
-Raft clusters, a query with a proven primary-key equality can open a cursor on
+merges owner counts without fetching candidate values. A primary-key scan
+can cap each owner at offset plus limit when the bounds cover every filter.
+A rewritten ascending integral primary-key top-K can use that ordered scan.
+In partitioned Raft clusters, exact-key scans and counts can be sent to
 only the partition that owns the encoded key. Both per-partition and global
 snapshot queries retain their normal read-cut rules. Ordinary key ranges still
 contact all partitions. The coordinator still
@@ -4952,18 +4982,27 @@ table pipeline to apply the offset and limit. A scan releases owner cursors
 at its global cap, normal completion, or an error, including when the caller
 retains the exhausted generator.
 
-The range scan request keeps its existing layout. Older owners ignore the
-optional projection and cap, and the coordinator can consume their full rows.
-Filtered queries evaluate residual native predicates at the coordinator and
-cannot use an owner row cap. Distributed secondary-index pushdown requires a
-shared coverage proof across index and primary owners. Arbitrary projections,
-custom partial reductions, and top-K with user-defined ordering currently run
-at the coordinator.
+The ordinary range scan request retains its existing layout. Key-only scans and
+owner row caps use the scan option word. For AOT selectors that identify one
+field or a pair or tuple of fields, unfiltered scans and fully covered primary-key
+ranges can append an offset-table projection. On aggregates of up to 64
+fields, owners retain only the requested field bytes. The normal typed field
+decoder at the coordinator consumes the projected offsets. On the same ranges,
+`min(selector)` and `max(selector)` can merge one partial result from each
+owner for a single fixed-width integer non-key field when the input has no offset or
+limit. When an older owner rejects the extension before opening a cursor, the
+coordinator reopens the same range using the ordinary request and consumes full
+rows. With global snapshots this fallback takes place before read-cut
+validation.
 
-Distributed secondary equality is available for explicitly declared
-distributed indexed tables. Arbitrary field-slice projections, partial
-aggregation beyond count, and distributed top-K beyond an unfiltered
-primary-key slice are future work. Cluster JOIN currently uses the
+Queries with residual native predicates evaluate them at the coordinator and
+cannot use an owner row cap. Distributed secondary-index pushdown requires a
+shared coverage proof across index and primary owners.
+
+Distributed secondary equality and integral ranges are available for
+explicitly declared distributed indexed tables. Computed projections, partial
+aggregations beyond count and eligible integer extrema, and distributed top-K
+beyond ascending primary-key order are future work. Cluster JOIN currently uses the
 coordinator's read-only transaction path. Owner-side JOIN execution and
 cross-owner index probes would require the same read cut and coverage
 throughout the plan.
@@ -4994,9 +5033,17 @@ publishes the row, postings, and stable row-ID mappings together. Posting
 and row changes are applied by their owning data group, and the transaction
 coordinator also covers row-ID metadata and cross-partition primary-key
 moves. The query planner uses the persisted readiness marker to admit
-secondary equality. It scans the bounded posting range and reads its
-primary rows in one serializable read transaction, retaining primary-key
-order and evaluating the C++ residual on the coordinator.
+secondary equality and integer ranges. It scans the bounded posting range
+and reads its primary rows in one read transaction, retaining primary-key
+order and evaluating the C++ residual on the coordinator. Integer ranges
+sort the candidate primary keys under the view's key buffer budget. A budget
+fallback scans the table under that transaction's read cut.
+When one equality posting range proves the predicate and contains the
+requested fields, ordered key terminals and covering projections read the
+postings in the transaction that checks the readiness marker. This path skips
+primary row lookups. When bounds prove the whole predicate, `count()` instead
+pins the marker and the posting range in the same global read cut, verifies
+the marker, and merges owner counts.
 
 To import an existing ordinary packed table, quiesce its writers and call
 `db.rebuildDistributedIndexedTable<&Row::id, &Row::bucket>("source", "events")`.

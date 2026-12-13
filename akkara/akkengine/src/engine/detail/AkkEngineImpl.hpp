@@ -12,6 +12,7 @@
 
 #include "AkkEngineSupport.hpp"
 #include "akk/engine/detail/ApiTransactions.hpp"
+#include "akk/engine/detail/QueryIndexReader.hpp"
 
 namespace akkaradb::engine {
     namespace fs = std::filesystem;
@@ -67,7 +68,8 @@ namespace akkaradb::engine {
                 std::span<const uint8_t> startKey,
                 std::span<const uint8_t> endKey,
                 bool keysOnly = false,
-                size_t maxRows = SIZE_MAX);
+                size_t maxRows = SIZE_MAX,
+                detail::QueryIndexReader::OffsetProjection projection = {});
             ArenaGenerator<ScanRecordView> scanLocalStorage(
                 BufferArena& arena,
                 std::span<const uint8_t> startKey,

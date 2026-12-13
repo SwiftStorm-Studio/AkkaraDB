@@ -134,6 +134,13 @@ void testPartitionQueryDelivery(bool global = false) {
     engines[0]->put(bytesOf("row-0-child"), bytesOf("different key"));
     {
         akkaradb::core::BufferArena arena;
+        const auto countExact = [&](const std::string& key) {
+            const auto start = bytesOf(key);
+            std::vector<uint8_t> end{start.begin(), start.end()};
+            end.push_back(0);
+            return engines[2]->count(start, end);
+        };
+        AKK_CLUSTER_CHECK(countExact("row-0") == 1 && countExact("row-0-") == 0);
         const auto scanExact = [&](const std::string& key) {
             const auto start = bytesOf(key);
             std::vector<uint8_t> end{start.begin(), start.end()};

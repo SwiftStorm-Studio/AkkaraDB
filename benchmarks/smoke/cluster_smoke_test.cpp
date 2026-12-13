@@ -9194,6 +9194,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-consistency") { runGlobalQueryConsistencyTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-delivery") { runGlobalQueryDeliveryTests(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--global-query-projection") { testDistributedProjection(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-mirror") { runGlobalQueryMirrorTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-stripe") { runGlobalQueryStripeTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-queries") {

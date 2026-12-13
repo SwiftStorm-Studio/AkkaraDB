@@ -50,6 +50,9 @@ namespace akkaradb {
             return predicate;
         }
 
+        template <auto... Members>
+        struct QueryFields {};
+
         template <typename Row, auto Member = nullptr, typename Function>
         auto makeAotSelector(Function function) { return function; }
 
@@ -108,7 +111,7 @@ namespace akkaradb {
             template <typename Function>
             auto select(Function&& function) const { const Row row{}; return function(row); }
             template <typename Function, typename Compare = std::less<>>
-            QueryView distinct(Function&& function, Compare = {}, size_t = 0) const {
+            QueryView distinct(Function&& function, Compare = {}, size_t = 0, size_t = 0) const {
                 const Row row{};
                 (void)function(row);
                 return {};

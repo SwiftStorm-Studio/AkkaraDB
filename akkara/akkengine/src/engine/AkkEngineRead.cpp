@@ -235,9 +235,10 @@ namespace akkaradb::engine {
         waitForVersionLogRecovery();
         if (clusterRuntime) {
             size_t total = 0;
+            const auto partition = queryReadPartition(startKey, endKey);
             if (opts.cluster.runtime.queryConsistencyMode == cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT) {
                 cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs, [this] { return placementClosing(); }};
-                auto readers = prepareGlobalQuery(startKey, endKey, true);
+                auto readers = prepareGlobalQuery(startKey, endKey, true, 0, partition);
                 const auto context = cluster::detail::ReconfigurationDeadline::current();
                 std::vector<uint64_t> counts(readers.size());
                 opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(readers.size(), [&](size_t slot) {
@@ -251,7 +252,7 @@ namespace akkaradb::engine {
                 cluster::detail::ReconfigurationDeadline::check();
                 return total;
             }
-            const auto targets = rangeQueryPlan(startKey);
+            const auto targets = rangeQueryPlan(startKey, partition);
             const auto context = cluster::detail::ReconfigurationDeadline::current();
             std::vector<uint64_t> counts(targets.size());
             opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(targets.size(), [&](size_t slot) {
@@ -300,7 +301,8 @@ namespace akkaradb::engine {
         std::span<const uint8_t> startKey,
         std::span<const uint8_t> endKey,
         bool keysOnly,
-        size_t maxRows
+        size_t maxRows,
+        detail::QueryIndexReader::OffsetProjection projection
     ) {
         if (maxRows == 0) { return {}; }
         auto operation = std::make_shared<OperationGuard>(*this);
@@ -313,7 +315,7 @@ namespace akkaradb::engine {
             std::vector<std::unique_ptr<QueryReader>> readers;
             if (opts.cluster.runtime.queryConsistencyMode == cluster::QueryConsistencyMode::GLOBAL_SNAPSHOT) {
                 cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs, [this] { return placementClosing(); }};
-                readers = prepareGlobalQuery(startKey, endKey, false, scanOptions, partition);
+                readers = prepareGlobalQuery(startKey, endKey, false, scanOptions, partition, projection);
                 const auto context = cluster::detail::ReconfigurationDeadline::current();
                 opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(readers.size(), [&](size_t slot) {
                     cluster::detail::ReconfigurationDeadline scope{context};
@@ -331,16 +333,16 @@ namespace akkaradb::engine {
                     readers[slot] = std::make_unique<QueryReader>(
                             *this,
                             target.node,
-                            openQueryRequest(QueryAction::SCAN, startKey, endKey, scanOptions, target.partitions)
+                            openQueryRequest(QueryAction::SCAN, startKey, endKey, scanOptions, target.partitions, projection),
+                            projection
                         );
                 }, context.deadline);
             }
             for (auto& reader : readers) { reader->operationLifetime = operation; }
             scansTotal.fetch_add(1, std::memory_order_relaxed);
-            return ArenaGenerator<ScanRecordView>::withArena(
-                arena,
-                [&] { return clusterScanGenerator(arena, std::move(readers), std::move(operation), maxRows); }
-            );
+            // Query terminals may rewind the returned row buffer between rows.
+            return ArenaGenerator<ScanRecordView>::withHeap(
+                [&] { return clusterScanGenerator(arena, std::move(readers), std::move(operation), maxRows); });
         }
         return scanLocalStorage(arena, startKey, endKey);
     }
@@ -386,12 +388,57 @@ namespace akkaradb::engine {
         for (size_t i = 0; i < ranges.size(); ++i) {
             if (readers[i].empty()) { continue; }
             auto& arena = ranges[i].arena;
-            result[i] = core::ArenaGenerator<AkkEngine::ScanRecordView>::withArena(arena, [&] {
+            result[i] = core::ArenaGenerator<AkkEngine::ScanRecordView>::withHeap([&] {
                 return impl.clusterScanGenerator(arena, std::move(readers[i]), operation, SIZE_MAX);
             });
         }
         impl.scansTotal.fetch_add(result.size(), std::memory_order_relaxed);
         return result;
+    }
+
+    std::optional<size_t> detail::QueryIndexReader::countWithMarker(AkkEngine& engine,
+        std::span<const uint8_t> markerKey, std::span<const uint8_t> markerValue,
+        std::span<const uint8_t> start, std::span<const uint8_t> end) {
+        if (!supportsDistributedIndexes(engine)) { return std::nullopt; }
+        if (markerKey.empty() || (!end.empty() && compareKey(start, end) > 0)) {
+            throw std::invalid_argument("Cluster query: invalid marker or count bounds");
+        }
+        auto& impl = *engine.impl_;
+        AkkEngine::Impl::OperationGuard operation{impl};
+        impl.throwIfBackgroundFailed();
+        impl.waitForVersionLogRecovery();
+        cluster::detail::ReconfigurationDeadline budget{impl.opts.cluster.runtime.forwardingTimeoutMs,
+            [&impl] { return impl.placementClosing(); }};
+        const auto context = cluster::detail::ReconfigurationDeadline::current();
+        std::vector<uint8_t> markerEnd{markerKey.begin(), markerKey.end()};
+        markerEnd.push_back(0);
+        const std::array<AkkEngine::Impl::GlobalQueryRange, 2> requests{{
+            {markerKey, markerEnd, impl.queryReadPartition(markerKey, markerEnd)},
+            {start, end, impl.queryReadPartition(start, end), true},
+        }};
+        // Both ranges are pinned and validated before either is activated.
+        auto readers = impl.prepareGlobalQueryRanges(requests);
+        auto& marker = readers.front();
+        if (marker.size() != 1) { throw std::runtime_error("Cluster query: expected one index marker reader"); }
+        (void)marker.front()->activate(false);
+        const auto record = marker.front()->nextRecord();
+        if (!record || !std::ranges::equal(record->first, markerKey) || !std::ranges::equal(record->second, markerValue)) {
+            return std::nullopt;
+        }
+
+        auto& postings = readers.back();
+        std::vector<uint64_t> counts(postings.size());
+        impl.opts.cluster.runtime.nodeResourceBudget->queryExecutor()->forEach(postings.size(), [&](size_t slot) {
+            cluster::detail::ReconfigurationDeadline scope{context};
+            counts[slot] = postings[slot]->activate(true);
+        }, context.deadline);
+        size_t total = 0;
+        for (const auto count : counts) {
+            if (count > SIZE_MAX - total) { throw std::overflow_error("AkkEngine: overflowing cluster count"); }
+            total += count;
+        }
+        cluster::detail::ReconfigurationDeadline::check();
+        return total;
     }
 
     ArenaGenerator<AkkEngine::ScanRecordView> AkkEngine::Impl::scanLocalStorage(

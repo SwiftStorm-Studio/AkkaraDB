@@ -100,7 +100,7 @@ template <typename ExpectedEntity, typename Predicate, typename Bounds, bool Reu
         bool covering = false;
         if constexpr (std::tuple_size_v<Bounds> != 0 && query::detail::usesQueryOffsets<Entity> &&
             std::is_integral_v<PK> && binpack::detail::supportsPartialFixedDecode<PK>) {
-            covering = predicate.guardsOnly && !distributedIndexed_;
+            covering = predicate.guardsOnly;
             if (covering) {
                 const bool scalarBounds = std::apply([](const auto&... bound) {
                     return ([]<typename Bound>(const Bound&) {
@@ -173,21 +173,32 @@ template <typename Expected, typename Function, auto Member>
 
 [[nodiscard]] QueryAccess selectQueryAccess(std::span<const QueryPredicatePlan> filters, bool secondaryAllowed, size_t limit,
     const char** reason = nullptr, std::vector<QueryAccess>* evaluated = nullptr, bool distributedAllowed = true,
-    const std::string_view* coveringField = nullptr, size_t keyBudget = defaultQueryKeyBufferBudget, bool orderRequired = true) const {
+    const std::span<const std::string_view>* coveringField = nullptr, size_t keyBudget = defaultQueryKeyBufferBudget,
+    bool orderRequired = true) const {
     auto best = tableAccess();
     std::vector<QueryAccess> candidates;
     bool indexUnavailable = false;
+    const auto& stats = queryStatistics_;
+    const auto sameIndex = [](const QueryAccess& left, const QueryAccess& right) {
+        return left.kind == right.kind && left.prefix == right.prefix;
+    };
     const auto usable = [&](const QueryAccess& candidate) {
-        if (coveringField && (!candidate.coversPredicate || !coversQueryField(candidate, *coveringField))) { return false; }
+        if (coveringField && (!candidate.coversPredicate || !std::ranges::all_of(*coveringField, [&](auto field) {
+            return coversQueryField(candidate, field);
+        }))) { return false; }
         if (!candidate.secondary()) { return true; }
         if (distributedIndexed_) {
-            return distributedAllowed && candidate.kind == QueryAccessKind::secondary && !candidate.needsSort &&
-                candidate.pkOffset != 0;
+            return distributedAllowed && candidate.kind == QueryAccessKind::secondary && candidate.pkOffset != 0 &&
+                (!coveringField || !candidate.needsSort || !orderRequired);
         }
         const auto* coverage = secondaryAllowed ? writers_->findQueryIndex(candidate.prefix) : nullptr;
         const bool covered = coverage != nullptr && (coveringField ? coverage->exact() : coverage->covered());
         indexUnavailable = indexUnavailable || !covered;
         return covered;
+    };
+    const auto indexKeyCost = [&](const QueryAccess& candidate) {
+        const auto sample = std::ranges::find(stats->indexes, candidate.prefix, &QueryKeySample::prefix);
+        return 0.20 + (sample == stats->indexes.end() ? stats->primary.meanKeyBytes : sample->meanKeyBytes) / 1024;
     };
     for (const auto& filter : filters) {
         for (const auto& plan : filter.accesses) {
@@ -201,7 +212,23 @@ template <typename Expected, typename Function, auto Member>
                 for (auto& term : chosen.alternatives) {
                     std::erase_if(term, [&](const QueryAccess& candidate) { return !usable(candidate); });
                     if (term.empty()) { break; }
-                    auto bestTerm = std::move(*std::ranges::max_element(term, {}, &QueryAccess::score));
+                    auto selected = std::ranges::max_element(term, {}, &QueryAccess::score);
+                    if (stats) {
+                        double bestWork = std::numeric_limits<double>::infinity();
+                        for (auto alternative = term.begin(); alternative != term.end(); ++alternative) {
+                            std::optional<double> indexEntries;
+                            if (const auto rows = estimateQueryCandidates(*alternative, *stats, &indexEntries)) {
+                                // The union reads keys from its branches and fetches rows after deduplication.
+                                const auto work = indexEntries.value_or(*rows) * indexKeyCost(*alternative) +
+                                    (alternative->needsSort ? *rows * 0.1 : 0);
+                                if (work < bestWork || (work == bestWork && alternative->score > selected->score)) {
+                                    bestWork = work;
+                                    selected = alternative;
+                                }
+                            }
+                        }
+                    }
+                    auto bestTerm = std::move(*selected);
                     term.clear();
                     term.push_back(std::move(bestTerm));
                 }
@@ -216,7 +243,7 @@ template <typename Expected, typename Function, auto Member>
             }
             if (!usable(plan)) { continue; }
             auto same = std::ranges::find_if(candidates, [&](const QueryAccess& other) {
-                return other.kind == plan.kind && other.prefix == plan.prefix;
+                return sameIndex(other, plan);
             });
             // Two existential predicates can match different elements of the same row.
             if (same == candidates.end() || plan.kind == QueryAccessKind::collection) {
@@ -231,12 +258,23 @@ template <typename Expected, typename Function, auto Member>
                 same->pkOffset = plan.pkOffset;
                 same->needsSort = plan.needsSort;
                 same->compositeWidths = plan.compositeWidths;
+                same->fixedOrderFields = plan.fixedOrderFields;
             }
         }
         if (!filter.guardsOnly) { break; }
     }
+    if (coveringField && filters.size() > 1) {
+        std::erase_if(candidates, [&](const QueryAccess& candidate) {
+            // Separate collection quantifiers can match different elements.
+            if (candidate.kind == QueryAccessKind::collection) { return true; }
+            return !std::ranges::all_of(filters, [&](const QueryPredicatePlan& filter) {
+                return filter.guardsOnly && std::ranges::any_of(filter.accesses, [&](const QueryAccess& access) {
+                    return access.coversPredicate && sameIndex(access, candidate);
+                });
+            });
+        });
+    }
     const char* noIndexReason = indexUnavailable ? "index_unavailable" : "no_usable_bounds";
-    const auto& stats = queryStatistics_;
     if (stats) {
         const double rows = static_cast<double>(stats->primary.entries);
         const bool decoded = std::ranges::any_of(filters, &QueryPredicatePlan::needsDecode);
@@ -265,11 +303,20 @@ template <typename Expected, typename Function, auto Member>
             }
             double cost = visited * rowCost;
             if (access.secondary() || access.kind == QueryAccessKind::indexUnion) {
-                const auto sample = std::ranges::find(stats->indexes, access.prefix, &QueryKeySample::prefix);
-                const double keyCost = 0.20 + (sample == stats->indexes.end() ? 0 : sample->meanKeyBytes / 1024);
-                const double scan = access.needsSort && orderRequired ? access.estimatedIndexEntries.value_or(*estimated) : visited;
+                const bool readsAllKeys = access.needsSort && orderRequired;
+                const double scanFraction = readsAllKeys ? 1 : visited / std::max(1.0, *estimated);
+                double keyWork = access.estimatedIndexEntries.value_or(*estimated) * indexKeyCost(access);
+                if (access.kind == QueryAccessKind::indexUnion) {
+                    keyWork = 0;
+                    for (const auto& term : access.alternatives) {
+                        std::optional<double> entries;
+                        const auto count = estimateQueryCandidates(term.front(), *stats, &entries);
+                        if (!count) { return false; }
+                        keyWork += entries.value_or(*count) * indexKeyCost(term.front());
+                    }
+                }
                 const double startup = access.combined() ? 8 + static_cast<double>(access.alternatives.size()) : 8;
-                cost = startup + scan * keyCost + (coveringField ? 0 : visited * lookupCost);
+                cost = startup + scanFraction * keyWork + (coveringField ? 0 : visited * lookupCost);
             }
             else if (coveringField && access.kind == QueryAccessKind::primary) { cost = visited; }
             if (access.needsSort && orderRequired) {
@@ -284,7 +331,12 @@ template <typename Expected, typename Function, auto Member>
             access.estimatedCost = cost;
             return true;
         };
-        if (std::ranges::all_of(candidates, score)) {
+        // A newly registered index may have no sample. This must not discard
+        // costs for other paths already covered by statistics.
+        for (auto& candidate : candidates) { (void)score(candidate); }
+        if (candidates.empty() || std::ranges::any_of(candidates, [](const QueryAccess& candidate) {
+            return candidate.estimatedCost.has_value();
+        })) {
             if (reason) { *reason = candidates.empty() ? noIndexReason : "estimated_cost"; }
             (void)score(best);
             if (evaluated) {
@@ -294,6 +346,7 @@ template <typename Expected, typename Function, auto Member>
             std::vector<const QueryAccess*> intersectionCandidates;
             for (const auto& candidate : candidates) {
                 if (candidate.empty() || candidate.point) { return candidate; }
+                if (!candidate.estimatedCost) { continue; }
                 if (*candidate.estimatedCost < *best.estimatedCost) { best = candidate; }
                 if (!coveringField && candidate.secondary() && candidate.pkOffset != 0) {
                     intersectionCandidates.push_back(&candidate);
@@ -447,6 +500,9 @@ struct QueryCursor {
         }
         const auto stamp = table->writers_->idleWriteStamp();
         access = table->selectQueryAccess(filters, stamp.has_value(), limit, nullptr, nullptr, true, nullptr, keyBudget);
+        if (filters.size() == 1 && access.kind == QueryAccessKind::primary && access.coversPredicate) {
+            ownerLimit = limit;
+        }
         if (access.empty() && !access.secondary() && !access.combined()) { return; }
         if (!table->refFields_.empty() || (hasQueryRefs<Entity>() && table->refBindingLookup_)) {
             refReads = std::make_shared<query::detail::QueryReadContext>(*table->engine_);
@@ -458,13 +514,21 @@ struct QueryCursor {
             try {
                 refReads = table->openDistributedIndexRead();
                 if (refReads) {
-                    if (!access.empty()) { openScan(); }
+                    if (access.empty()) { return; }
+                    if (access.needsSort) {
+                        (void)collectIndexKeys();
+                        finishBufferedKeys();
+                    }
+                    else { openScan(); }
                     return;
                 }
             }
             catch (const engine::TransactionConflict&) {
                 current = {};
                 rows = {};
+                keys.clear();
+                keyBytes = 0;
+                keyBudgetExceeded = false;
                 refReads.reset();
             }
             snapshotFallback = true;
@@ -487,6 +551,10 @@ struct QueryCursor {
             (void)collectIndexKeys();
         }
         else { openScan(); }
+        finishBufferedKeys();
+    }
+
+    void finishBufferedKeys() {
         if (keyBudgetExceeded) {
             keys.clear();
             access = table->tableAccess();
@@ -583,27 +651,15 @@ struct QueryCursor {
         return record;
     }
 
-    [[nodiscard]] static std::optional<size_t> skipIndexString(std::span<const uint8_t> key, size_t start) {
-        for (size_t i = start; i + 1 < key.size(); ++i) {
-            if (key[i] != 0) { continue; }
-            if (key[i + 1] == 0) { return i + 2; }
-            if (key[i + 1] != 255) { break; }
-            ++i;
-        }
-        return std::nullopt;
-    }
-
     [[nodiscard]] static size_t indexPrimaryOffset(const QueryAccess& access, std::span<const uint8_t> key) {
         if (access.pkOffset) { return access.pkOffset; }
+        if (access.kind == QueryAccessKind::secondary && key.size() >= 12) {
+            const auto width = binpack::detail::readU32At(key.data() + 8);
+            return width <= key.size() - 12 ? 12 + width : 0;
+        }
         if (access.kind == QueryAccessKind::prefix) { return skipIndexString(key, access.prefix.size()).value_or(0); }
         if (access.kind != QueryAccessKind::composite) { return 0; }
-        size_t offset = access.prefix.size();
-        for (const auto width : access.compositeWidths) {
-            if (offset > key.size() || width > key.size() - offset) { return 0; }
-            offset = width ? offset + width : skipIndexString(key, offset).value_or(0);
-            if (!offset) { return 0; }
-        }
-        return offset;
+        return compositePrimaryOffset(key, access.prefix.size(), access.compositeWidths);
     }
 
     static void sortCoveredKeys(std::vector<std::vector<uint8_t>>& keys, const QueryAccess& access) {
@@ -922,7 +978,7 @@ class BasicQueryView {
                 auto&& yield, size_t goal = query::detail::unlimitedQueryRows) {
                 const auto limit = std::min(input.limit_, goal);
                 if (limit == 0) { return true; }
-                if (const auto covered = input.template visitCoveredProjection<Function>(limit, project, yield)) {
+                if (const auto covered = input.template visitProjectedRows<Function>(limit, project, yield)) {
                     return *covered;
                 }
                 for (auto it = input.limit(goal).begin(); it != input.end(); ++it) {
@@ -961,10 +1017,10 @@ class BasicQueryView {
         [[nodiscard]] auto average(Function&& function) const { return select(std::forward<Function>(function)).average(); }
 
         template <typename Function>
-        [[nodiscard]] auto min(Function&& function) const { return select(std::forward<Function>(function)).min(); }
+        [[nodiscard]] auto min(Function&& function) const { return queryExtremum<true>(std::forward<Function>(function)); }
 
         template <typename Function>
-        [[nodiscard]] auto max(Function&& function) const { return select(std::forward<Function>(function)).max(); }
+        [[nodiscard]] auto max(Function&& function) const { return queryExtremum<false>(std::forward<Function>(function)); }
 
         template <typename State, typename Reducer>
         [[nodiscard]] State reduce(State state, Reducer&& reducer) const {
@@ -977,13 +1033,14 @@ class BasicQueryView {
         }
 
         template <typename Key = std::identity, typename Compare = std::less<>>
-        [[nodiscard]] auto distinct(Key key = {}, Compare compare = {}, size_t maxKeys = query::detail::unlimitedQueryRows) const {
-            return entities().distinct(std::move(key), std::move(compare), maxKeys);
+        [[nodiscard]] auto distinct(Key key = {}, Compare compare = {}, size_t maxKeys = query::detail::unlimitedQueryRows,
+            size_t maxBytes = query::detail::unlimitedQueryRows) const {
+            return entities().distinct(std::move(key), std::move(compare), maxKeys, maxBytes);
         }
 
         template <typename Expected, typename Function, typename Compare = std::less<>>
         [[nodiscard]] auto distinct(query::detail::AotSelector<Expected, Function> selector, Compare compare = {},
-            size_t maxKeys = query::detail::unlimitedQueryRows) const {
+            size_t maxKeys = query::detail::unlimitedQueryRows, size_t maxBytes = query::detail::unlimitedQueryRows) const {
             auto project = prepareQueryProjection(std::move(selector));
             using K = std::invoke_result_t<decltype(project), QueryRow&>;
             return query::detail::makeDistinctQuery<Entity, K>(
@@ -994,40 +1051,43 @@ class BasicQueryView {
                         if (!emit(project(row), [&]() -> const Entity& { return row.decoded(); })) { return false; }
                     }
                     return true;
-                }, std::move(compare), maxKeys);
+                }, std::move(compare), maxKeys, maxBytes);
         }
 
         template <typename Key, typename Compare = std::less<>>
         [[nodiscard]] auto groupBy(Key key, Compare compare = {}, size_t maxRows = query::detail::unlimitedQueryRows,
-            size_t maxGroups = query::detail::unlimitedQueryRows) const {
-            return entities().groupBy(std::move(key), std::move(compare), maxRows, maxGroups);
+            size_t maxGroups = query::detail::unlimitedQueryRows, size_t maxBytes = query::detail::unlimitedQueryRows) const {
+            return entities().groupBy(std::move(key), std::move(compare), maxRows, maxGroups, maxBytes);
         }
 
         template <typename Expected, typename Function, typename Compare = std::less<>>
         [[nodiscard]] auto groupBy(query::detail::AotSelector<Expected, Function> selector, Compare compare = {},
-            size_t maxRows = query::detail::unlimitedQueryRows, size_t maxGroups = query::detail::unlimitedQueryRows) const {
+            size_t maxRows = query::detail::unlimitedQueryRows, size_t maxGroups = query::detail::unlimitedQueryRows,
+            size_t maxBytes = query::detail::unlimitedQueryRows) const {
             using Key = std::remove_cvref_t<std::invoke_result_t<const Function&, const Expected&>>;
             return query::detail::makeQueryPipeline<std::pair<Key, std::vector<Entity>>>(
-                [input = *this, selector = std::move(selector), compare = std::move(compare), maxRows, maxGroups](auto&& yield) {
+                [input = *this, selector = std::move(selector), compare = std::move(compare), maxRows, maxGroups, maxBytes](auto&& yield) {
                     auto left = maxRows;
                     auto grouped = input.groupReduce(selector, std::vector<Entity>{}, [&](auto& rows, const Entity& entity) {
                         if (left == 0) { throw std::length_error("AkkaraDB query: grouped row budget exceeded"); }
                         --left;
                         rows.push_back(entity);
-                    }, compare, maxGroups);
+                    }, compare, maxGroups, maxBytes);
                     return grouped.visitWhile(yield);
                 });
         }
 
         template <typename Key, typename State, typename Reducer, typename Compare = std::less<>>
         [[nodiscard]] auto groupReduce(Key key, State state, Reducer reducer,
-            Compare compare = {}, size_t maxGroups = query::detail::unlimitedQueryRows) const {
-            return entities().groupReduce(std::move(key), std::move(state), std::move(reducer), std::move(compare), maxGroups);
+            Compare compare = {}, size_t maxGroups = query::detail::unlimitedQueryRows,
+            size_t maxBytes = query::detail::unlimitedQueryRows) const {
+            return entities().groupReduce(std::move(key), std::move(state), std::move(reducer), std::move(compare), maxGroups, maxBytes);
         }
 
         template <typename Expected, typename Function, typename State, typename Reducer, typename Compare = std::less<>>
         [[nodiscard]] auto groupReduce(query::detail::AotSelector<Expected, Function> selector, State state, Reducer reducer,
-            Compare compare = {}, size_t maxGroups = query::detail::unlimitedQueryRows) const {
+            Compare compare = {}, size_t maxGroups = query::detail::unlimitedQueryRows,
+            size_t maxBytes = query::detail::unlimitedQueryRows) const {
             auto project = prepareQueryProjection(std::move(selector));
             using Key = std::invoke_result_t<decltype(project), QueryRow&>;
             return query::detail::makeGroupReduceQuery<Key>([input = *this, project = std::move(project)](auto&& emit) {
@@ -1036,7 +1096,7 @@ class BasicQueryView {
                     auto& row = *it.state_->row;
                     if (!emit(project(row), [&]() -> const Entity& { return row.decoded(); })) { break; }
                 }
-            }, std::move(state), std::move(reducer), std::move(compare), maxGroups);
+            }, std::move(state), std::move(reducer), std::move(compare), maxGroups, maxBytes);
         }
 
         template <typename Key, typename Compare = std::less<>>
@@ -1044,8 +1104,8 @@ class BasicQueryView {
             return entities().orderBy(std::move(key), std::move(compare));
         }
 
-        template <typename Expected, typename Function, typename Compare = std::less<>>
-        [[nodiscard]] auto orderBy(query::detail::AotSelector<Expected, Function> selector, Compare compare = {}) const {
+        template <typename Expected, typename Function, auto Member, typename Compare = std::less<>>
+        [[nodiscard]] auto orderBy(query::detail::AotSelector<Expected, Function, Member> selector, Compare compare = {}) const {
             auto terms = std::make_tuple(std::pair{std::move(selector), std::move(compare)});
             return query::detail::OrderedQuery<BasicQueryView, Entity, decltype(terms), RawOrdering>{*this, std::move(terms)};
         }
@@ -1083,11 +1143,7 @@ class BasicQueryView {
 
         [[nodiscard]] size_t count() const {
             if (limit_ == 0) { return 0; }
-            if (plans_.empty()) {
-                const auto access = table_->tableAccess();
-                const auto rows = table_->engine_->count(access.start, access.end);
-                return std::min(limit_, rows - std::min(rows, offset_));
-            }
+            if (const auto count = countByKeyRange()) { return *count; }
             size_t result = 0;
             if (visitCoveredKeys(limit_, [&](auto, auto, const auto&) { ++result; return true; }, {}, false)) { return result; }
             for (auto it = begin(); it != end(); ++it) { ++result; }
@@ -1134,7 +1190,7 @@ class BasicQueryView {
             description += plans_.empty() ? "\nresidual=none" : "\nresidual=full_predicate";
             if (table_->distributedIndexed_ && access.secondary()) { description += "\nsnapshot=distributed_transaction"; }
             else { description += access.secondary() || access.combined() ? "\nsnapshot=local" : "\nsnapshot=engine_read"; }
-            if (plans_.size() == 1 && QueryCursor::Snapshot::supported(*table_->engine_) &&
+            if (!plans_.empty() && (QueryCursor::Snapshot::supported(*table_->engine_) || canCoverClusterRows()) &&
                 coveredQueryAccess(goal, {}, stamp).coversPredicate) {
                 description += "\ncovering_terminals=primaryKeys,count,any";
             }
@@ -1174,6 +1230,7 @@ class BasicQueryView {
                 const auto sample = std::ranges::find(indexes, access.prefix, &QueryKeySample::prefix);
                 if (sample != indexes.end() && sample->distinctValues) {
                     description += "\nindex_distinct_values=" + std::to_string(*sample->distinctValues);
+                    description += "\nindex_mean_value_bytes=" + std::to_string(sample->meanValueBytes);
                 }
             }
             for (const auto& candidate : candidates) {
@@ -1201,9 +1258,10 @@ class BasicQueryView {
             const bool any = terminal == query::ExplainTerminal::any;
             const auto limit = any ? std::min<size_t>(1, limit_) : limit_;
             if (limit != 0) {
-                if (plans_.empty() && terminal == query::ExplainTerminal::count) {
+                const auto rangeCount = terminal == query::ExplainTerminal::count ? countByKeyRange(&trace) : std::nullopt;
+                if (rangeCount) {
                     trace.actualAccess = "engine_count";
-                    trace.matches = count();
+                    trace.matches = *rangeCount;
                 }
                 else if (plans_.empty() && keys) {
                     (void)visitUnfilteredKeys(limit, [](const PK&) { return true; }, &trace);
@@ -1230,7 +1288,7 @@ class BasicQueryView {
             auto description = explain();
             Trace trace;
             const auto start = std::chrono::steady_clock::now();
-            if (limit_ && !visitCoveredProjection<Function>(limit_, project, [](const auto&) { return true; }, &trace)) {
+            if (limit_ && !visitProjectedRows<Function>(limit_, project, [](const auto&) { return true; }, &trace)) {
                 analyzeRows(limit_, trace, [&](QueryRow& row) { (void)project(row); return true; });
             }
             return formatAnalysis(std::move(description), trace, start);
@@ -1293,6 +1351,44 @@ class BasicQueryView {
         template <typename>
         friend class BasicQueryView;
 
+        [[nodiscard]] bool canCoverClusterRows() const {
+            return QueryCursor::Snapshot::clustered(*table_->engine_) && table_->refFields_.empty() &&
+                !(hasQueryRefs<Entity>() && table_->refBindingLookup_);
+        }
+
+        [[nodiscard]] std::optional<QueryAccess> clusterPrimaryAccess(size_t limit) const {
+            if (!canCoverClusterRows()) { return std::nullopt; }
+            if (plans_.empty()) { return table_->tableAccess(); }
+            const std::span<const std::string_view> fields;
+            auto access = table_->selectQueryAccess(plans_, false, limit, nullptr, nullptr, false, &fields, keyBufferBudget_, false);
+            if (access.kind == QueryAccessKind::primary && access.coversPredicate) { return access; }
+            return std::nullopt;
+        }
+
+        [[nodiscard]] std::optional<size_t> countByKeyRange(Trace* trace = nullptr) const {
+            auto access = plans_.empty() ? std::optional{table_->tableAccess()} : clusterPrimaryAccess(limit_);
+            size_t rows = 0;
+            if (access) {
+                if (!access->empty()) { rows = table_->engine_->count(access->start, access->end); }
+            }
+            else {
+                if (!table_->distributedIndexed_ || !canCoverClusterRows()) { return std::nullopt; }
+                access = coveredQueryAccess(limit_, {}, std::nullopt, false);
+                if (!access->secondary() || !access->coversPredicate) { return std::nullopt; }
+                if (!access->empty()) {
+                    const auto count = QueryCursor::Snapshot::countWithMarker(*table_->engine_, table_->distributedIndexMarker(),
+                        table_->distributedIndexVersion, access->start, access->end);
+                    if (!count) {
+                        if (trace) { trace->coveringSnapshotFallback = true; }
+                        return std::nullopt;
+                    }
+                    rows = *count;
+                }
+                if (trace) { trace->covering = true; trace->actualSnapshot = "global"; }
+            }
+            return std::min(limit_, rows - std::min(rows, offset_));
+        }
+
         template <typename Yield>
         bool visitUnfilteredKeys(size_t limit, Yield&& yield, Trace* trace = nullptr) const {
             const auto bounds = table_->tableAccess();
@@ -1313,6 +1409,111 @@ class BasicQueryView {
         }
 
         template <typename Function, typename Project, typename Yield>
+        [[nodiscard]] std::optional<bool> visitProjectedRows(size_t limit, Project& project, Yield&& yield,
+            Trace* trace = nullptr) const {
+            if (auto covered = visitCoveredProjection<Function>(limit, project, yield, trace)) { return covered; }
+            if constexpr (query::detail::usesQueryOffsets<Entity> && std::is_aggregate_v<Entity>) {
+                using Projection = typename QueryCursor::Snapshot::OffsetProjection;
+                constexpr size_t fieldCount = boost::pfr::tuple_size_v<Entity>;
+                if constexpr (fieldCount > 1 && fieldCount <= 64) {
+                    constexpr auto member = query::detail::querySelectorMember<std::decay_t<Function>>;
+                    constexpr auto mask = []<auto Selector> {
+                        if constexpr (std::is_member_object_pointer_v<decltype(Selector)>) {
+                            return projectionMask(query::detail::QueryFields<Selector>{});
+                        }
+                        else { return projectionMask(Selector); }
+                    }.template operator()<member>();
+                    if constexpr (mask != 0 && static_cast<size_t>(std::popcount(mask)) < fieldCount) {
+                        const auto access = clusterPrimaryAccess(limit);
+                        if (!access) { return std::nullopt; }
+                        const Projection projection{binpack::detail::aggregateOffsetTableMagic, fieldCount, mask};
+                        return visitOwnerProjection(*access, limit, projection, project, yield, trace);
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        template <typename Project, typename Yield>
+        bool visitOwnerProjection(const QueryAccess& access, size_t limit,
+            typename QueryCursor::Snapshot::OffsetProjection projection, Project& project, Yield&& yield, Trace* trace = nullptr) const {
+            if (trace) { trace->actualAccess = queryAccessName(access); }
+            if (access.empty()) { return true; }
+            size_t skip = offset_;
+            const auto cap = limit + std::min(skip, query::detail::unlimitedQueryRows - limit);
+            core::BufferArena arena, scratch;
+            for (const auto& record : QueryCursor::Snapshot::scanProjected(*table_->engine_, arena,
+                access.start, access.end, cap, projection)) {
+                if (trace) {
+                    ++trace->candidates;
+                    trace->encodedBytes += record.key.size() + record.value.size();
+                }
+                if (skip) { --skip; }
+                else {
+                    {
+                        QueryRow row{table_, record, scratch, trace};
+                        if (trace) { ++trace->matches; }
+                        if (!yield(project(row))) { return false; }
+                    }
+                    scratch.reset();
+                    if (--limit == 0) { break; }
+                }
+                arena.reset();
+            }
+            return true;
+        }
+
+        template <bool Minimum, typename Function>
+        [[nodiscard]] auto queryExtremum(Function&& function) const {
+            constexpr auto member = query::detail::querySelectorMember<std::decay_t<Function>>;
+            using Projection = typename QueryCursor::Snapshot::OffsetProjection;
+            if constexpr (query::detail::usesQueryOffsets<Entity> && std::is_aggregate_v<Entity> &&
+                std::is_member_object_pointer_v<decltype(member)>) {
+                using Value = std::invoke_result_t<decltype(prepareQueryProjection(std::declval<Function>())), QueryRow&>;
+                constexpr auto mask = projectionMask(query::detail::QueryFields<member>{});
+                constexpr size_t fieldCount = boost::pfr::tuple_size_v<Entity>;
+                if constexpr (mask != 0 && fieldCount <= 64 && !sameMemberPointer<member, PrimaryKeyPtr>() &&
+                    std::is_integral_v<Value> && !std::same_as<Value, bool> &&
+                    std::same_as<Value, binpack::detail::memberOf<member>> && sizeof(Value) <= sizeof(uint64_t) &&
+                    query::detail::queryWireWidth<Value> == sizeof(Value)) {
+                    if (!offset_ && limit_ == query::detail::unlimitedQueryRows) {
+                        if (const auto access = clusterPrimaryAccess(limit_)) {
+                            std::optional<Value> result;
+                            auto project = prepareQueryProjection(std::forward<Function>(function));
+                            const Projection projection{binpack::detail::aggregateOffsetTableMagic, fieldCount, mask,
+                                Minimum ? Projection::Reduction::minimum : Projection::Reduction::maximum,
+                                sizeof(Value), std::is_signed_v<Value>};
+                            visitOwnerProjection(*access, limit_, projection, project, [&](Value value) {
+                                if (!result || (Minimum ? value < *result : value > *result)) { result = value; }
+                                return true;
+                            });
+                            return result;
+                        }
+                    }
+                }
+            }
+            if constexpr (Minimum) { return select(std::forward<Function>(function)).min(); }
+            else { return select(std::forward<Function>(function)).max(); }
+        }
+
+        [[nodiscard]] static consteval uint64_t projectionMask(auto) { return 0; }
+
+        template <auto... Members>
+        [[nodiscard]] static consteval uint64_t projectionMask(query::detail::QueryFields<Members...>) {
+            if constexpr ((std::same_as<binpack::detail::classOf<Members>, Entity> && ...)) {
+                constexpr std::array<std::optional<size_t>, sizeof...(Members)> indexes{
+                    query::detail::queryFieldIndex<Members>()...};
+                uint64_t mask = 0;
+                for (auto index : indexes) {
+                    if (!index || *index >= 64) { return 0; }
+                    mask |= uint64_t{1} << *index;
+                }
+                return mask;
+            }
+            return 0;
+        }
+
+        template <typename Function, typename Project, typename Yield>
         [[nodiscard]] std::optional<bool> visitCoveredProjection(size_t limit, Project& project, Yield&& yield,
             Trace* trace = nullptr) const {
             using Value = std::invoke_result_t<Project&, QueryRow&>;
@@ -1321,7 +1522,7 @@ class BasicQueryView {
             if constexpr (std::is_member_object_pointer_v<decltype(member)> && canCoverQueryField<Value> &&
                 query::detail::usesQueryOffsets<Entity>) {
                 if constexpr (sameMemberPointer<member, PrimaryKeyPtr>()) {
-                    if (plans_.empty() && QueryCursor::Snapshot::supported(*table_->engine_)) {
+                    if (plans_.empty() && (QueryCursor::Snapshot::supported(*table_->engine_) || canCoverClusterRows())) {
                         return visitUnfilteredKeys(limit, yield, trace);
                     }
                     return visitCoveredKeys(limit, [&](auto key, auto, const auto&) {
@@ -1332,10 +1533,32 @@ class BasicQueryView {
                     constexpr auto field = binpack::detail::memberName<member>();
                     return visitCoveredKeys(limit, [&](auto, auto indexKey, const auto& access) {
                         return yield(readCoveredField<Value>(access, indexKey, field));
-                    }, field, true, [&](QueryRow& row) { return yield(project(row)); }, trace);
+                    }, std::span{&field, 1}, true, [&](QueryRow& row) { return yield(project(row)); }, trace);
                 }
             }
+            if constexpr (query::detail::usesQueryOffsets<Entity>) {
+                return visitCoveredProduct<Value>(member, limit, project, yield, trace);
+            }
             return std::nullopt;
+        }
+
+        template <typename Value, typename Project, typename Yield>
+        [[nodiscard]] std::optional<bool> visitCoveredProduct(auto, size_t, Project&, Yield&, Trace*) const { return std::nullopt; }
+
+        template <typename Value, auto... Members, typename Project, typename Yield>
+            requires ((std::same_as<binpack::detail::classOf<Members>, Entity> &&
+                canCoverQueryField<binpack::detail::memberOf<Members>>) && ...)
+        [[nodiscard]] std::optional<bool> visitCoveredProduct(query::detail::QueryFields<Members...>, size_t limit,
+            Project& project, Yield& yield, Trace* trace) const {
+            constexpr std::array fields{(sameMemberPointer<Members, PrimaryKeyPtr>() ? std::string_view{} :
+                binpack::detail::memberName<Members>())...};
+            return visitCoveredKeys(limit, [&](auto pk, auto key, const QueryAccess& access) {
+                const auto valueOf = [&]<auto Member> {
+                    if constexpr (sameMemberPointer<Member, PrimaryKeyPtr>()) { return table_->decodePrimaryKeyBytes(pk); }
+                    else { return readCoveredField<binpack::detail::memberOf<Member>>(access, key, binpack::detail::memberName<Member>()); }
+                };
+                return yield(Value{valueOf.template operator()<Members>()...});
+            }, fields, true, [&](QueryRow& row) { return yield(project(row)); }, trace);
         }
 
         struct RawOrdering {
@@ -1353,8 +1576,8 @@ class BasicQueryView {
                 return std::invoke(selector, row.decoded());
             }
 
-            template <typename Expected, typename Function>
-            static auto key(const query::detail::AotSelector<Expected, Function>& selector, QueryRow& row) {
+            template <typename Expected, typename Function, auto Member>
+            static auto key(const query::detail::AotSelector<Expected, Function, Member>& selector, QueryRow& row) {
                 using Key = std::remove_cvref_t<std::invoke_result_t<const Function&, const Expected&>>;
                 if constexpr (std::is_same_v<Entity, Expected> && query::detail::usesQueryOffsets<Entity>) {
                     if (!row.decodedIfAvailable()) { return Key(std::invoke(selector.evaluate, row.raw())); }
@@ -1362,11 +1585,20 @@ class BasicQueryView {
                 return Key(std::invoke(selector, row.decoded()));
             }
 
+            template <typename Terms, typename Yield>
+            static std::optional<bool> visitOrdered(const BasicQueryView& input, const Terms& terms, size_t offset,
+                size_t limit, bool boundedBuffer, Yield& yield, query::detail::OrderingTrace* trace) {
+                return input.visitIndexOrder(terms, offset, limit, boundedBuffer, yield, trace);
+            }
+
             static Stored store(QueryRow& row) {
                 if (const auto* entity = row.decodedIfAvailable()) { return Stored{std::in_place_index<0>, *entity}; }
                 const auto bytes = row.encodedValue();
                 return Stored{std::in_place_index<1>, bytes.begin(), bytes.end()};
             }
+
+            static bool decoded(const QueryRow& row) { return row.decodedIfAvailable() != nullptr; }
+            static bool storedEncoded(const Stored& row) { return row.index() == 1; }
 
             static bool emit(const BasicQueryView& input, auto&& yield, Stored& value) {
                 if (auto* entity = std::get_if<0>(&value)) { return yield(std::move(*entity)); }
@@ -1386,9 +1618,151 @@ class BasicQueryView {
             });
         }
 
-        [[nodiscard]] QueryAccess coveredQueryAccess(size_t goal, std::string_view field, std::optional<uint64_t> stamp,
+        [[nodiscard]] std::vector<QueryAccess> unfilteredIndexAccesses() const {
+            std::vector<QueryAccess> accesses;
+            for (const auto& index : table_->indexes_) {
+                if (index.encodeElements) { continue; }
+                accesses.push_back({.kind = QueryAccessKind::secondary, .prefix = index.prefix,
+                    .start = {index.prefix.begin(), index.prefix.end()}, .end = nextKeyPrefix(index.prefix),
+                    .needsSort = true, .coversPredicate = true});
+            }
+            for (const auto& index : table_->prefixIndexes_) {
+                accesses.push_back({.kind = index.compositeFields.empty() ? QueryAccessKind::prefix : QueryAccessKind::composite,
+                    .prefix = index.prefix, .start = {index.prefix.begin(), index.prefix.end()}, .end = nextKeyPrefix(index.prefix),
+                    .needsSort = true, .coversPredicate = true, .compositeWidths = index.compositeWidths});
+            }
+            return accesses;
+        }
+
+        template <typename Terms, typename Yield>
+        std::optional<bool> visitIndexOrder(const Terms& terms, size_t offset, size_t limit, bool boundedBuffer, Yield& yield,
+            query::detail::OrderingTrace* trace) const {
+            using Snapshot = typename QueryCursor::Snapshot;
+            const bool local = Snapshot::supported(*table_->engine_);
+            if (!query::detail::usesQueryOffsets<Entity> || (!local && !canCoverClusterRows()) || plans_.size() > 1 ||
+                (!plans_.empty() && !plans_.front().guardsOnly)) { return std::nullopt; }
+            struct Field { std::string_view name; bool integral; bool primary; };
+            constexpr auto describe = []<typename Term>(const Term&) -> Field {
+                using Compare = typename Term::second_type;
+                constexpr auto member = query::detail::querySelectorMember<typename Term::first_type>;
+                if constexpr (std::is_member_object_pointer_v<decltype(member)>) {
+                    using Key = binpack::detail::memberOf<member>;
+                    if constexpr (canCoverQueryField<Key> && std::same_as<binpack::detail::classOf<member>, Entity> &&
+                        (std::same_as<Compare, std::less<>> || std::same_as<Compare, std::less<Key>>)) {
+                        return {binpack::detail::memberName<member>(), std::is_integral_v<Key>, sameMemberPointer<member, PrimaryKeyPtr>()};
+                    }
+                }
+                return {};
+            };
+            const auto fields = std::apply([&](const auto&... term) { return std::array{describe(term)...}; }, terms);
+            if (std::ranges::any_of(fields, [](const Field& field) { return field.name.empty(); })) { return std::nullopt; }
+            if (fields.size() == 1 && fields.front().primary && fields.front().integral) {
+                // Local scans need an explicit cut. Cluster scans merge the
+                // ordered owner cursors under the configured read policy.
+                const auto goal = query::detail::addQueryBytes(offset, limit);
+                const auto snapshot = local ? Snapshot::begin(*table_->engine_) : std::nullopt;
+                if (local ? !snapshot : !clusterPrimaryAccess(goal)) { return std::nullopt; }
+                const auto input = this->limit(goal);
+                if (trace) { trace->strategy = "primary_order"; }
+                for (auto it = Iterator{table_, input.limit_, offset_, keyBufferBudget_, plans_, predicates_, snapshot ? &*snapshot : nullptr};
+                    it != end(); ++it) {
+                    if (trace) { ++trace->rowsRead; }
+                    if (offset) { --offset; continue; }
+                    const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
+                    if (trace) { trace->decodedRows += !it.state_->row->decodedIfAvailable(); }
+                    if (!yield(it.state_->row->takeEntity())) { return false; }
+                }
+                return true;
+            }
+            if (!local) { return std::nullopt; }
+            if (limit_ != query::detail::unlimitedQueryRows || offset_) { return std::nullopt; }
+            // A full index traversal with a primary lookup per result is usually
+            // more expensive than a sequential row scan and sort.
+            if (limit == query::detail::unlimitedQueryRows && !boundedBuffer) { return std::nullopt; }
+            const auto stamp = table_->writers_->idleWriteStamp();
+            if (!stamp) { return std::nullopt; }
+            const auto compatible = [&](const QueryAccess& access) {
+                if (!access.coversPredicate) { return false; }
+                if (access.kind == QueryAccessKind::secondary || access.kind == QueryAccessKind::prefix) {
+                    return fields.size() == 1 && table_->coversQueryField(access, fields.front().name) &&
+                        (fields.front().integral || access.kind == QueryAccessKind::prefix || !access.needsSort);
+                }
+                if (access.kind != QueryAccessKind::composite) { return false; }
+                const auto index = std::ranges::find(table_->prefixIndexes_, access.prefix, &PrefixIndexDef::prefix);
+                if (index == table_->prefixIndexes_.end()) { return false; }
+                const auto fixed = std::span{index->compositeFields}.first(access.fixedOrderFields);
+                const auto ordered = std::span{index->compositeFields}.subspan(access.fixedOrderFields);
+                size_t position = 0;
+                for (const auto& field : fields) {
+                    if (std::ranges::find(fixed, field.name) != fixed.end()) { continue; }
+                    if (position == ordered.size() || ordered[position++] != field.name) { return false; }
+                }
+                // A varying trailing segment would change the order among ties.
+                return position == ordered.size();
+            };
+            QueryAccess chosen;
+            if (plans_.empty()) {
+                const auto accesses = unfilteredIndexAccesses();
+                const auto found = std::ranges::find_if(accesses, [&](const auto& access) {
+                    const auto* coverage = table_->writers_->findQueryIndex(access.prefix);
+                    return coverage && coverage->exact() && compatible(access);
+                });
+                if (found == accesses.end()) { return std::nullopt; }
+                chosen = *found;
+            }
+            else {
+                auto plan = plans_.front();
+                std::erase_if(plan.accesses, [&](const auto& access) { return !compatible(access); });
+                const std::span<const std::string_view> keyFields;
+                chosen = table_->selectQueryAccess(std::span{&plan, 1}, true, limit, nullptr, nullptr, false,
+                    &keyFields, keyBufferBudget_, false);
+                if (!compatible(chosen)) { return std::nullopt; }
+            }
+            auto snapshot = Snapshot::begin(*table_->engine_);
+            if (!snapshot || table_->writers_->idleWriteStamp() != stamp) { return std::nullopt; }
+            if (trace) { trace->strategy = "index_order"; }
+            if (chosen.empty()) { return true; }
+            std::shared_ptr<query::detail::QueryReadContext> read;
+            if (!table_->refFields_.empty() || (hasQueryRefs<Entity>() && table_->refBindingLookup_)) {
+                read = std::make_shared<query::detail::QueryReadContext>(*table_->engine_);
+                read->use(*snapshot);
+            }
+            core::BufferArena arena, scratch;
+            std::vector<uint8_t> pk(table_->pkPrefix_.begin(), table_->pkPrefix_.end()), bytes;
+            for (const auto& entry : snapshot->scan(arena, chosen.start, chosen.end)) {
+                if (trace) { ++trace->rowsRead; }
+                if (offset) { --offset; }
+                else {
+                    const auto start = QueryCursor::indexPrimaryOffset(chosen, entry.key);
+                    if (!start || start >= entry.key.size()) { throw std::runtime_error("AkkaraDB query: invalid ordered index key"); }
+                    pk.resize(table_->pkPrefix_.size());
+                    pk.insert(pk.end(), entry.key.begin() + start, entry.key.end());
+                    if (!snapshot->getInto(pk, bytes)) { throw std::runtime_error("AkkaraDB query: ordered index row missing"); }
+                    {
+                        const query::detail::QueryReadContext::Scope scope{read};
+                        QueryRow row{table_, {pk, bytes}, scratch};
+                        if (trace) { ++trace->decodedRows; }
+                        if (!yield(row.takeEntity())) { return false; }
+                    }
+                    scratch.reset();
+                    if (--limit == 0) { break; }
+                }
+                arena.reset();
+            }
+            return true;
+        }
+
+        [[nodiscard]] QueryAccess coveredQueryAccess(size_t goal, std::span<const std::string_view> field, std::optional<uint64_t> stamp,
             bool ordered = true) const {
-            return table_->selectQueryAccess(plans_, stamp.has_value(), goal, nullptr, nullptr, false,
+            if (plans_.empty() && stamp && !field.empty()) {
+                for (const auto& access : unfilteredIndexAccesses()) {
+                    const auto* coverage = table_->writers_->findQueryIndex(access.prefix);
+                    if (coverage && coverage->exact() && std::ranges::all_of(field, [&](auto name) {
+                        return table_->coversQueryField(access, name);
+                    })) { return access; }
+                }
+            }
+            return table_->selectQueryAccess(plans_, stamp.has_value(), goal, nullptr, nullptr, table_->distributedIndexed_,
                 &field, keyBufferBudget_, ordered);
         }
 
@@ -1396,7 +1770,9 @@ class BasicQueryView {
         [[nodiscard]] Value readCoveredField(const QueryAccess& access, std::span<const uint8_t> key,
             std::string_view field) const {
             if (access.kind == QueryAccessKind::secondary) {
-                const auto encoded = key.subspan(12, access.pkOffset - 12);
+                const auto start = access.prefix.size() + 4 +
+                    (table_->distributedIndexed_ ? engine::cluster::detail::colocatedIndexTag.size() : 0);
+                const auto encoded = key.subspan(start, QueryCursor::indexPrimaryOffset(access, key) - start);
                 if constexpr (std::is_integral_v<Value> && !std::same_as<Value, bool>) { return decodeSortableIntegral<Value>(encoded); }
                 else { return binpack::BinPack::decode<Value>(encoded); }
             }
@@ -1405,11 +1781,11 @@ class BasicQueryView {
                 const auto index = std::ranges::find(table_->prefixIndexes_, access.prefix, &PrefixIndexDef::prefix);
                 const auto segment = std::ranges::find(index->compositeFields, field);
                 for (const auto width : std::span{index->compositeWidths}.first(segment - index->compositeFields.begin())) {
-                    start = width ? start + width : QueryCursor::skipIndexString(key, start).value();
+                    start = width ? start + width : skipIndexString(key, start).value();
                 }
             }
             if constexpr (std::same_as<Value, std::string>) {
-                const auto stop = QueryCursor::skipIndexString(key, start).value() - 2;
+                const auto stop = skipIndexString(key, start).value() - 2;
                 std::string value;
                 for (size_t i = start; i < stop; ++i) {
                     value.push_back(static_cast<char>(key[i]));
@@ -1424,16 +1800,20 @@ class BasicQueryView {
         // An empty optional requests the ordinary row path. A bool reports
         // whether the covered stream finished or its consumer stopped early.
         template <typename Yield, typename Fallback = std::nullptr_t>
-        [[nodiscard]] std::optional<bool> visitCoveredKeys(size_t limit, Yield&& yield, std::string_view field = {},
+        [[nodiscard]] std::optional<bool> visitCoveredKeys(size_t limit, Yield&& yield, std::span<const std::string_view> field = {},
             bool ordered = true, Fallback&& fallback = nullptr, Trace* trace = nullptr) const {
             using Snapshot = typename QueryCursor::Snapshot;
-            if (plans_.size() != 1 || !Snapshot::supported(*table_->engine_)) { return std::nullopt; }
-            const auto stamp = table_->writers_->idleWriteStamp();
+            const bool local = Snapshot::supported(*table_->engine_);
+            if (!local && !canCoverClusterRows()) { return std::nullopt; }
+            const auto stamp = local ? table_->writers_->idleWriteStamp() : std::nullopt;
             const auto goal = limit + std::min(offset_, query::detail::unlimitedQueryRows - limit);
             const auto access = coveredQueryAccess(goal, field, stamp, ordered);
             if (!access.coversPredicate) { return std::nullopt; }
             if (trace) { trace->actualAccess = queryAccessName(access); trace->covering = true; }
             if (access.empty()) { return true; }
+            if (table_->distributedIndexed_ && access.secondary()) {
+                return visitDistributedCoveringKeys(access, limit, yield, trace);
+            }
 
             core::BufferArena arena;
             const auto offset = [&](std::span<const uint8_t> key) {
@@ -1510,6 +1890,47 @@ class BasicQueryView {
             for (const auto& key : keys) {
                 if (!emit(key)) { return false; }
                 if (!limit) { break; }
+            }
+            return true;
+        }
+
+        template <typename Yield>
+        [[nodiscard]] std::optional<bool> visitDistributedCoveringKeys(const QueryAccess& access, size_t limit,
+            Yield& yield, Trace* trace) const {
+            core::BufferArena arena;
+            std::shared_ptr<query::detail::QueryReadContext> read;
+            typename QueryCursor::Scan rows;
+            decltype(rows.begin()) cursor;
+            try {
+                read = table_->openDistributedIndexRead();
+                if (read) {
+                    rows = read->scan(arena, access.start, access.end);
+                    cursor = rows.begin();
+                }
+            }
+            catch (const engine::TransactionConflict&) { read.reset(); }
+            if (!read) {
+                if (trace) { trace->coveringSnapshotFallback = true; }
+                return std::nullopt;
+            }
+            if (trace) { trace->actualSnapshot = "distributed_transaction"; ++trace->indexScans; }
+            auto skip = offset_;
+            for (; cursor != rows.end(); ++cursor) {
+                const auto& row = *cursor;
+                const auto key = table_->indexPrimarySuffix(row.key, access.pkOffset);
+                if (key.empty()) { throw std::runtime_error("PackedTable: invalid distributed index posting"); }
+                if (trace) {
+                    trace->readIndexKey(row.key);
+                    ++trace->candidates;
+                    trace->encodedBytes += row.key.size();
+                }
+                if (skip) { --skip; }
+                else {
+                    if (trace) { ++trace->matches; }
+                    if (!yield(key, row.key, access)) { return false; }
+                    if (--limit == 0) { break; }
+                }
+                arena.reset();
             }
             return true;
         }

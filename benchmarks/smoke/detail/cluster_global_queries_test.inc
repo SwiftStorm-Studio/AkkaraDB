@@ -13,6 +13,9 @@ struct GlobalQueryInterception {
     std::map<uint64_t, ClusterEngineCallbacks> callbacks;
     std::atomic<unsigned> captures{0};
     std::atomic<bool> failTransactionRelease{false};
+    std::atomic<unsigned> rejectedProjections{0};
+    std::atomic<unsigned> partialExtrema{0};
+    std::atomic<bool> useLegacyQueryOwner{false};
 };
 std::shared_ptr<GlobalQueryInterception> globalQueryInterception;
 struct GlobalQueryFactoryScope {
@@ -36,6 +39,18 @@ struct GlobalQueryFactoryScope {
                         // Wire actions SNAPSHOT_SCAN/COUNT and VALIDATE. Injection
                         // runs only after the coordinator has captured all sources.
                         const auto action = request.entries[0].value[0];
+                        const auto& payload = request.entries[0].value;
+                        constexpr std::array<uint8_t, 4> offsetMagic{'A', 'K', 'O', '1'};
+                        const auto hasProjection = [&](size_t extensionSize) {
+                            return action == 8 && payload.size() >= extensionSize &&
+                                std::ranges::equal(std::span{payload}.subspan(payload.size() - extensionSize, 4), offsetMagic);
+                        };
+                        const bool extremum = hasProjection(20);
+                        if (extremum) { hook->partialExtrema.fetch_add(1); }
+                        if (hook->useLegacyQueryOwner.load() && (hasProjection(16) || extremum)) {
+                            hook->rejectedProjections.fetch_add(1);
+                            throw std::invalid_argument("Cluster query: trailing query payload");
+                        }
                         if (action == 8 || action == 9) { hook->captures.fetch_add(1); }
                         if (action == 10) {
                             std::lock_guard lock{hook->mutex};
@@ -454,6 +469,69 @@ void testPairedGlobalQueryRetry() {
     }
 }
 
+void testDistributedProjection() {
+    using namespace akkaradb;
+    GlobalQueryFactoryScope factory;
+    ClusterTransactionFixture fixture{makeTempDir("distributed-projection"), true, false, 300000, false, 0,
+        [](size_t, engine::AkkEngineOptions& options) {
+            options.cluster.runtime.queryConsistencyMode = QueryConsistencyMode::GLOBAL_SNAPSHOT;
+            options.cluster.runtime.queryResultMode = QueryResultMode::STREAMING;
+        }};
+    auto ready = fixture.begin();
+    ready.rollback();
+    auto coordinator = AkkaraDB::fromEngine(std::move(fixture.engines[0]));
+    auto other = AkkaraDB::fromEngine(std::move(fixture.engines[1]));
+    {
+        std::fprintf(stderr, "[global queries] field projection and integer extrema\n");
+        struct ProjectionRow { uint64_t id; int64_t score; std::string label; };
+        auto table = coordinator->table<&ProjectionRow::id>("projection_rows");
+        auto writer = other->table<&ProjectionRow::id>("projection_rows");
+        const std::string payload(16 * 1024, 'x');
+        table.put({1, 7, payload});
+        writer.put({2, -8, payload});
+        writer.put({3, 9, payload});
+
+        const auto decoded = [](const ProjectionRow& row) { return row.score; };
+        const auto score = query::detail::makeAotSelector<ProjectionRow, &ProjectionRow::score>([](const auto& row) {
+            return query::detail::makeAotField<1>(row, [](const ProjectionRow& value) -> const int64_t& { return value.score; }).get();
+        });
+        const auto product = query::detail::makeAotSelector<ProjectionRow,
+            query::detail::QueryFields<&ProjectionRow::score, &ProjectionRow::id>{}>(
+            [](const auto& row) {
+                const auto score = query::detail::makeAotField<1>(row, [](const ProjectionRow& value) -> const int64_t& { return value.score; });
+                const auto id = query::detail::makeAotField<0>(row, [](const ProjectionRow& value) -> const uint64_t& { return value.id; });
+                return std::pair{score.get(), id.get()};
+            });
+        const auto all = table.query();
+        AKK_CLUSTER_CHECK(all.select(score).toVector() == all.select(decoded).toVector());
+        AKK_CLUSTER_CHECK((all.offset(1).limit(1).select(product).toVector() ==
+            std::vector<std::pair<int64_t, uint64_t>>{{-8, 2}}));
+        const auto selectBytes = [](const std::string& explain) {
+            constexpr std::string_view marker{"candidate_encoded_bytes="};
+            const auto start = explain.find(marker);
+            AKK_CLUSTER_CHECK(start != std::string::npos);
+            return std::stoull(explain.substr(start + marker.size()));
+        };
+        const auto projectedBytes = selectBytes(all.explainAnalyzeSelect(score));
+        const auto fullBytes = selectBytes(all.explainAnalyzeSelect(decoded));
+        AKK_CLUSTER_CHECK(projectedBytes > 0 && projectedBytes < fullBytes / 10);
+
+        const auto residual = all.where([](const ProjectionRow& row) { return row.id > 1 && row.label.size() == 16 * 1024; }).limit(1);
+        AKK_CLUSTER_CHECK(residual.select(score).first() == -8);
+        AKK_CLUSTER_CHECK(all.min(score) == -8 && all.max(score) == 9);
+        AKK_CLUSTER_CHECK(factory.hook->partialExtrema.load() > 0);
+        AKK_CLUSTER_CHECK(all.limit(1).min(score) == 7 && all.offset(2).min(score) == 9);
+        AKK_CLUSTER_CHECK(!coordinator->table<&ProjectionRow::id>("projection_empty").query().min(score));
+
+        std::fprintf(stderr, "[global queries] fallback for a legacy owner\n");
+        factory.hook->useLegacyQueryOwner.store(true);
+        AKK_CLUSTER_CHECK(all.select(score).toVector() == all.select(decoded).toVector());
+        AKK_CLUSTER_CHECK(all.min(score) == -8 && all.max(score) == 9);
+        AKK_CLUSTER_CHECK(factory.hook->rejectedProjections.load() > 0);
+        factory.hook->useLegacyQueryOwner.store(false);
+    }
+}
+
 void testDistributedSecondaryIndex() {
     using namespace akkaradb;
     struct Row { uint64_t id; unsigned bucket; std::string label; };
@@ -482,11 +560,70 @@ void testDistributedSecondaryIndex() {
                     return decoded.bucket;
                 }).get() == 7U;
             }
-        }, false);
+        }, true);
         const auto selected = table.query(filter);
         AKK_CLUSTER_CHECK(selected.explainAnalyze().find("actual_access=secondary_index") != std::string::npos);
         AKK_CLUSTER_CHECK((selected.primaryKeys().toVector() == std::vector<uint64_t>{1, 2}));
         AKK_CLUSTER_CHECK((selected.offset(1).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{2}));
+        const auto postingCount = selected.explainAnalyze(query::ExplainTerminal::count);
+        AKK_CLUSTER_CHECK(postingCount.find("actual_access=engine_count") != std::string::npos);
+        AKK_CLUSTER_CHECK(postingCount.find("actual_snapshot=global") != std::string::npos);
+        AKK_CLUSTER_CHECK(postingCount.find("actual_covering=yes") != std::string::npos);
+        AKK_CLUSTER_CHECK(postingCount.find("primary_row_lookups=0\n") != std::string::npos);
+        const auto selectBucket = query::detail::makeAotSelector<Row, &Row::bucket>([](const auto& row) {
+            return query::detail::makeAotField<1>(row, [](const Row& value) -> const unsigned& { return value.bucket; }).get();
+        });
+        AKK_CLUSTER_CHECK((selected.select(selectBucket).toVector() == std::vector<unsigned>{7, 7}));
+
+        const auto primary = table.query(query::detail::makeIndexedAotPredicate<Row>([](const auto& row) {
+            if constexpr (query::detail::isIndexProbe<decltype(row)>) {
+                return std::tuple{query::detail::makeIndexBound<&Row::id>(query::detail::IndexOp::greaterEqual, uint64_t{2}),
+                    query::detail::makeIndexBound<&Row::id>(query::detail::IndexOp::lessEqual, uint64_t{3})};
+            }
+            else {
+                const auto id = query::detail::makeAotField<0>(row, [](const Row& value) -> const uint64_t& { return value.id; });
+                return id.get() >= 2 && id.get() <= 3;
+            }
+        }, true));
+        const auto primaryCount = primary.explainAnalyze(query::ExplainTerminal::count);
+        AKK_CLUSTER_CHECK(primaryCount.find("actual_access=engine_count") != std::string::npos);
+        AKK_CLUSTER_CHECK(primary.count() == 2 && primary.offset(1).limit(1).count() == 1 && !primary.offset(2).any());
+        AKK_CLUSTER_CHECK((primary.select(selectBucket).toVector() == std::vector<unsigned>{7, 8}));
+        AKK_CLUSTER_CHECK(primary.min(selectBucket) == 7 && primary.max(selectBucket) == 8);
+        AKK_CLUSTER_CHECK((primary.erase().primaryKeys().toVector() == std::vector<uint64_t>{2, 3}));
+        const auto selectId = query::detail::makeAotSelector<Row, &Row::id>([](const auto& row) {
+            return query::detail::makeAotField<0>(row, [](const Row& value) -> const uint64_t& { return value.id; }).get();
+        });
+        AKK_CLUSTER_CHECK((primary.select(selectId).toVector() == std::vector<uint64_t>{2, 3}));
+        const auto top = primary.topK(1, selectId);
+        AKK_CLUSTER_CHECK(top.first()->id == 2 && top.explainAnalyze().find("ordering=primary_order") != std::string::npos);
+
+        writer.put({5, 6, "blue"});
+        const auto range = table.query(query::detail::makeIndexedAotPredicate<Row>([](const auto& row) {
+            if constexpr (query::detail::isIndexProbe<decltype(row)>) {
+                return std::tuple{query::detail::makeIndexBound<&Row::bucket>(query::detail::IndexOp::greaterEqual, 6U),
+                    query::detail::makeIndexBound<&Row::bucket>(query::detail::IndexOp::less, 9U)};
+            }
+            else {
+                const auto bucket = query::detail::makeAotField<1>(row, [](const Row& value) -> const unsigned& { return value.bucket; });
+                return bucket.get() >= 6U && bucket.get() < 9U;
+            }
+        }, true));
+        AKK_CLUSTER_CHECK(range.explainAnalyze().find("actual_access=secondary_index") != std::string::npos);
+        AKK_CLUSTER_CHECK((range.primaryKeys().toVector() == std::vector<uint64_t>{1, 2, 3, 5}));
+        AKK_CLUSTER_CHECK((range.offset(2).limit(1).primaryKeys().toVector() == std::vector<uint64_t>{3}));
+        AKK_CLUSTER_CHECK(range.offset(2).limit(1).count() == 1 && !range.offset(4).any());
+        AKK_CLUSTER_CHECK(range.explainAnalyze(query::ExplainTerminal::count).find("actual_access=engine_count") != std::string::npos);
+        const std::string missingMarkerName = "unpublished-count-marker";
+        const auto missingMarker = bytesOf(missingMarkerName);
+        std::vector<uint8_t> markerEnd{missingMarker.begin(), missingMarker.end()};
+        markerEnd.push_back(0);
+        AKK_CLUSTER_CHECK(!engine::detail::QueryIndexReader::countWithMarker(coordinator->engine(), missingMarker,
+            bytesOf("expected"), missingMarker, markerEnd));
+        const auto budget = range.keyBufferBudget(0);
+        AKK_CLUSTER_CHECK(budget.explainAnalyze().find("fallback=key_buffer_budget") != std::string::npos);
+        AKK_CLUSTER_CHECK((budget.primaryKeys().toVector() == std::vector<uint64_t>{1, 2, 3, 5}));
+        writer.remove(5);
         uint64_t firstError = 0;
         try {
             (void)selected.where([](const Row& row) -> bool { throw row.id; }).count();
