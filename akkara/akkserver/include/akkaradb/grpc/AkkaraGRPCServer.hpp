@@ -26,6 +26,7 @@
 #include <string>
 
 namespace akkaradb::grpcapi {
+    /** Bind address, TLS identity, runtime resources, and request limits for a standalone gRPC server. */
     struct AKKARADB_GRPC_API AkkaraGRPCServerOptions {
         std::string bindHost = "127.0.0.1";
         uint16_t port = 7072;
@@ -46,6 +47,7 @@ namespace akkaradb::grpcapi {
         uint32_t maxHistoryEntries = 4096;
     };
 
+    /** Observed listener configuration, request counters, and active work. */
     struct AKKARADB_GRPC_API AkkaraGRPCServerStats {
         bool running = false;
         bool tlsEnabled = false;
@@ -67,8 +69,13 @@ namespace akkaradb::grpcapi {
         uint32_t maxHistoryEntries = 0;
     };
 
+    /**
+     * Standalone gRPC listener backed by a borrowed engine.
+     * Keep the engine alive until the server is closed.
+     */
     class AKKARADB_GRPC_API AkkaraGRPCServer {
         public:
+            /** Construct a listener for an existing engine. */
             [[nodiscard]] static std::unique_ptr<AkkaraGRPCServer> create(engine::AkkEngine& engine, AkkaraGRPCServerOptions options = {});
 
             ~AkkaraGRPCServer();
@@ -76,8 +83,11 @@ namespace akkaradb::grpcapi {
             AkkaraGRPCServer(const AkkaraGRPCServer&) = delete;
             AkkaraGRPCServer& operator=(const AkkaraGRPCServer&) = delete;
 
+            /** Start accepting gRPC requests at the configured address. */
             void start();
+            /** Stop serving requests and shut down the listener. */
             void close();
+            /** Sample the server's configuration, status, and counters. */
             [[nodiscard]] AkkaraGRPCServerStats stats() const noexcept;
 
         private:

@@ -145,33 +145,42 @@ template <QueryJoinKind Kind, auto RightKey, typename Predicate>
 }
 
 public:
+/**
+ * Return a lazy inner join that emits pairs accepted by the predicate.
+ * Both tables must use the same engine. Keep both table handles alive until consumption finishes.
+ */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto join(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     return makeScanJoin<QueryJoinKind::inner>(right, std::forward<Predicate>(predicate));
 }
 
+/** Return matching pairs and each unmatched left row with an empty right optional. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto leftJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     return makeScanJoin<QueryJoinKind::leftOuter>(right, std::forward<Predicate>(predicate));
 }
 
+/** Return matching pairs and each unmatched right row with an empty left optional. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto rightJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
     size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
     return makeScanJoin<QueryJoinKind::rightOuter>(right, std::forward<Predicate>(predicate), unmatchedKeyBudget);
 }
 
+/** Return matching pairs and unmatched rows from both inputs with an empty optional on the opposite side. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto fullJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
     size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
     return makeScanJoin<QueryJoinKind::fullOuter>(right, std::forward<Predicate>(predicate), unmatchedKeyBudget);
 }
 
+/** Emit each left row for which at least one right row satisfies the predicate. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto semiJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     return makeScanJoin<QueryJoinKind::semi>(right, std::forward<Predicate>(predicate));
 }
 
+/** Emit each left row for which no right row satisfies the predicate. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto antiJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     return makeScanJoin<QueryJoinKind::anti>(right, std::forward<Predicate>(predicate));
@@ -203,6 +212,7 @@ template <auto Field, size_t RawIndex>
     else { return row.decoded().*Field; }
 }
 
+/** Join on member equality and apply the residual predicate, using the right secondary index when eligible. */
 template <auto LeftField, auto RightField, size_t RawIndex, auto RightKey, typename Predicate>
 [[nodiscard]] auto joinOnSecondary(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     const auto fieldName = binpack::detail::memberName<RightField>();
@@ -289,6 +299,7 @@ template <typename Key, auto RightKey>
 
 public:
 // The rewriter supplies RawIndex after resolving LeftField in the entity layout.
+/** Join on equality of the selected members and apply the residual predicate. */
 template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unlimitedQueryRows, auto RightKey, typename Predicate>
 [[nodiscard]] auto joinOn(const PackedTable<RightKey>& right, Predicate&& predicate) const {
     using LeftValue = binpack::detail::memberOf<LeftField>;
@@ -315,11 +326,13 @@ template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unli
     else { return join(right, std::move(matches)); }
 }
 
+/** Join on equality of the selected members. */
 template <auto LeftField, auto RightField, auto RightKey>
 [[nodiscard]] auto joinOn(const PackedTable<RightKey>& right) const {
     return joinOn<LeftField, RightField>(right, [](const Entity&, const typename PackedTable<RightKey>::Entity&) { return true; });
 }
 
+/** Join on member equality with a residual predicate and optional buffered execution. */
 template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unlimitedQueryRows, auto RightKey, typename Predicate>
 [[nodiscard]] auto joinOn(const PackedTable<RightKey>& right, query::JoinOptions options, Predicate&& predicate) const {
     using LeftValue = binpack::detail::memberOf<LeftField>;
@@ -341,6 +354,7 @@ template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unli
     }
 }
 
+/** Join on member equality using the requested algorithm where possible. */
 template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unlimitedQueryRows, auto RightKey>
 [[nodiscard]] auto joinOn(const PackedTable<RightKey>& right, query::JoinOptions options) const {
     return joinOn<LeftField, RightField, RawIndex>(right, options,

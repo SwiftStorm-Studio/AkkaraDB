@@ -10,6 +10,10 @@
 // akkaradb/include/akkaradb/detail/PTFind.hpp
 #pragma once
 
+/**
+ * Return the first matching entity for an exact secondary field value, if present.
+ * @throws std::runtime_error If the secondary index is unregistered on this handle.
+ */
 template <auto FieldPtr>
 [[nodiscard]] std::optional<Entity> findBy(const binpack::detail::memberOf<FieldPtr>& value) const {
     static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
@@ -49,6 +53,7 @@ template <auto FieldPtr>
     return std::nullopt;
 }
 
+/** Count rows in this table under the engine's configured read consistency. */
 [[nodiscard]] size_t count() const {
     resetTempBuffers();
     makePrefixStartEnd(pkPrefix_, scanStartBuffer_, scanEndBuffer_);

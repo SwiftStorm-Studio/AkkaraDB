@@ -160,9 +160,11 @@ namespace akkaradb::query::detail {
     }
 
     // A sink returns false to stop its upstream immediately.
+    /** Fluent operations shared by lazy query, join, and ordered result streams. */
     template <typename Derived, typename Value>
     class QueryPipelineOperations {
         public:
+            /** Project values in stream order into an owning result type. */
             template <typename Function>
             [[nodiscard]] auto select(Function&& function) const {
                 using F = std::decay_t<Function>;
@@ -175,6 +177,7 @@ namespace akkaradb::query::detail {
                 });
             }
 
+            /** Keep values that satisfy the predicate. */
             template <typename Function>
             [[nodiscard]] auto where(Function&& function) const {
                 auto filter = std::make_shared<const std::decay_t<Function>>(std::forward<Function>(function));
@@ -185,6 +188,7 @@ namespace akkaradb::query::detail {
                 });
             }
 
+            /** Take at most the requested number of values from the current stream. */
             [[nodiscard]] auto limit(size_t count) const {
                 return makeQueryPipeline<Value>([input = self(), count](auto&& yield, size_t goal = unlimitedQueryRows) {
                     if (count == 0) { return true; }
@@ -198,6 +202,7 @@ namespace akkaradb::query::detail {
                 });
             }
 
+            /** Skip values from the current stream before yielding the rest. */
             [[nodiscard]] auto offset(size_t count) const {
                 return makeQueryPipeline<Value>([input = self(), count](auto&& yield) {
                     auto left = count;
@@ -208,6 +213,7 @@ namespace akkaradb::query::detail {
                 });
             }
 
+            /** Evaluate the stream and collect its owning values in order. */
             [[nodiscard]] std::vector<Value> toVector() const {
                 static_assert(ownsQueryValue<Value>, "Buffered query results must own their values");
                 std::vector<Value> result;
@@ -215,14 +221,17 @@ namespace akkaradb::query::detail {
                 return result;
             }
 
+            /** Evaluate the stream and count its output values. */
             [[nodiscard]] size_t count() const {
                 size_t count = 0;
                 self().visitWhile([&](const Value&) { ++count; return true; });
                 return count;
             }
 
+            /** Test whether the stream yields a value and stop at the first one. */
             [[nodiscard]] bool any() const { return !visitQueryRows(self(), [](const Value&) { return false; }, 1); }
 
+            /** Return the first value, or an empty optional for an empty stream. */
             [[nodiscard]] std::optional<Value> first() const {
                 static_assert(ownsQueryValue<Value>, "Query results must own their values");
                 std::optional<Value> result;
@@ -230,6 +239,7 @@ namespace akkaradb::query::detail {
                 return result;
             }
 
+            /** Fold values with the reducer in stream order, starting from the supplied state. */
             template <typename State, typename Reducer>
             [[nodiscard]] State reduce(State state, Reducer&& reducer) const {
                 static_assert(ownsQueryValue<State>, "Query aggregation state must own its values");
@@ -240,6 +250,10 @@ namespace akkaradb::query::detail {
                 return state;
             }
 
+            /**
+             * Sum arithmetic values from zero.
+             * @throws std::overflow_error On integral overflow.
+             */
             [[nodiscard]] Value sum() const requires (std::is_arithmetic_v<Value> && !std::is_same_v<Value, bool>) {
                 return reduce(Value{}, [](Value total, Value value) {
                     if constexpr (std::is_integral_v<Value> && std::is_signed_v<Value>) {
@@ -257,6 +271,7 @@ namespace akkaradb::query::detail {
                 });
             }
 
+            /** Return the arithmetic mean, or an empty optional for an empty stream. */
             [[nodiscard]] std::optional<long double> average() const requires std::is_arithmetic_v<Value> {
                 size_t count = 0;
                 long double total = 0;
@@ -265,16 +280,19 @@ namespace akkaradb::query::detail {
                 return total / static_cast<long double>(count);
             }
 
+            /** Return the least value under the comparison, or an empty optional. */
             template <typename Compare = std::less<>>
             [[nodiscard]] std::optional<Value> min(Compare compare = {}) const {
                 return extremum([&](const auto& candidate, const auto& current) { return std::invoke(compare, candidate, current); });
             }
 
+            /** Return the greatest value under the comparison, or an empty optional. */
             template <typename Compare = std::less<>>
             [[nodiscard]] std::optional<Value> max(Compare compare = {}) const {
                 return extremum([&](const auto& candidate, const auto& current) { return std::invoke(compare, current, candidate); });
             }
 
+            /** Keep the first value for each equivalent key within the key and byte budgets. */
             template <typename Key = std::identity, typename Compare = std::less<>>
             [[nodiscard]] auto distinct(Key key = {}, Compare compare = {}, size_t maxKeys = unlimitedQueryRows,
                 size_t maxBytes = unlimitedQueryRows) const {
@@ -288,6 +306,7 @@ namespace akkaradb::query::detail {
                 }, std::move(compare), maxKeys, maxBytes);
             }
 
+            /** Accumulate independently for each key within the group and byte budgets. */
             template <typename Key, typename State, typename Reducer, typename Compare = std::less<>>
             [[nodiscard]] auto groupReduce(Key key, State initial, Reducer reducer,
                 Compare compare = {}, size_t maxGroups = unlimitedQueryRows, size_t maxBytes = unlimitedQueryRows) const {
@@ -299,6 +318,7 @@ namespace akkaradb::query::detail {
                 }, std::move(initial), std::move(reducer), std::move(compare), maxGroups, maxBytes);
             }
 
+            /** Collect values into owning groups within the row, group, and byte budgets. */
             template <typename Key, typename Compare = std::less<>>
             [[nodiscard]] auto groupBy(Key key, Compare compare = {},
                 size_t maxRows = unlimitedQueryRows, size_t maxGroups = unlimitedQueryRows, size_t maxBytes = unlimitedQueryRows) const {
@@ -316,12 +336,14 @@ namespace akkaradb::query::detail {
                     });
             }
 
+            /** Order values by a projected key with stable ties. */
             template <typename Key, typename Compare = std::less<>>
             [[nodiscard]] auto orderBy(Key key, Compare compare = {}) const {
                 auto terms = std::make_tuple(std::pair{std::move(key), std::move(compare)});
                 return OrderedQuery<Derived, Value, decltype(terms)>{self(), std::move(terms)};
             }
 
+            /** Take the first K values under the specified ordering. */
             template <typename Key, typename Compare = std::less<>>
             [[nodiscard]] auto topK(size_t count, Key key, Compare compare = {}) const {
                 return orderBy(std::move(key), std::move(compare)).limit(count);
@@ -342,11 +364,18 @@ namespace akkaradb::query::detail {
             }
     };
 
+    /** Lazy stream returned by projections, filters, and grouping operations. */
     template <typename Value, typename Visit>
     class QueryPipeline : public QueryPipelineOperations<QueryPipeline<Value, Visit>, Value> {
         public:
             explicit QueryPipeline(Visit visit) : visit_{std::move(visit)} {}
 
+            /**
+             * Visit values until exhausted or until the visitor returns false.
+             * @param yield Visitor that returns false to stop consumption.
+             * @param goal Downstream row demand used by producers that can apply an early cap.
+             * @return True if the stream ran to completion, false if the visitor stopped it.
+             */
             template <typename Yield>
             bool visitWhile(Yield&& yield, size_t goal = unlimitedQueryRows) const {
                 if constexpr (requires { visit_(std::forward<Yield>(yield), goal); }) {
@@ -359,6 +388,7 @@ namespace akkaradb::query::detail {
             Visit visit_;
     };
 
+    /** Lazy joined result stream. Chained filters and slices run in the order they are applied. */
     template <typename Value, typename Visit>
     class JoinQuery : public QueryPipelineOperations<JoinQuery<Value, Visit>, Value> {
         using Operations = QueryPipelineOperations<JoinQuery<Value, Visit>, Value>;
@@ -377,8 +407,10 @@ namespace akkaradb::query::detail {
                 return !stopped;
             }
 
+            /** Limit the number of joined results after earlier stages. */
             [[nodiscard]] JoinQuery limit(size_t count) const { return JoinQuery{visit_, std::min(limit_, count)}; }
 
+            /** Filter the results produced by the earlier join stages. */
             template <typename Function>
             [[nodiscard]] auto where(Function&& function) const {
                 auto test = std::make_shared<const std::decay_t<Function>>(std::forward<Function>(function));
@@ -390,6 +422,7 @@ namespace akkaradb::query::detail {
                 return JoinQuery<Value, decltype(visit)>{std::move(visit)};
             }
 
+            /** Project joined values into an owning result type. */
             template <typename Function>
             [[nodiscard]] auto select(Function&& function) const {
                 return Operations::select([project = std::forward<Function>(function)](const Value& row) -> decltype(auto) {
@@ -402,6 +435,7 @@ namespace akkaradb::query::detail {
             size_t limit_;
     };
 
+    /** Deferred stable ordering with optional offset, limit, and buffer budgets. */
     template <typename Source, typename Value, typename Terms, typename RowAccess>
     class OrderedQuery : public QueryPipelineOperations<OrderedQuery<Source, Value, Terms, RowAccess>, Value> {
         struct DecodedRows {
@@ -420,16 +454,19 @@ namespace akkaradb::query::detail {
                 : source_{std::move(source)}, terms_{std::move(terms)}, offset_{offset}, limit_{limit}, budget_{budget},
                   byteBudget_{byteBudget} {}
 
+            /** Add a sort key used only when all previous keys compare equivalent. */
             template <typename Key, typename Compare = std::less<>>
             [[nodiscard]] auto thenBy(Key key, Compare compare = {}) const {
                 auto terms = std::tuple_cat(terms_, std::make_tuple(std::pair{std::move(key), std::move(compare)}));
                 return OrderedQuery<Source, Value, decltype(terms), RowAccess>{source_, std::move(terms), offset_, limit_, budget_, byteBudget_};
             }
 
+            /** Limit the output after ordering. */
             [[nodiscard]] OrderedQuery limit(size_t count) const {
                 return {source_, terms_, offset_, std::min(limit_, count), budget_, byteBudget_};
             }
 
+            /** Skip the requested number of ordered values. */
             [[nodiscard]] OrderedQuery offset(size_t count) const {
                 auto out = *this;
                 const auto skip = std::min(count, limit_);
@@ -438,14 +475,17 @@ namespace akkaradb::query::detail {
                 return out;
             }
 
+            /** Cap the number of buffered rows for plans that retain rows during ordering. */
             [[nodiscard]] OrderedQuery rowBufferBudget(size_t rows) const {
                 return {source_, terms_, offset_, limit_, rows, byteBudget_};
             }
 
+            /** Cap estimated retained bytes when the selected ordering path buffers rows. */
             [[nodiscard]] OrderedQuery byteBufferBudget(size_t bytes) const {
                 return {source_, terms_, offset_, limit_, budget_, bytes};
             }
 
+            /** Execute the ordering and report its strategy and measured buffering. */
             [[nodiscard]] std::string explainAnalyze() const {
                 OrderingTrace trace;
                 size_t matches = 0;

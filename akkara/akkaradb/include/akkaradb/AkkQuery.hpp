@@ -305,6 +305,10 @@ namespace akkaradb::query::detail {
         size_t fieldCacheArenaBytes = 0;
     };
 
+    /**
+     * Borrowed BinPack row with offset-based field access and per-row decoding cache.
+     * The encoded bytes and any supplied cache arena must outlive the record.
+     */
     template <typename Entity>
     class RawRecord {
         public:
@@ -555,6 +559,7 @@ namespace akkaradb::query::detail {
     inline constexpr bool querySkippableProductComponent = std::same_as<T, std::string> ||
         (queryWireWidth<T> != 0 && binpack::detail::supportsPartialFixedDecode<T>);
 
+    /** Field proxy used by rewritten query expressions to decode only the values they access. */
     template <size_t Index, typename Entity>
     struct LazyField {
         explicit LazyField(const RawRecord<Entity>& row) : row{row} {}
@@ -859,6 +864,7 @@ namespace akkaradb::query::detail {
         return IndexUnion<Bounds...>{std::tuple{std::move(bounds)...}};
     }
 
+    /** Rewritten predicate and its optional index bounds. Bounds can narrow the candidate set before predicate evaluation. */
     template <typename Entity, typename Predicate, typename Bounds = std::tuple<>, bool ReuseDecoded = false>
     struct AotPredicate {
         Predicate evaluate;
@@ -877,6 +883,7 @@ namespace akkaradb::query::detail {
         return AotPredicate<Entity, Predicate, decltype(bounds), ReuseDecoded>{std::move(predicate), std::move(bounds), guardsOnly};
     }
 
+    /** Rewritten projection with optional metadata identifying the selected members. */
     template <typename Entity, typename Function, auto Member = nullptr>
     struct AotSelector {
         Function evaluate;
@@ -900,9 +907,10 @@ namespace akkaradb::query::detail {
 }
 
 namespace akkaradb::query {
+    /** Non-row query terminals that can report their actual execution path. */
     enum class ExplainTerminal { primaryKeys, count, any };
 
-    // Resolve unloaded references in the active read cut without changing the Ref objects.
+    /** Prefetch unloaded references in batches at the active query's read cut. Ref objects retain their current state. */
     template <std::ranges::contiguous_range Range>
         requires std::ranges::sized_range<Range> && isRef<std::ranges::range_value_t<Range>>
     void prefetchRefs(Range&& references) {
@@ -923,7 +931,7 @@ namespace akkaradb::query {
         }
     }
 
-    // Return an owning field value without marking the source Ref loaded.
+    /** Read an owning field value at the active query's read cut when available. The source Ref retains its loaded state. */
     template <auto Member, typename T>
         requires std::same_as<binpack::detail::classOf<Member>, T>
     [[nodiscard]] auto refField(const Ref<T>& ref) {

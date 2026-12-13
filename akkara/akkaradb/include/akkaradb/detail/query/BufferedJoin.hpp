@@ -16,10 +16,16 @@
 #include <unordered_map>
 
 namespace akkaradb::query {
+    /** Buffered execution algorithms available for eligible equijoins. */
     enum class JoinAlgorithm { hash, sortMerge };
 
+    /**
+     * Select a buffered equijoin algorithm and its memory budget.
+     * Execution can fall back to the ordinary join path when buffering is unsuitable.
+     */
     struct JoinOptions {
         JoinAlgorithm algorithm = JoinAlgorithm::hash;
+        /** Maximum bytes charged to the buffered join. */
         size_t bufferBudget = 8 * 1024 * 1024;
     };
 }

@@ -146,6 +146,12 @@ namespace akkaradb {
     template <typename T>
     using ForeignKeyComparableType = typename ForeignKeyValueTraits<std::remove_cvref_t<T>>::Type;
 
+    /**
+     * Move-only handle for BinPack-encoded entities in one named table.
+     * @tparam PrimaryKeyPtr Pointer to the entity member used as its primary key.
+     * @note Use separate handles for concurrent calls and configure their indexes consistently.
+     * Synchronize compound operations such as primary-key moves and foreign-key actions.
+     */
     template <auto PrimaryKeyPtr>
     class PackedTable {
         class ArenaByteBuffer {
@@ -240,6 +246,7 @@ namespace akkaradb {
 
             static_assert(!isImmutableField<PK>, "AkkaraDB Immutable: primary key fields cannot use akkaradb::Immutable<T>");
 
+            /** An owning result containing the decoded primary key and entity. */
             struct Entry {
                 PK id;
                 Entity value;
@@ -260,6 +267,7 @@ namespace akkaradb {
 
     #include "detail/PTRefs.hpp"
 
+    /** Register a single-field secondary index on this handle and return a lookup handle. */
     template <auto FieldPtr>
     [[nodiscard]] Index<FieldPtr> index() {
         static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
@@ -298,12 +306,14 @@ namespace akkaradb {
         };
     }
 
+    /** Register a single-field secondary index and return this handle for chaining. */
     template <auto FieldPtr>
     PackedTable& indexed() {
         (void)index<FieldPtr>();
         return *this;
     }
 
+    /** Register a local composite query index in the declared member order. */
     template <auto First, auto Second, auto... Rest>
     PackedTable& indexed() {
         if (distributedIndexed_) { throw std::logic_error("PackedTable: distributed composite indexes are unavailable"); }
@@ -343,6 +353,7 @@ namespace akkaradb {
         return *this;
     }
 
+    /** Register a local prefix index on a string-like member. */
     template <auto FieldPtr>
     PackedTable& prefixIndexed() {
         if (distributedIndexed_) { throw std::logic_error("PackedTable: distributed prefix indexes are unavailable"); }
@@ -371,6 +382,7 @@ namespace akkaradb {
         return *this;
     }
 
+    /** Register a local index on vector elements or on a direct integral or string member of each element. */
     template <auto FieldPtr, auto ElementMember = nullptr>
     PackedTable& collectionIndexed() {
         if (distributedIndexed_) { throw std::logic_error("PackedTable: distributed collection indexes are unavailable"); }
@@ -404,6 +416,10 @@ namespace akkaradb {
         return *this;
     }
 
+    /**
+     * Register a hook for changes to an equality-comparable field.
+     * The hook can edit the proposed row. A change to the requested primary key causes the mutation to fail.
+     */
     template <auto FieldPtr, typename Handler>
     PackedTable& onUpdate(Handler&& handler) {
         static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
@@ -441,8 +457,11 @@ namespace akkaradb {
     #include "detail/query/AotQueryView.hpp"
     #include "detail/query/Join.hpp"
 
+    /** Return the table name as a view borrowed from this handle. */
     [[nodiscard]] std::string_view tableName() const noexcept { return tableName_; }
+    /** Access the underlying raw engine borrowed from the database. */
     [[nodiscard]] engine::AkkEngine& engine() noexcept { return *engine_; }
+    /** Access the underlying raw engine through a const table handle. */
     [[nodiscard]] const engine::AkkEngine& engine() const noexcept { return *engine_; }
 
     #include "detail/PTIndex.hpp"

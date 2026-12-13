@@ -10,6 +10,7 @@
 // akkaradb/include/akkaradb/detail/PTActions.hpp
 #pragma once
 
+/** Register deletion of referencing source rows when the target is removed. */
 template <auto RefFieldPtr, auto SourcePrimaryKeyPtr, auto TargetFieldPtr = PrimaryKeyPtr>
 PackedTable& cascadeDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     using SourceTable = PackedTable<SourcePrimaryKeyPtr>;
@@ -69,6 +70,7 @@ PackedTable& cascadeDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     return *this;
 }
 
+/** Reject target deletion while source rows reference it. */
 template <auto RefFieldPtr, auto SourcePrimaryKeyPtr, auto TargetFieldPtr = PrimaryKeyPtr>
 PackedTable& restrictDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     using SourceTable = PackedTable<SourcePrimaryKeyPtr>;
@@ -131,6 +133,7 @@ PackedTable& restrictDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     return *this;
 }
 
+/** Clear matching optional source fields when the target is deleted. */
 template <auto RefFieldPtr, auto SourcePrimaryKeyPtr, auto TargetFieldPtr = PrimaryKeyPtr>
 PackedTable& setNullDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     using SourceTable = PackedTable<SourcePrimaryKeyPtr>;
@@ -200,6 +203,7 @@ PackedTable& setNullDeleteFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     }
 }
 
+/** Propagate a target field change to matching source rows. */
 template <auto RefFieldPtr, auto SourcePrimaryKeyPtr, auto TargetFieldPtr = PrimaryKeyPtr>
 PackedTable& cascadeUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     using SourceTable = PackedTable<SourcePrimaryKeyPtr>;
@@ -294,6 +298,7 @@ PackedTable& cascadeUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     return *this;
 }
 
+/** Reject a target field change while source rows reference its old value. */
 template <auto RefFieldPtr, auto SourcePrimaryKeyPtr, auto TargetFieldPtr = PrimaryKeyPtr>
 PackedTable& restrictUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     using SourceTable = PackedTable<SourcePrimaryKeyPtr>;
@@ -349,6 +354,7 @@ PackedTable& restrictUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     return *this;
 }
 
+/** Clear matching optional source fields when the target field changes. */
 template <auto RefFieldPtr, auto SourcePrimaryKeyPtr, auto TargetFieldPtr = PrimaryKeyPtr>
 PackedTable& setNullUpdateFrom(PackedTable<SourcePrimaryKeyPtr>& source) {
     using SourceTable = PackedTable<SourcePrimaryKeyPtr>;

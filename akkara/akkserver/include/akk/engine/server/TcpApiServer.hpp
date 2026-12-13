@@ -33,8 +33,10 @@
 #include <vector>
 
 namespace akkaradb::engine::server {
+    /** TCP transport that serves requests against a borrowed engine. */
     class AKKARADB_API_SERVER_API TcpApiServer final : public IAkkApiTransport {
         public:
+            /** Construct the transport with the supplied API settings. */
             [[nodiscard]] static std::unique_ptr<TcpApiServer> create(AkkEngine& engine, AkkEngineOptions::ApiOptions options);
 
             ~TcpApiServer() override;
@@ -42,8 +44,11 @@ namespace akkaradb::engine::server {
             TcpApiServer(const TcpApiServer&) = delete;
             TcpApiServer& operator=(const TcpApiServer&) = delete;
 
+            /** Start the listener and accept connections. */
             void start() override;
+            /** Stop accepting connections and release the transport resources. */
             void close() override;
+            /** Return observed TCP listener settings and activity counters. */
             [[nodiscard]] EngineStats::ApiStats stats() const noexcept override;
 
         private:

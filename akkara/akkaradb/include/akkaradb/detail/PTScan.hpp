@@ -10,6 +10,10 @@
 // akkaradb/include/akkaradb/detail/PTScan.hpp
 #pragma once
 
+/**
+ * Move-only primary-key scan with owning entries.
+ * Keep the originating table and database alive while consuming the cursor.
+ */
 class ScanRange {
     public:
         ScanRange(ScanRange&&) noexcept = default;
@@ -17,8 +21,13 @@ class ScanRange {
         ScanRange(const ScanRange&) = delete;
         ScanRange& operator=(const ScanRange&) = delete;
 
+        /** Return whether an entry is ready to be consumed. */
         [[nodiscard]] bool hasNext() const noexcept { return pending_.has_value(); }
 
+        /**
+         * Consume the next entry and advance the cursor.
+         * @throws std::out_of_range If the cursor is exhausted.
+         */
         [[nodiscard]] Entry next() {
             if (!pending_) { throw std::out_of_range("PackedTable::ScanRange: no next entry"); }
             Entry out = std::move(*pending_);
@@ -63,12 +72,14 @@ class ScanRange {
         std::optional<Entry> pending_;
 };
 
+/** Scan all rows in primary-key order. */
 [[nodiscard]] ScanRange scanAll() const {
     resetTempBuffers();
     makePrefixStartEnd(pkPrefix_, scanStartBuffer_, scanEndBuffer_);
     return ScanRange{this, scanStartBuffer_, scanEndBuffer_};
 }
 
+/** Scan from the inclusive primary key through the end of the table. */
 [[nodiscard]] ScanRange scan(const PK& startPk) const {
     resetTempBuffers();
     makePkKey(startPk, scanStartBuffer_);
@@ -77,6 +88,7 @@ class ScanRange {
     return ScanRange{this, scanStartBuffer_, scanEndBuffer_};
 }
 
+/** Scan the half-open primary-key range [startPk, endPk). */
 [[nodiscard]] ScanRange scan(const PK& startPk, const PK& endPk) const {
     resetTempBuffers();
     makePkKey(startPk, scanStartBuffer_);

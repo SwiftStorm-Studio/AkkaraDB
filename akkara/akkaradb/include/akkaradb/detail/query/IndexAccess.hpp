@@ -552,6 +552,10 @@ void addCompositeQueryAccess(const Bounds& bounds, std::vector<QueryAccess>& pla
 }
 
 public:
+/**
+ * Sample table and index data to inform later plans on this handle.
+ * The estimates guide access-path selection and can be refreshed after the data distribution changes.
+ */
 void analyzeQueryStatistics() {
     const auto stamp = writers_->idleWriteStamp();
     if (!stamp) { return; }

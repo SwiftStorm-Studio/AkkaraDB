@@ -837,6 +837,10 @@ using ErasedQueryPredicates = std::vector<std::function<bool(QueryRow&)>>;
 }
 
 public:
+/**
+ * Lazy input range over matching rows of a typed table.
+ * Keep the originating table alive while evaluating the view. Each traversal starts its own read.
+ */
 template <typename Predicates>
 class BasicQueryView {
         static constexpr bool erased = std::is_same_v<Predicates, ErasedQueryPredicates>;
@@ -845,6 +849,7 @@ class BasicQueryView {
     public:
         struct Sentinel {};
 
+        /** Single-pass cursor for one execution of a table query. */
         class Iterator {
             public:
                 using iterator_concept = std::input_iterator_tag;
@@ -935,9 +940,12 @@ class BasicQueryView {
                 std::unique_ptr<State> state_;
         };
 
+        /** Start a traversal and position it at the first matching entry. */
         [[nodiscard]] Iterator begin() const { return Iterator{table_, limit_, offset_, keyBufferBudget_, plans_, predicates_}; }
+        /** Return the sentinel marking an exhausted traversal. */
         [[nodiscard]] Sentinel end() const noexcept { return {}; }
 
+        /** Append a predicate to the current view. Evaluation preserves the order of chained predicates. */
         template <typename Predicate>
         [[nodiscard]] auto where(Predicate&& predicate) const {
             auto [evaluate, plan] = table_->prepareQueryPredicate(std::forward<Predicate>(predicate));
@@ -955,12 +963,14 @@ class BasicQueryView {
             }
         }
 
+        /** Cap the number of entries produced by this view. */
         [[nodiscard]] BasicQueryView limit(size_t count) const {
             auto out = *this;
             out.limit_ = std::min(limit_, count);
             return out;
         }
 
+        /** Skip entries from the current view. Chained offsets consume the current limit. */
         [[nodiscard]] BasicQueryView offset(size_t count) const {
             auto out = *this;
             const auto skip = std::min(count, limit_);
@@ -969,6 +979,7 @@ class BasicQueryView {
             return out;
         }
 
+        /** Project each matching row to an owning result. Eligible field selections can read directly from encoded rows or indexes. */
         template <typename Function>
         [[nodiscard]] auto select(Function&& function) const {
             auto project = prepareQueryProjection(std::forward<Function>(function));
@@ -989,6 +1000,7 @@ class BasicQueryView {
             });
         }
 
+        /** Project matching primary keys, using a key-only path when the plan covers the whole predicate. */
         [[nodiscard]] auto primaryKeys() const {
             static_assert(query::detail::ownsQueryValue<PK>, "Primary key projections require an owning key type");
             return query::detail::makeQueryPipeline<PK>([input = *this](
@@ -1010,18 +1022,23 @@ class BasicQueryView {
             });
         }
 
+        /** Sum the projected arithmetic values. Integral overflow throws std::overflow_error. */
         template <typename Function>
         [[nodiscard]] auto sum(Function&& function) const { return select(std::forward<Function>(function)).sum(); }
 
+        /** Compute the arithmetic mean of the projection, or return an empty optional on empty input. */
         template <typename Function>
         [[nodiscard]] auto average(Function&& function) const { return select(std::forward<Function>(function)).average(); }
 
+        /** Return the minimum projected value, or an empty optional on empty input. */
         template <typename Function>
         [[nodiscard]] auto min(Function&& function) const { return queryExtremum<true>(std::forward<Function>(function)); }
 
+        /** Return the maximum projected value, or an empty optional on empty input. */
         template <typename Function>
         [[nodiscard]] auto max(Function&& function) const { return queryExtremum<false>(std::forward<Function>(function)); }
 
+        /** Fold matching entities in traversal order using an owning accumulator. */
         template <typename State, typename Reducer>
         [[nodiscard]] State reduce(State state, Reducer&& reducer) const {
             static_assert(query::detail::ownsQueryValue<State>, "Query aggregation state must own its values");
@@ -1032,12 +1049,14 @@ class BasicQueryView {
             return state;
         }
 
+        /** Keep the first matching entity for each equivalent key within the supplied key and byte budgets. */
         template <typename Key = std::identity, typename Compare = std::less<>>
         [[nodiscard]] auto distinct(Key key = {}, Compare compare = {}, size_t maxKeys = query::detail::unlimitedQueryRows,
             size_t maxBytes = query::detail::unlimitedQueryRows) const {
             return entities().distinct(std::move(key), std::move(compare), maxKeys, maxBytes);
         }
 
+        /** Keep the first row for each equivalent key supplied by the rewritten selector. */
         template <typename Expected, typename Function, typename Compare = std::less<>>
         [[nodiscard]] auto distinct(query::detail::AotSelector<Expected, Function> selector, Compare compare = {},
             size_t maxKeys = query::detail::unlimitedQueryRows, size_t maxBytes = query::detail::unlimitedQueryRows) const {
@@ -1054,12 +1073,14 @@ class BasicQueryView {
                 }, std::move(compare), maxKeys, maxBytes);
         }
 
+        /** Collect matching entities by key under the supplied row, group, and byte budgets. */
         template <typename Key, typename Compare = std::less<>>
         [[nodiscard]] auto groupBy(Key key, Compare compare = {}, size_t maxRows = query::detail::unlimitedQueryRows,
             size_t maxGroups = query::detail::unlimitedQueryRows, size_t maxBytes = query::detail::unlimitedQueryRows) const {
             return entities().groupBy(std::move(key), std::move(compare), maxRows, maxGroups, maxBytes);
         }
 
+        /** Group rows by the value of the rewritten selector. */
         template <typename Expected, typename Function, typename Compare = std::less<>>
         [[nodiscard]] auto groupBy(query::detail::AotSelector<Expected, Function> selector, Compare compare = {},
             size_t maxRows = query::detail::unlimitedQueryRows, size_t maxGroups = query::detail::unlimitedQueryRows,
@@ -1077,6 +1098,7 @@ class BasicQueryView {
                 });
         }
 
+        /** Initialize and reduce a separate state for each group key. */
         template <typename Key, typename State, typename Reducer, typename Compare = std::less<>>
         [[nodiscard]] auto groupReduce(Key key, State state, Reducer reducer,
             Compare compare = {}, size_t maxGroups = query::detail::unlimitedQueryRows,
@@ -1084,6 +1106,7 @@ class BasicQueryView {
             return entities().groupReduce(std::move(key), std::move(state), std::move(reducer), std::move(compare), maxGroups, maxBytes);
         }
 
+        /** Reduce each group identified by the rewritten selector. */
         template <typename Expected, typename Function, typename State, typename Reducer, typename Compare = std::less<>>
         [[nodiscard]] auto groupReduce(query::detail::AotSelector<Expected, Function> selector, State state, Reducer reducer,
             Compare compare = {}, size_t maxGroups = query::detail::unlimitedQueryRows,
@@ -1099,28 +1122,33 @@ class BasicQueryView {
             }, std::move(state), std::move(reducer), std::move(compare), maxGroups, maxBytes);
         }
 
+        /** Order matching entities by the selected key. Ties retain traversal order. */
         template <typename Key, typename Compare = std::less<>>
         [[nodiscard]] auto orderBy(Key key, Compare compare = {}) const {
             return entities().orderBy(std::move(key), std::move(compare));
         }
 
+        /** Order rows by a rewritten selector whose field metadata can make index ordering possible. */
         template <typename Expected, typename Function, auto Member, typename Compare = std::less<>>
         [[nodiscard]] auto orderBy(query::detail::AotSelector<Expected, Function, Member> selector, Compare compare = {}) const {
             auto terms = std::make_tuple(std::pair{std::move(selector), std::move(compare)});
             return query::detail::OrderedQuery<BasicQueryView, Entity, decltype(terms), RawOrdering>{*this, std::move(terms)};
         }
 
+        /** Return the first K entities in the requested order. */
         template <typename Key, typename Compare = std::less<>>
         [[nodiscard]] auto topK(size_t count, Key key, Compare compare = {}) const {
             return orderBy(std::move(key), std::move(compare)).limit(count);
         }
 
+        /** Set the byte budget for buffered index candidates. Eligible plans fall back when the budget is exhausted. */
         [[nodiscard]] BasicQueryView keyBufferBudget(size_t bytes) const {
             auto out = *this;
             out.keyBufferBudget_ = bytes;
             return out;
         }
 
+        /** Type-erase predicate callables while retaining their order and plan metadata. */
         [[nodiscard]] BasicQueryView<ErasedQueryPredicates> erase() const {
             if constexpr (erased) { return *this; }
             else {
@@ -1133,6 +1161,7 @@ class BasicQueryView {
 
         operator BasicQueryView<ErasedQueryPredicates>() const requires(!erased) { return erase(); }
 
+        /** Return whether the view contains a match, stopping once the first match is established. */
         [[nodiscard]] bool any() const {
             if (limit_ == 0) { return false; }
             if (const auto covered = visitCoveredKeys(1, [](auto, auto, const auto&) { return false; }, {}, false)) {
@@ -1141,6 +1170,7 @@ class BasicQueryView {
             return Iterator{table_, std::min<size_t>(1, limit_), offset_, keyBufferBudget_, plans_, predicates_} != end();
         }
 
+        /** Count matches after the view's offset and limit. */
         [[nodiscard]] size_t count() const {
             if (limit_ == 0) { return 0; }
             if (const auto count = countByKeyRange()) { return *count; }
@@ -1150,18 +1180,21 @@ class BasicQueryView {
             return result;
         }
 
+        /** Return the first matching entry in traversal order, or an empty optional. */
         [[nodiscard]] std::optional<Entry> first() const {
             auto it = Iterator{table_, std::min<size_t>(1, limit_), offset_, keyBufferBudget_, plans_, predicates_};
             if (it == end()) { return std::nullopt; }
             return *it;
         }
 
+        /** Consume the view and return owning entries in traversal order. */
         [[nodiscard]] std::vector<Entry> toVector() const {
             std::vector<Entry> result;
             for (const auto& entry : *this) { result.push_back(entry); }
             return result;
         }
 
+        /** Describe the planned access path without executing the query. */
         [[nodiscard]] std::string explain() const {
             if (limit_ == 0) { return "access=empty"; }
             const char* reason = nullptr;
@@ -1242,6 +1275,7 @@ class BasicQueryView {
             return description;
         }
 
+        /** Execute the view and report the observed access path and execution counters. */
         [[nodiscard]] std::string explainAnalyze() const {
             auto description = explain();
             Trace trace;
@@ -1250,6 +1284,7 @@ class BasicQueryView {
             return formatAnalysis(std::move(description), trace, start);
         }
 
+        /** Execute the specified terminal and report its observed execution path. */
         [[nodiscard]] std::string explainAnalyze(query::ExplainTerminal terminal) const {
             auto description = explain();
             Trace trace;
@@ -1282,6 +1317,7 @@ class BasicQueryView {
             return formatAnalysis(std::move(description), trace, start);
         }
 
+        /** Execute the projection and report its observed read and decoding counters. */
         template <typename Function>
         [[nodiscard]] std::string explainAnalyzeSelect(Function&& function) const {
             auto project = prepareQueryProjection(std::forward<Function>(function));
@@ -1964,8 +2000,10 @@ class BasicQueryView {
         Predicates predicates_;
 };
 
+/** Type-erased view for composing queries with a stable C++ type. */
 using QueryView = BasicQueryView<ErasedQueryPredicates>;
 
+/** Match rows containing an equal vector element or an equal member of a vector element. */
 template <auto FieldPtr, auto ElementMember = nullptr>
 [[nodiscard]] auto queryElement(std::remove_cvref_t<decltype(query::detail::indexElement<ElementMember>(
     std::declval<const query::detail::CollectionElement<FieldPtr>&>()))> value) const {
@@ -1988,8 +2026,10 @@ template <auto FieldPtr, auto ElementMember = nullptr>
         {std::move(plan)}, std::tuple{std::move(evaluate)}};
 }
 
+/** Create an unfiltered, lazy view of this table. */
 [[nodiscard]] QueryView query() const { return QueryView{this}; }
 
+/** Create a lazy view with an initial native C++ predicate. */
 template <typename Predicate>
 [[nodiscard]] auto query(Predicate&& predicate) const {
     return BasicQueryView<std::tuple<>>{this}.where(std::forward<Predicate>(predicate));

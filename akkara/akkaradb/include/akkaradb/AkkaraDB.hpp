@@ -28,14 +28,17 @@
 #include <vector>
 
 namespace akkaradb {
+    /** Action applied to referencing rows when a foreign-key target is deleted. */
     enum class OnDelete : uint8_t {
         Cascade, Restrict, SetNull,
     };
 
+    /** Action applied to referencing rows when the target field changes. */
     enum class OnUpdate : uint8_t {
         Cascade, Restrict, SetNull,
     };
 
+    /** Optional delete action for a foreign-key rule. Registration rejects conflicting actions. */
     class OnDeleteOptions {
         public:
             constexpr OnDeleteOptions() = default;
@@ -67,6 +70,7 @@ namespace akkaradb {
             bool setNull_ = false;
     };
 
+    /** Optional update action for a foreign-key rule. Registration rejects conflicting actions. */
     class OnUpdateOptions {
         public:
             constexpr OnUpdateOptions() = default;
@@ -98,20 +102,32 @@ namespace akkaradb {
             bool setNull_ = false;
     };
 
+    /**
+     * Storage preset applied before explicit database option overrides.
+     * ULTRA_FAST uses memory-only storage. FAST uses asynchronous WAL and disables version history.
+     * NORMAL uses asynchronous WAL. DURABLE uses synchronous WAL and enables version history.
+     */
     enum class StartupMode {
         ULTRA_FAST, FAST, NORMAL, DURABLE,
     };
 
+    /** Compression codec used by storage component options. */
     using Codec = engine::Codec;
 
+    /**
+     * Owns an engine and creates typed table and schema handles.
+     * Keep the database open while its tables, schemas, or active queries use it.
+     */
     class AKDB_API AkkaraDB {
         public:
             class Schema;
 
+            /** Configuration applied when opening a database from a path. */
             struct Options {
                 std::filesystem::path dataDir;
                 StartupMode mode = StartupMode::NORMAL;
 
+                /** Storage overrides applied after the startup preset. An empty option inherits the preset. */
                 struct Overrides {
                     std::optional<size_t> memtableThresholdPerShard;
                     std::optional<bool> versionLogEnabled;
@@ -132,6 +148,7 @@ namespace akkaradb {
                     std::optional<uint64_t> versionLogRetentionMinCommitSeq;
                 } overrides;
 
+                /** TLS identity, trust, and peer verification settings for the configured API backends. */
                 struct ApiTlsOptions {
                     std::filesystem::path certPath;
                     std::filesystem::path keyPath;
@@ -141,6 +158,7 @@ namespace akkaradb {
                     bool verifyPeer = true;
                 };
 
+                /** HTTP, TCP, and gRPC listener settings, backend paths, and request limits. */
                 struct ApiOptions {
                     std::vector<engine::AkkEngineOptions::ApiBackend> backends;
                     std::filesystem::path serverBackendPath;
@@ -183,11 +201,15 @@ namespace akkaradb {
                     ApiTlsOptions tls;
                 };
 
+                /** Optional API listener configuration. */
                 std::optional<ApiOptions> api;
             };
 
+            /** Open a database with the selected startup preset. */
             [[nodiscard]] static std::unique_ptr<AkkaraDB> open(std::filesystem::path dataDir, StartupMode mode = StartupMode::NORMAL);
+            /** Open a database with explicit storage and API options. */
             [[nodiscard]] static std::unique_ptr<AkkaraDB> open(Options options);
+            /** Take ownership of an existing configured engine, including a cluster engine. */
             [[nodiscard]] static std::unique_ptr<AkkaraDB> fromEngine(std::unique_ptr<engine::AkkEngine> engine);
 
             ~AkkaraDB();
@@ -197,11 +219,19 @@ namespace akkaradb {
             AkkaraDB(AkkaraDB&&) = delete;
             AkkaraDB& operator=(AkkaraDB&&) = delete;
 
+            /** Shut down the underlying engine. Release active cursors and transactions before closing. */
             void close();
 
+            /** Access the underlying raw key/value engine. */
             [[nodiscard]] engine::AkkEngine& engine() noexcept;
+            /** Access the underlying engine through a const database handle. */
             [[nodiscard]] const engine::AkkEngine& engine() const noexcept;
 
+            /**
+             * Create a typed handle for a named table.
+             * @tparam PrimaryKeyPtr Member pointer to the entity primary key.
+             * @param name Table name in the database namespace.
+             */
             template <auto PrimaryKeyPtr>
             [[nodiscard]] PackedTable<PrimaryKeyPtr> table(std::string name) {
                 if (name.starts_with(distributedTableNamespace)) {
@@ -210,6 +240,10 @@ namespace akkaradb {
                 return makeTable<PrimaryKeyPtr>(std::move(name));
             }
 
+            /**
+             * Open a table whose secondary indexes are maintained by distributed transactions.
+             * All writers must declare the same indexed fields. The table occupies a separate namespace from an ordinary table.
+             */
             template <auto PrimaryKeyPtr, auto... Fields>
             [[nodiscard]] PackedTable<PrimaryKeyPtr> distributedIndexedTable(std::string name) {
                 auto out = makeDistributedIndexedTable<PrimaryKeyPtr, Fields...>(std::move(name));
@@ -217,6 +251,11 @@ namespace akkaradb {
                 return out;
             }
 
+            /**
+             * Import an ordinary table into a new distributed indexed table.
+             * @param sourceName Name of the ordinary source table.
+             * @param name Name of the destination in the distributed index namespace.
+             */
             template <auto PrimaryKeyPtr, auto... Fields>
             [[nodiscard]] PackedTable<PrimaryKeyPtr> rebuildDistributedIndexedTable(std::string sourceName, std::string name) {
                 auto source = table<PrimaryKeyPtr>(std::move(sourceName));
@@ -225,6 +264,7 @@ namespace akkaradb {
                 return out;
             }
 
+            /** Create a schema builder bound to this database. */
             [[nodiscard]] Schema schema();
 
         private:
@@ -305,6 +345,10 @@ namespace akkaradb {
             #endif
     };
 
+    /**
+     * Owns typed table handles and binds references and foreign-key rules between them.
+     * Keep the schema alive while using its table references or resolving entities through its bindings.
+     */
     class AkkaraDB::Schema final : public RefBindingLookup {
         public:
             explicit Schema(AkkaraDB& db) : db_{db} {}
@@ -319,6 +363,7 @@ namespace akkaradb {
             Schema(const Schema&) = delete;
             Schema& operator=(const Schema&) = delete;
 
+            /** Register a named table under its entity type for typed access and reference resolution. */
             template <auto PrimaryKeyPtr>
             Schema& table(std::string name) {
                 using Table = PackedTable<PrimaryKeyPtr>;
@@ -331,6 +376,7 @@ namespace akkaradb {
                 return *this;
             }
 
+            /** Register a Ref foreign key against the target entity's primary key. */
             template <auto FieldPtr>
             Schema& foreignKey(OnDeleteOptions onDelete = {}, OnUpdateOptions onUpdate = {}) {
                 using Field = binpack::detail::memberOf<FieldPtr>;
@@ -340,6 +386,7 @@ namespace akkaradb {
                 return foreignKey<FieldPtr, RefTraits<Target>::primaryKey>(onDelete, onUpdate);
             }
 
+            /** Register a foreign key and its delete and update actions between already registered tables. */
             template <auto FieldPtr, auto TargetFieldPtr>
             Schema& foreignKey(OnDeleteOptions onDelete = {}, OnUpdateOptions onUpdate = {}) {
                 using Owner = binpack::detail::classOf<FieldPtr>;
@@ -407,8 +454,13 @@ namespace akkaradb {
                 return *this;
             }
 
+            /** Move the configured schema into its final owning handle. */
             Schema open() { return std::move(*this); }
 
+            /**
+             * Return the registered table for an entity type.
+             * @throws std::runtime_error If the table is absent or its primary-key binding differs.
+             */
             template <typename Entity>
             [[nodiscard]] auto& table() {
                 auto it = tablesByEntity_.find(std::type_index(typeid(Entity)));
@@ -418,6 +470,7 @@ namespace akkaradb {
                 return holder->table;
             }
 
+            /** Return the schema's borrowed binding for an entity type, or null if it is unregistered. */
             [[nodiscard]] RefBindingBase* findRefBinding(std::type_index entityType) const override {
                 auto it = refBindingsByEntity_.find(entityType);
                 if (it == refBindingsByEntity_.end()) { return nullptr; }

@@ -10,6 +10,10 @@
 // akkaradb/include/akkaradb/detail/PTRefs.hpp
 #pragma once
 
+/**
+ * Bind the specified Ref field to a target table.
+ * Keep the source and target handles alive while resolving references through the binding.
+ */
 template <auto FieldPtr, auto TargetPrimaryKeyPtr>
 PackedTable& bindRef(PackedTable<TargetPrimaryKeyPtr>& target) {
     static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
@@ -58,6 +62,7 @@ PackedTable& bindRef(PackedTable<TargetPrimaryKeyPtr>& target) {
     return *this;
 }
 
+/** Use a borrowed registry to resolve reference bindings by entity type. */
 PackedTable& bindRefsFrom(const RefBindingLookup& lookup) {
     refBindingLookup_ = &lookup;
     return *this;

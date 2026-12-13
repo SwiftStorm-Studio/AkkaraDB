@@ -8,16 +8,6 @@
  */
 
 // akkaradb/include/akkaradb/Stats.hpp
-/*
- * AkkaraDB - The all-purpose KV store: blazing fast and reliably durable, scaling from tiny embedded cache to large-scale distributed database
- * Copyright (C) 2026 Swift Storm Studio
- *
- * This Source Code Form is subject to the terms of the Mozilla Public
- * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/.
- */
-
-// akkaradb/include/akkaradb/Stats.hpp
 #pragma once
 
 #include "akkaradb/Export.hpp"
@@ -30,6 +20,7 @@
 #include <vector>
 
 namespace akkaradb::engine {
+    /** Local cluster runtime health state at the time of sampling. */
     enum class ClusterHealthState : uint32_t {
         HEALTHY = 0,
         DEGRADED = 1,
@@ -42,6 +33,7 @@ namespace akkaradb::engine {
         UNKNOWN = 0, UNAVAILABLE = 1, AVAILABLE = 2,
     };
 
+    /** Classification of the latest recorded cluster failure. */
     enum class ClusterFailureCode : uint32_t {
         NONE = 0,
         FOREIGN_CLUSTER = 1,
@@ -66,6 +58,7 @@ namespace akkaradb::engine {
         uint64_t maxUs = 0;
     };
 
+    /** File count, occupied bytes, and configured byte budget for one SST level. */
     struct LevelStats {
         int level = 0;
         size_t fileCount = 0;
@@ -73,6 +66,10 @@ namespace akkaradb::engine {
         uint64_t budgetBytes = 0;
     };
 
+    /**
+     * Engine statistics captured by AkkEngine::stats().
+     * Counters and current values describe the reporting engine. Cluster observations can reflect its local view of peers.
+     */
     struct AKDB_API EngineStats {
         uint64_t currentSeq = 0;
         uint64_t nodeId = 0;
@@ -87,6 +84,7 @@ namespace akkaradb::engine {
         uint64_t scansTotal = 0;
         uint64_t blobPutsTotal = 0;
 
+        /** Effective engine configuration values reported by the statistics API. */
         struct ConfigStats {
             uint32_t writeDurability = 0;
             uint32_t writeVisibility = 0;
@@ -107,6 +105,7 @@ namespace akkaradb::engine {
             uint32_t sstCompactionMode = 0;
         } config;
 
+        /** Cumulative write stalls, rejections, timeouts, and wait durations. */
         struct BackpressureStats {
             uint64_t blockedWrites = 0;
             uint64_t rejectedWrites = 0;
@@ -117,6 +116,7 @@ namespace akkaradb::engine {
             uint64_t waitMicrosMax = 0;
         } backpressure;
 
+        /** Effective listener settings and request or connection statistics by transport. */
         struct ApiStats {
             bool enabled = false;
             bool httpEnabled = false;
@@ -184,6 +184,7 @@ namespace akkaradb::engine {
             uint64_t grpcBatchGetItemsTotal = 0;
         } api;
 
+        /** MemTable configuration, resident state, and write and flush counters. */
         struct MemTableStats {
             uint32_t shardCount = 0;
             uint64_t thresholdBytesPerShard = 0;
@@ -199,6 +200,7 @@ namespace akkaradb::engine {
             bool memorySnapshotCompactionPending = false;
         } memtable;
 
+        /** Write-ahead log activity, queued and in-flight work, and current health. */
         struct WalStats {
             bool enabled = false;
             uint32_t shardCount = 0;
@@ -214,6 +216,7 @@ namespace akkaradb::engine {
             bool healthy = true;
         } wal;
 
+        /** Value separation configuration, blob writes, and garbage-collection activity. */
         struct BlobStats {
             bool enabled = false;
             uint64_t thresholdBytes = 0;
@@ -224,6 +227,7 @@ namespace akkaradb::engine {
             uint64_t gcCycles = 0;
         } blob;
 
+        /** SST occupancy, per-level statistics, and compaction activity. */
         struct SstStats {
             bool enabled = false;
             std::vector<LevelStats> levels;
@@ -239,6 +243,7 @@ namespace akkaradb::engine {
             uint64_t l0Stalls = 0;
         } sst;
 
+        /** Manifest state and checkpoint and record counters. */
         struct ManifestStats {
             bool enabled = false;
             bool hasCheckpoint = false;
@@ -257,7 +262,9 @@ namespace akkaradb::engine {
             uint64_t lastPrimaryLeaseUntilUs = 0;
         } manifest;
 
+        /** Cluster topology, observed availability, replication state, and recovery counters. */
         struct ClusterStats {
+            /** Configured or observed placement information for a cluster member. */
             struct NodeStats {
                 uint64_t nodeId = 0;
                 std::string host;
@@ -268,6 +275,7 @@ namespace akkaradb::engine {
                 std::string hostId, siteId;
             };
 
+            /** Replication progress, contact times, and latency observed for a peer. */
             struct PeerStats {
                 uint64_t nodeId = 0;
                 bool learner = false;
@@ -382,6 +390,7 @@ namespace akkaradb::engine {
             std::vector<PeerStats> peers;
         } cluster;
 
+        /** Cumulative STRIPE read repair outcomes and the latest recorded failure. */
         struct StripeReadRepairStats {
             uint64_t attempts = 0;
             uint64_t succeeded = 0;
@@ -389,6 +398,7 @@ namespace akkaradb::engine {
             uint64_t lastFailureNodeId = 0; ///< Zero until the first failure; no key or value is exposed.
         } stripeReadRepair;
 
+        /** Cumulative STRIPE rebuild activity and progress within the current runtime. */
         struct StripeRebuildStats {
             uint64_t cycles = 0;
             uint64_t keysScanned = 0;
@@ -399,6 +409,7 @@ namespace akkaradb::engine {
             bool active = false;
         } stripeRebuild;
 
+        /** Version log occupancy, retention status, and write and history activity. */
         struct VLogStats {
             bool enabled = false;
             uint32_t syncMode = 0;

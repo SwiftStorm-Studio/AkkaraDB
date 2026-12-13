@@ -10,11 +10,13 @@
 // akkaradb/include/akkaradb/detail/PTIndex.hpp
 #pragma once
 
+/** Borrowed exact-match lookup handle for a registered secondary field. */
 template <auto FieldPtr>
 class Index {
     public:
         using Field = binpack::detail::memberOf<FieldPtr>;
 
+        /** Move-only cursor for matching index entries. Keep the originating table alive while consuming it. */
         class FindRange {
             public:
                 FindRange(FindRange&&) noexcept = default;
@@ -22,8 +24,13 @@ class Index {
                 FindRange(const FindRange&) = delete;
                 FindRange& operator=(const FindRange&) = delete;
 
+                /** Return whether a matching entry is ready to be consumed. */
                 [[nodiscard]] bool hasNext() const noexcept { return pending_.has_value(); }
 
+                /**
+                 * Consume the next matching entry.
+                 * @throws std::out_of_range If the cursor is exhausted.
+                 */
                 [[nodiscard]] Entry next() {
                     if (!pending_) { throw std::out_of_range("PackedTable::Index::FindRange: no next entry"); }
                     Entry out = std::move(*pending_);
@@ -75,6 +82,7 @@ class Index {
                 std::optional<Entry> pending_;
         };
 
+        /** Open a cursor for every row matching the encoded field value. */
         [[nodiscard]] FindRange find(const Field& value) const {
             std::vector<uint8_t> fieldBytes;
             table_->encodeIndexFieldValue(value, fieldBytes);

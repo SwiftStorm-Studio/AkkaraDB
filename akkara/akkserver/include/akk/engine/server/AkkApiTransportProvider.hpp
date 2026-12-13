@@ -25,6 +25,7 @@
 #include <string>
 
 namespace akkaradb::engine::server {
+    /** Lifecycle and statistics interface implemented by an API transport backend. */
     class AKDB_API IAkkApiTransport {
         public:
             virtual ~IAkkApiTransport() = default;
@@ -32,14 +33,18 @@ namespace akkaradb::engine::server {
             IAkkApiTransport(const IAkkApiTransport&) = delete;
             IAkkApiTransport& operator=(const IAkkApiTransport&) = delete;
 
+            /** Start serving requests. */
             virtual void start() = 0;
+            /** Stop the backend and release its listener resources. */
             virtual void close() = 0;
+            /** Return current listener settings and activity counters. */
             [[nodiscard]] virtual EngineStats::ApiStats stats() const noexcept = 0;
 
         protected:
             IAkkApiTransport() = default;
     };
 
+    /** Factory signature for creating an API transport from an existing engine and options. */
     using AkkApiTransportFactory = std::unique_ptr<IAkkApiTransport> (*)(AkkEngine&, const AkkEngineOptions::ApiOptions&);
 
     AKDB_API bool registerAkkApiTransportFactory(AkkEngineOptions::ApiBackend backend, AkkApiTransportFactory factory) noexcept;

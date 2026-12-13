@@ -10,6 +10,7 @@
 // akkaradb/include/akkaradb/detail/PTForeignKey.hpp
 #pragma once
 
+/** Validate a source field against the specified field of another table before a mutation is written. */
 template <auto FieldPtr, auto TargetPrimaryKeyPtr, auto TargetFieldPtr = TargetPrimaryKeyPtr>
 PackedTable& foreignKey(PackedTable<TargetPrimaryKeyPtr>& target) {
     static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,
@@ -79,6 +80,7 @@ PackedTable& foreignKey(PackedTable<TargetPrimaryKeyPtr>& target) {
     return *this;
 }
 
+/** Validate a Ref field through its target table binding before a mutation is written. */
 template <auto FieldPtr>
 PackedTable& foreignKey() {
     static_assert(std::is_same_v < binpack::detail::classOf < FieldPtr >,

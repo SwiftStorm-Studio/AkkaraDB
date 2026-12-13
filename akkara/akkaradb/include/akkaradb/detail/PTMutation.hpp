@@ -10,6 +10,10 @@
 // akkaradb/include/akkaradb/detail/PTMutation.hpp
 #pragma once
 
+/**
+ * Insert or replace a row using the primary key stored in the entity.
+ * A replacement reuses the RowId and maintains the indexes and rules configured on this handle.
+ */
 void put(const Entity& entity) {
     if (distributedIndexed_) { mutateDistributedRow(entity.*PrimaryKeyPtr, &entity); return; }
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
@@ -96,12 +100,17 @@ void put(const Entity& entity) {
     sealImmutableFields(workingEntity);
 }
 
+/** Read an owning entity by primary key, or return an empty optional when absent. */
 [[nodiscard]] std::optional<Entity> get(const PK& pk) const {
     Entity out{};
     if (!getInto(pk, out)) { return std::nullopt; }
     return out;
 }
 
+/**
+ * Read and decode into a caller-provided entity.
+ * @return True on successful decoding, false if the key is absent or the decoder reports failure.
+ */
 [[nodiscard]] bool getInto(const PK& pk, Entity& out) const {
     resetTempBuffers();
     makePkKey(pk, pkKeyBuffer_);
@@ -115,6 +124,7 @@ void put(const Entity& entity) {
     return decoded;
 }
 
+/** Look up the stable RowId associated with a primary key, if present. */
 [[nodiscard]] std::optional<StableRowId> rowIdOf(const PK& pk) const {
     resetTempBuffers();
     makePkToRowIdKey(pk, pkKeyBuffer_);
@@ -123,6 +133,7 @@ void put(const Entity& entity) {
     return decodeRowId(bytes);
 }
 
+/** Resolve a RowId to its current primary key, if present. */
 [[nodiscard]] std::optional<PK> primaryKeyOf(StableRowId rowId) const {
     resetTempBuffers();
     makeRowIdToPkKey(rowId, pkKeyBuffer_);
@@ -131,18 +142,21 @@ void put(const Entity& entity) {
     return decodePrimaryKeyBytes(bytes);
 }
 
+/** Read an entity through its current RowId mapping. */
 [[nodiscard]] std::optional<Entity> getByRowId(StableRowId rowId) const {
     Entity out{};
     if (!getIntoByRowId(rowId, out)) { return std::nullopt; }
     return out;
 }
 
+/** Decode a row into existing storage through its RowId mapping. */
 [[nodiscard]] bool getIntoByRowId(StableRowId rowId, Entity& out) const {
     const auto pk = primaryKeyOf(rowId);
     if (!pk) { return false; }
     return getInto(*pk, out);
 }
 
+/** Remove a row by primary key and apply the configured index and foreign-key actions. */
 void remove(const PK& pk) {
     if (distributedIndexed_) { mutateDistributedRow(pk, nullptr); return; }
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
@@ -190,12 +204,17 @@ void remove(const PK& pk) {
     if (stableRowId) { removeRowIdMapping(pk, *stableRowId); }
 }
 
+/** Test primary-key presence without decoding the row. */
 [[nodiscard]] bool exists(const PK& pk) const {
     resetTempBuffers();
     makePkKey(pk, pkKeyBuffer_);
     return engine_->exists(pkKeyBuffer_);
 }
 
+/**
+ * Read or default-construct the entity, apply the callback, then put the result.
+ * Synchronize externally if competing writers can modify the same row between the read and put.
+ */
 void upsert(const PK& pk, std::function<void(Entity &)> update) {
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     Entity entity = get(pk).value_or(Entity{});
@@ -204,6 +223,10 @@ void upsert(const PK& pk, std::function<void(Entity &)> update) {
     put(entity);
 }
 
+/**
+ * Move a row from the old key to the key in the replacement entity.
+ * The move preserves the existing RowId. Passing the same key uses ordinary put semantics.
+ */
 void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     const PK& newPk = entity.*PrimaryKeyPtr;

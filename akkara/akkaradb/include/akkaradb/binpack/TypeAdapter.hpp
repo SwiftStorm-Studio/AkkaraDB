@@ -84,6 +84,11 @@ namespace akkaradb::binpack {
         }
     } // namespace detail
 
+    /**
+     * Customization point for a type's BinPack representation.
+     * A specialization supplies a matching writer and reader. Readers advance the input span past the bytes they consume.
+     * Supply readInto when decoding into existing objects and estimateSize to reserve encode storage.
+     */
     template <typename T>
     struct TypeAdapter {
         static constexpr size_t fixedEncodedWidth = [] {

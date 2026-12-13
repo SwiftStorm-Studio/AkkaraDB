@@ -34,8 +34,10 @@
 #include <vector>
 
 namespace akkaradb::engine::server {
+    /** HTTP transport that serves requests against a borrowed engine. */
     class AKKARADB_API_SERVER_API HttpApiServer final : public IAkkApiTransport {
         public:
+            /** Construct the transport with the supplied API settings. */
             [[nodiscard]] static std::unique_ptr<HttpApiServer> create(AkkEngine& engine, AkkEngineOptions::ApiOptions options);
 
             ~HttpApiServer() override;
@@ -43,8 +45,11 @@ namespace akkaradb::engine::server {
             HttpApiServer(const HttpApiServer&) = delete;
             HttpApiServer& operator=(const HttpApiServer&) = delete;
 
+            /** Start the listener and accept connections. */
             void start() override;
+            /** Stop accepting connections and release the transport resources. */
             void close() override;
+            /** Return observed HTTP listener settings and activity counters. */
             [[nodiscard]] EngineStats::ApiStats stats() const noexcept override;
 
         private:

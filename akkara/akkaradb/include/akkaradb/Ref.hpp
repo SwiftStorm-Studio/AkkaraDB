@@ -27,8 +27,13 @@ namespace akkaradb::binpack {
 }
 
 namespace akkaradb {
+    /** Stable row identifier within a table. A primary-key move preserves it. */
     using RowId = uint64_t;
 
+    /**
+     * Entity field that can be edited until it is sealed.
+     * Assigning a different value to a sealed field throws. Reads from a typed table seal persisted fields.
+     */
     template <typename T>
     class Immutable {
         public:
@@ -41,12 +46,14 @@ namespace akkaradb {
             template <typename U> requires std::constructible_from<T, U&&>
             Immutable(U&& value) : value_{std::forward<U>(value)} {}
 
+            /** Construct a sealed field from decoded persistent data. */
             [[nodiscard]] static Immutable persisted(const T& value) {
                 Immutable out{value};
                 out.sealed_ = true;
                 return out;
             }
 
+            /** Move a decoded value into a sealed field. */
             [[nodiscard]] static Immutable persisted(T&& value) {
                 Immutable out{std::move(value)};
                 out.sealed_ = true;
@@ -107,7 +114,9 @@ namespace akkaradb {
                 return value_;
             }
 
+            /** Mark the field as persisted and disallow further changes to its value. */
             void seal() const noexcept { sealed_ = true; }
+            /** Return whether the field is sealed against changes. */
             [[nodiscard]] bool sealed() const noexcept { return sealed_; }
 
             [[nodiscard]] friend bool operator==(const Immutable&, const Immutable&) = default;
@@ -124,9 +133,11 @@ namespace akkaradb {
             mutable bool sealed_ = false;
     };
 
+    /** Alias for the persisted immutable field wrapper. */
     template <typename T>
     using Const = Immutable<T>;
 
+    /** Entity primary-key customization point. AKKARADB_REF_ENTITY provides the usual specialization. */
     template <typename T>
     struct RefTraits;
 
@@ -142,11 +153,13 @@ namespace akkaradb {
     template <typename T>
     inline constexpr bool hasRefTraits = HasRefTraits<T>::value;
 
+    /** Type-erased base for a table-backed reference binding. */
     class RefBindingBase {
         public:
             virtual ~RefBindingBase() = default;
     };
 
+    /** Typed lookup and write interface used by bound entity references. */
     template <typename T>
     class RefBinding : public RefBindingBase {
         public:
@@ -161,6 +174,7 @@ namespace akkaradb {
             virtual void put(const T& value) = 0;
     };
 
+    /** Registry that resolves reference bindings by entity type. */
     class RefBindingLookup {
         public:
             virtual ~RefBindingLookup() = default;
@@ -193,6 +207,10 @@ namespace akkaradb {
         struct RefAccess;
     }
 
+    /**
+     * Lazy reference to an entity by primary key or stable RowId.
+     * Dereferencing resolves the target through its binding. Mutable access marks the cached target dirty.
+     */
     template <typename T>
     class Ref {
         public:
@@ -202,6 +220,7 @@ namespace akkaradb {
             Ref() = default;
             explicit Ref(Key id) : key_{std::move(id)}, keyKnown_{true} {}
 
+            /** Construct an unloaded reference from a stable RowId. Zero leaves the RowId unset. */
             [[nodiscard]] static Ref fromRowId(RowId rowId) {
                 Ref out;
                 out.rowId_ = rowId;
@@ -246,21 +265,28 @@ namespace akkaradb {
                 return *this;
             }
 
+            /** Return the primary key, resolving it through the binding if only the RowId is known. */
             [[nodiscard]] const Key& id() const {
                 ensureKeyKnown();
                 return key_;
             }
 
+            /** Return whether the target entity is currently cached. */
             [[nodiscard]] bool loaded() const noexcept { return loaded_; }
+            /** Return whether the cached target is marked for write-back. */
             [[nodiscard]] bool dirty() const noexcept { return dirty_; }
+            /** Return whether a lookup binding is attached. */
             [[nodiscard]] bool attached() const noexcept { return binding_ != nullptr; }
+            /** Return whether the RowId is already known without performing a lookup. */
             [[nodiscard]] bool hasRowId() const noexcept { return rowIdKnown_; }
 
+            /** Return the RowId, resolving it through the binding if necessary. */
             [[nodiscard]] RowId rowId() const {
                 ensureRowIdKnown();
                 return rowId_;
             }
 
+            /** Attach a borrowed binding that must outlive any future resolution through this reference. */
             void attach(RefBinding<T>* binding) const noexcept { binding_ = binding; }
 
             void rememberRowId(RowId rowId) const noexcept {
@@ -270,6 +296,10 @@ namespace akkaradb {
 
             void markClean() const noexcept { dirty_ = false; }
 
+            /**
+             * Return the cached entity or load it through the binding.
+             * @throws std::runtime_error If resolution requires a missing binding or the target row is absent.
+             */
             [[nodiscard]] const T& value() const {
                 ensureLoaded();
                 return *value_;
@@ -372,9 +402,11 @@ namespace akkaradb {
         };
     }
 
+    /** Construct an unloaded reference from a primary key. */
     template <typename T>
     [[nodiscard]] Ref<T> ref(typename Ref<T>::Key id) { return Ref<T>{std::move(id)}; }
 
+    /** Construct a reference with a cached entity marked for write-back. */
     template <typename T>
     [[nodiscard]] Ref<T> ref(const T& value) { return Ref<T>{value}; }
 
@@ -413,6 +445,7 @@ namespace akkaradb {
     };
 } // namespace akkaradb
 
+/** Declare the entity type and primary-key member used to persist and resolve Ref values. */
 #define AKKARADB_REF_ENTITY(Type, Field) \
     template <> struct ::akkaradb::RefTraits<Type> { \
         using Key = std::remove_cv_t<decltype(Type::Field)>; \

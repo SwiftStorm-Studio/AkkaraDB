@@ -26,8 +26,10 @@
 #include <vector>
 
 namespace akkaradb::engine::server {
+    /** Coordinates the enabled API transports for a borrowed engine. */
     class AKKARADB_API_SERVER_API AkkApiServer final : public IAkkApiServer {
         public:
+            /** Construct a server using the requested transport backends. */
             [[nodiscard]] static std::unique_ptr<AkkApiServer> create(AkkEngine& engine, const AkkEngineOptions::ApiOptions& options);
 
             ~AkkApiServer() override;
@@ -35,8 +37,11 @@ namespace akkaradb::engine::server {
             AkkApiServer(const AkkApiServer&) = delete;
             AkkApiServer& operator=(const AkkApiServer&) = delete;
 
+            /** Start the configured transports. */
             void start() override;
+            /** Close the configured transports. */
             void close() override;
+            /** Collect listener settings and transport-specific statistics. */
             [[nodiscard]] EngineStats::ApiStats stats() const noexcept override;
 
         private:
