@@ -17,6 +17,7 @@
 #include "detail/Hash.hpp"
 #include "detail/FieldValue.hpp"
 #include "detail/query/QueryPipeline.hpp"
+#include "detail/query/DistributedQuery.hpp"
 #include "detail/query/QueryReadContext.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
@@ -457,6 +458,33 @@ namespace akkaradb {
     #include "detail/query/AotQueryView.hpp"
     #include "detail/query/Join.hpp"
 
+    /**
+     * Register a trusted precompiled module for this table on the local engine.
+     * Install it on every potential owner before issuing distributed queries.
+     * The implementation must remain loaded until the engine has closed.
+     */
+    template <typename Module>
+    void installQueryModule() const {
+        static_assert(std::same_as<typename Module::Input, Entity>);
+        engine::detail::QueryIndexReader::installModule(*engine_, query::detail::makeModule<Module>(pkPrefix_));
+    }
+
+    /** Run an installed filter, projection, reduction or ordered Top-K at one global snapshot. */
+    template <typename Module>
+    [[nodiscard]] auto distributedQuery(const typename Module::Capture& capture, query::DistributedOptions options = {}) const {
+        static_assert(!requires { typename Module::Right; }, "Use distributedJoin for a two-table module");
+        return modulePipeline<Module>(capture, options, std::nullopt);
+    }
+
+    /** Broadcast the bounded right input at the same read cut and evaluate matching pairs on left owners. */
+    template <typename Module, auto RightKey>
+    [[nodiscard]] auto distributedJoin(const PackedTable<RightKey>& right, const typename Module::Capture& capture,
+        query::DistributedOptions options = {}) const {
+        static_assert(std::same_as<typename Module::Right, typename PackedTable<RightKey>::Entity>);
+        if (engine_ != right.engine_) { throw std::invalid_argument("Cluster query: join tables require the same engine"); }
+        return modulePipeline<Module>(capture, options, right.pkPrefix_);
+    }
+
     /** Return the table name as a view borrowed from this handle. */
     [[nodiscard]] std::string_view tableName() const noexcept { return tableName_; }
     /** Access the underlying raw engine borrowed from the database. */
@@ -471,6 +499,18 @@ namespace akkaradb {
     friend class AkkaraDB;
     template <auto>
     friend class PackedTable;
+
+    template <typename Module>
+    [[nodiscard]] auto modulePipeline(const typename Module::Capture& capture, query::DistributedOptions options,
+        std::optional<engine::detail::QueryModule::Prefix> right) const {
+        static_assert(std::same_as<typename Module::Input, Entity>);
+        using Output = typename Module::Output;
+        return query::detail::makeQueryPipeline<Output>([db = engine_, module = query::detail::makeModule<Module>(pkPrefix_),
+            bytes = binpack::BinPack::encode(capture), right, options](auto&& yield, size_t goal = query::detail::unlimitedQueryRows) {
+            return engine::detail::QueryIndexReader::visitModule(*db, module, right, bytes, options, goal,
+                [&](engine::detail::ModuleView value) { return yield(query::detail::decodeModuleValue<Output>(value)); });
+        });
+    }
 
 
     engine::AkkEngine* engine_ = nullptr;

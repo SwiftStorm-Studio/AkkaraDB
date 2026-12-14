@@ -10,6 +10,7 @@
 #pragma once
 
 #include "akk/engine/AkkEngine.hpp"
+#include "akk/engine/detail/QueryModule.hpp"
 #include <array>
 #include <bit>
 
@@ -42,6 +43,10 @@ namespace akkaradb::engine::detail {
             };
 
             [[nodiscard]] static bool supported(const AkkEngine& engine) noexcept;
+            static void installModule(AkkEngine& engine, QueryModule module);
+            static bool visitModule(AkkEngine& engine, const QueryModule& module,
+                std::optional<QueryModule::Prefix> right, ModuleView capture, query::DistributedOptions options,
+                size_t goal, const std::function<bool(ModuleView)>& yield);
             [[nodiscard]] static bool clustered(const AkkEngine& engine) noexcept;
             [[nodiscard]] static bool supportsClusterTransactions(const AkkEngine& engine) noexcept;
             [[nodiscard]] static bool supportsDistributedIndexes(const AkkEngine& engine) noexcept;

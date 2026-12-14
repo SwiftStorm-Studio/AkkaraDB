@@ -9,7 +9,7 @@
 
 // Included inside AkkEngine::Impl: cluster read authority, snapshots and cursors.
 enum class QueryAction : uint8_t { SCAN, COUNT, HISTORY, GET_AT, NEXT, CLOSE, PIN, KEEP_ALIVE,
-    SNAPSHOT_SCAN, SNAPSHOT_COUNT, VALIDATE, ACTIVATE, STRIPE_REVISIONS };
+    SNAPSHOT_SCAN, SNAPSHOT_COUNT, VALIDATE, ACTIVATE, STRIPE_REVISIONS, SNAPSHOT_MODULE };
 static constexpr size_t QUERY_PAGE_BYTES = 1024 * 1024;
 // The previously unused sequence word in range-scan requests carries an
 // optional key-only bit and an owner row cap. Older owners return full rows.
@@ -39,6 +39,7 @@ struct RemoteQueryPins {
         }
     }
 };
+#include "ClusterQueryModules.inc"
 struct QuerySession {
     std::mutex mutex;
     std::chrono::steady_clock::time_point expires;
@@ -46,6 +47,8 @@ struct QuerySession {
     uint64_t epoch = 0;
     bool awaitingAcceptance = false, validated = false, countOnly = false, prepared = false;
     std::vector<QuerySnapshotStamp> stamps;
+    std::atomic<bool> cancelled{false};
+    std::optional<ModuleInvocation> module;
     bool streaming = false, pinOnly = false, started = false, finished = false, failed = false;
     uint64_t nextOffset = 0, replayOffset = UINT64_MAX;
     size_t recordOffset = 0;
@@ -285,7 +288,7 @@ core::ArenaGenerator<std::vector<uint8_t>> encodeQueryRecords(core::ArenaGenerat
 
 cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request) {
     const auto& input = request.entries.at(0);
-    if (input.value.empty() || input.value[0] > static_cast<uint8_t>(QueryAction::STRIPE_REVISIONS)) {
+    if (input.value.empty() || input.value[0] > static_cast<uint8_t>(QueryAction::SNAPSHOT_MODULE)) {
         throw std::invalid_argument("Cluster query: malformed action");
     }
     const auto action = static_cast<QueryAction>(input.value[0]);
@@ -351,6 +354,7 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
         const bool malformed = action == QueryAction::NEXT
             ? !pullU64(input.value, position, offset) || position != input.value.size()
             : action == QueryAction::VALIDATE ? input.value.size() != 2 && input.value.size() != 18
+            : action == QueryAction::ACTIVATE ? false
             : input.value.size() != 1;
         if (!input.key.empty() || malformed) {
             throw std::invalid_argument("Cluster query: malformed cursor request");
@@ -364,7 +368,10 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
                 throw std::runtime_error("Cluster query: cursor is expired or unknown");
             }
             session = it->second;
-            if (action == QueryAction::CLOSE) { querySessions.erase(it); }
+            if (action == QueryAction::CLOSE) {
+                session->cancelled.store(true, std::memory_order_relaxed);
+                querySessions.erase(it);
+            }
         }
         if (action == QueryAction::CLOSE) { return response; }
         std::lock_guard lock{session->mutex};
@@ -389,6 +396,19 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
         }
         if (action == QueryAction::ACTIVATE) {
             if (!session->awaitingAcceptance || !session->validated) { throw std::invalid_argument("Cluster query: snapshot is not validated"); }
+            if (session->module) {
+                auto& call = *session->module;
+                const auto right = ModuleView{input.value}.subspan(1);
+                if (!(call.module.descriptor.capabilities & Module::join) && !right.empty()) {
+                    throw std::invalid_argument("Cluster query: unexpected join input");
+                }
+                chargeModuleBytes(call.budget, right.size());
+                for (auto check = right; !check.empty();) { (void)nextModuleValue(check); }
+                call.right.assign_range(right);
+                session->producer = runModule(std::move(session->producer), std::move(call), session->cancelled);
+                session->module.reset();
+            }
+            else if (input.value.size() != 1) { throw std::invalid_argument("Cluster query: unexpected activation data"); }
             session->awaitingAcceptance = false;
             if (session->epoch != clusterRuntime->configurationEpoch()) { throw std::runtime_error("Cluster query: configuration changed before activation"); }
             if (session->countOnly || session->prepared) {
@@ -461,7 +481,8 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
         throw std::invalid_argument("Cluster query: malformed open request");
     }
     const auto readMode = static_cast<cluster::ClusterReadMode>(input.value[1]);
-    const bool snapshot = action == QueryAction::SNAPSHOT_SCAN || action == QueryAction::SNAPSHOT_COUNT;
+    const bool snapshot = action == QueryAction::SNAPSHOT_SCAN || action == QueryAction::SNAPSHOT_COUNT ||
+        action == QueryAction::SNAPSHOT_MODULE;
     const bool countOnly = action == QueryAction::COUNT || action == QueryAction::SNAPSHOT_COUNT;
     if (snapshot && readMode != cluster::ClusterReadMode::OWNER_LINEARIZABLE) {
         throw std::invalid_argument("Cluster query: global snapshot requires authoritative reads");
@@ -491,7 +512,16 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
         }
     }
     OffsetProjection projection;
-    if (position != input.value.size()) {
+    std::optional<ModuleInvocation> invocation;
+    if (action == QueryAction::SNAPSHOT_MODULE) {
+        if (seq || input.key.size() != Module::Prefix{}.size() || end != moduleRangeEnd(input.key)) {
+            throw std::invalid_argument("Cluster query: invalid module scan bounds");
+        }
+        Module::Prefix table;
+        std::ranges::copy(input.key, table.begin());
+        invocation = prepareModule(table, ModuleView{input.value}.subspan(position));
+    }
+    else if (position != input.value.size()) {
         if ((action != QueryAction::SCAN && action != QueryAction::SNAPSHOT_SCAN) || (seq & QUERY_KEYS_ONLY) ||
             !pullU32(input.value, position, projection.magic) || !pullU32(input.value, position, projection.fieldCount) ||
             !pullU64(input.value, position, projection.mask)) {
@@ -578,6 +608,7 @@ cluster::ForwardResponse receiveReadQuery(const cluster::ForwardRequest& request
                 stripe, partition && !usesPartitionRaft(), std::move(gcPin), epoch, scanOptions, projection);
         }
         if (streaming) {
+            session->module = std::move(invocation);
             session->awaitingAcceptance = snapshot;
             session->countOnly = countOnly;
             session->prepared = snapshot && static_cast<cluster::QueryResultMode>(input.value[2]) == cluster::QueryResultMode::PREPARED;
@@ -677,12 +708,14 @@ std::vector<uint64_t> queryTargets(std::span<const uint8_t> key, bool range) {
 }
 
 cluster::ForwardRequest openQueryRequest(QueryAction action, std::span<const uint8_t> key,
-    std::span<const uint8_t> end, uint64_t seq, std::span<const uint16_t> partitions = {}, OffsetProjection projection = {}) {
+    std::span<const uint8_t> end, uint64_t seq, std::span<const uint16_t> partitions = {}, OffsetProjection projection = {},
+    ModuleView module = {}) {
     cluster::ForwardRequest request;
     auto& entry = request.entries.emplace_back();
     entry.key.assign(key.begin(), key.end());
     entry.value.push_back(static_cast<uint8_t>(action));
-    const bool snapshot = action == QueryAction::SNAPSHOT_SCAN || action == QueryAction::SNAPSHOT_COUNT;
+    const bool snapshot = action == QueryAction::SNAPSHOT_SCAN || action == QueryAction::SNAPSHOT_COUNT ||
+        action == QueryAction::SNAPSHOT_MODULE;
     entry.value.push_back(static_cast<uint8_t>(snapshot ? cluster::ClusterReadMode::OWNER_LINEARIZABLE : opts.cluster.runtime.readMode));
     entry.value.push_back(static_cast<uint8_t>(opts.cluster.runtime.queryResultMode));
     pushU64(entry.value, clusterRuntime->configurationEpoch());
@@ -704,6 +737,7 @@ cluster::ForwardRequest openQueryRequest(QueryAction action, std::span<const uin
                 (static_cast<uint32_t>(projection.width) << 8) | (projection.signedOrder ? 1U << 16 : 0));
         }
     }
+    entry.value.insert(entry.value.end(), module.begin(), module.end());
     return request;
 }
 
@@ -792,11 +826,6 @@ struct QueryReader {
             prefetchLease = std::move(lease); prefetched = std::move(future);
         }
     }
-    cluster::ForwardResponse control(QueryAction action) {
-        cluster::ForwardRequest request; request.deduplicationId.nonce = token;
-        request.entries.push_back({{}, {static_cast<uint8_t>(action)}});
-        return engine->sendReadQuery(target, std::move(request));
-    }
     bool validate(bool singleSource, const std::optional<cluster::ClusterTransactionId>& barrier = {}) {
         cluster::ForwardRequest request; request.deduplicationId.nonce = token;
         auto& value = request.entries.emplace_back().value;
@@ -806,8 +835,13 @@ struct QueryReader {
         if (response.value.size() != 1 || response.value[0] > 1) { throw std::runtime_error("Cluster query: invalid validation response"); }
         return response.value[0] != 0;
     }
-    uint64_t activate(bool countOnly) {
-        const auto response = control(QueryAction::ACTIVATE);
+    uint64_t activate(bool countOnly, std::span<const uint8_t> module = {}) {
+        cluster::ForwardRequest request;
+        request.deduplicationId.nonce = token;
+        auto& value = request.entries.emplace_back().value;
+        value.push_back(static_cast<uint8_t>(QueryAction::ACTIVATE));
+        value.insert(value.end(), module.begin(), module.end());
+        const auto response = engine->sendReadQuery(target, std::move(request));
         size_t cursor = countOnly ? 0 : token.size();
         uint64_t count = 0;
         if (countOnly) {
@@ -883,6 +917,7 @@ struct GlobalQueryRange {
     bool countOnly = false;
     uint64_t scanOptions = 0;
     OffsetProjection projection = {};
+    ModuleView module = {};
 
     [[nodiscard]] bool empty() const { return !end.empty() && compareKey(start, end) == 0; }
 };
@@ -897,7 +932,8 @@ using GlobalQueryReaders = std::vector<std::unique_ptr<QueryReader>>;
     return std::nullopt;
 }
 
-std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQueryRange> ranges) {
+std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQueryRange> ranges,
+    std::stop_token cancellation = {}) {
     cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.forwardingTimeoutMs,
         [this] { return placementClosing(); }};
     if (std::ranges::all_of(ranges, &GlobalQueryRange::empty)) { return std::vector<GlobalQueryReaders>(ranges.size()); }
@@ -911,6 +947,7 @@ std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQ
     }
     for (;;) {
         cluster::detail::ReconfigurationDeadline::check();
+        if (cancellation.stop_requested()) { throw std::runtime_error("Cluster query: cancelled"); }
         const auto epoch = clusterRuntime->configurationEpoch();
         struct Source { size_t range; PartitionRangeTarget target; };
         std::vector<Source> sources;
@@ -927,8 +964,9 @@ std::vector<GlobalQueryReaders> prepareGlobalQueryRanges(std::span<const GlobalQ
             const auto& [index, target] = sources[slot];
             const auto& range = ranges[index];
             readers[slot] = std::make_unique<QueryReader>(*this, target.node, openQueryRequest(
-                range.countOnly ? QueryAction::SNAPSHOT_COUNT : QueryAction::SNAPSHOT_SCAN,
-                range.start, range.end, range.scanOptions, target.partitions, range.projection), range.projection);
+                !range.module.empty() ? QueryAction::SNAPSHOT_MODULE :
+                    (range.countOnly ? QueryAction::SNAPSHOT_COUNT : QueryAction::SNAPSHOT_SCAN),
+                range.start, range.end, range.scanOptions, target.partitions, range.projection, range.module), range.projection);
         }, context.deadline);
         // Validate after every range is pinned. Two cursors on one owner can
         // still have different cuts, so only a single cursor can use the shortcut.

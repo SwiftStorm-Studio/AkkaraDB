@@ -12,6 +12,8 @@
 #include "akk/engine/detail/QueryIndexReader.hpp"
 
 namespace akkaradb::engine {
+    #include "detail/DistributedModuleRead.inc"
+
     std::optional<std::vector<uint8_t>> AkkEngine::Impl::get(std::span<const uint8_t> key) {
         PointReadAdmission read{*this};
         // Standalone lookups without a recovery barrier check in getValueInternal.

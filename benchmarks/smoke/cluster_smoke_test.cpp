@@ -8774,6 +8774,7 @@ namespace {
 #include "detail/cluster_nonraft_requests_test.inc"
 #include "detail/cluster_local_request_test.inc"
 #include "detail/cluster_global_queries_test.inc"
+#include "detail/cluster_query_modules_test.inc"
 #include "detail/cluster_retention_and_failure_test.inc"
 #include "detail/cluster_p1_regressions_test.inc"
 #include "detail/cluster_commit_visibility_test.inc"
@@ -9195,6 +9196,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-consistency") { runGlobalQueryConsistencyTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-delivery") { runGlobalQueryDeliveryTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-projection") { testDistributedProjection(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--global-query-modules") {
+            testDistributedModules(true);
+            testDistributedModules(false);
+            return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-mirror") { runGlobalQueryMirrorTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-stripe") { runGlobalQueryStripeTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-queries") {

@@ -5000,12 +5000,10 @@ cannot use an owner row cap. Distributed secondary-index pushdown requires a
 shared coverage proof across index and primary owners.
 
 Distributed secondary equality and integral ranges are available for
-explicitly declared distributed indexed tables. Computed projections, partial
-aggregations beyond count and eligible integer extrema, and distributed top-K
-beyond ascending primary-key order are future work. Cluster JOIN currently uses the
-coordinator's read-only transaction path. Owner-side JOIN execution and
-cross-owner index probes would require the same read cut and coverage
-throughout the plan.
+explicitly declared distributed indexed tables. Ordinary cluster JOIN uses
+the coordinator's read-only transaction path. The explicit module API below
+supports computed owner projections, mergeable aggregates, custom ordered
+Top-K and broadcast inner joins under a global snapshot.
 
 The internal query reader can prepare two related ranges on a single
 `GLOBAL_SNAPSHOT` read cut. All owner cursors are pinned before their
@@ -5054,51 +5052,93 @@ assigns new stable row IDs. A failed or oversized import never publishes
 a partial target. Use the packed-table APIs for these namespaces so that
 the readiness and posting invariants participate in every mutation.
 
-#### Proposed distributed operation descriptors
+#### Precompiled query modules
 
-A future extension needs owner capability negotiation before the coordinator
-opens a pushed-down scan. Its versioned descriptor would carry the schema
-fingerprint, partition ownership epoch and read-cut identity alongside
-validated index bounds, field paths, aggregate or ordering descriptors,
-resource limits, deadline, and cancellation identity. Owners would validate
-each supported operation and its bounds before admitting the cursor.
-An unsupported owner can use the existing range scan when the coordinator
-can complete the operation under the same read-cut contract. If negotiation
-or a prepared operation fails after a cursor becomes visible, the coordinator
-would close that cursor and propagate the error.
+Compile a trusted C++ module into the application. Register it at startup on
+every engine that can own the table. The registry is scoped to the engine
+and table prefix. Identical registration is idempotent. A conflicting
+registration for the same ID fails. Use a new ID when two versions need to
+coexist during a rolling upgrade. The code must outlive the engine.
 
-Partial aggregation would admit operations only when merging owner states
-preserves the declared aggregate contract, including empty partitions,
-overflow, and floating-point order. A distributed ordered cap would require
-owners to apply every filter that affects eligibility before they cap results,
-and to use the same ordering and primary-key tie-breaking as the coordinator.
-Capability negotiation and these descriptors remain unimplemented.
+```cpp
+struct Sale { uint64_t id; int64_t cents; };
+struct LargestSales {
+    using Input = Sale;
+    using Capture = int64_t;
+    using Output = std::pair<uint64_t, int64_t>;
+    static constexpr uint64_t id = 101, version = 1, schemaFingerprint = 0x5101;
 
-#### Proposed precompiled remote module contract
+    static std::optional<Output> map(const Input& sale, Capture minimum) {
+        if (sale.cents < minimum) { return std::nullopt; }
+        return Output{sale.id, sale.cents};
+    }
+    static bool before(const Output& a, const Output& b) { return a.second > b.second; }
+};
 
-Cluster queries currently transmit bounds and built-in operation parameters.
-The proposed remote module registry is an administrator-controlled deployment
-feature. Its manifest binds the query ID, module version, content hash,
-ABI version, target architecture, compiler and standard-library compatibility,
-schema fingerprint, capture schema, declared operations, and resource ceilings.
-A deployment publishes the verified manifest and its matching artifact to
-permitted owners before it enables requests for that version.
+// At startup on each potential owner.
+auto sales = db->table<&Sale::id>("sales");
+sales.installQueryModule<LargestSales>();
 
-A request would contain an authorized query ID and version, the expected
-manifest identity, and bounded capture bytes. Each owner would check its
-registry, caller access, compatibility, and capture validity before preparing
-execution. Capture decoding would be bounded in size and nesting and require
-complete consumption. The coordinator would select one compatible version
-across owners before opening the remote execution session. Missing or
-incompatible modules would keep a coordinator execution path when one is
-available under the same consistency contract, or fail the request.
+// On the coordinator, take the ten largest sales of at least 500 cents.
+auto rows = sales.distributedQuery<LargestSales>(500, {.topK = 10}).toVector();
+```
 
-The execution interface would restrict storage access to the admitted
-snapshot, schema, and operation descriptors. A separate worker process with
-operating-system memory, CPU, and capability limits is the proposed isolation
-boundary. The supervisor would own the reservation, deadline, result window,
-and cleanup. Owner failures or lease expiration would cancel the session and
-surface an error. Registry and worker support remain unimplemented.
+The application assigns a nonzero ID, version and schema fingerprint.
+The fingerprint identifies the BinPack schemas for the input, optional
+right input, capture and output. Update it when those contracts change.
+Change the version whenever the computation or ordering changes. Owners
+check these declarations by equality. The administrator verifies and
+deploys matching code. Modules run in the node process with its privileges.
+Only data crosses the wire. A remote request cannot install code.
+
+Module queries require `GLOBAL_SNAPSHOT`. The module scan request carries
+snapshot bounds, epoch and partition coverage. Its extension contains eight
+little-endian 64-bit words for ID, version, module ABI, schema fingerprint,
+architecture, compiler and standard library tag, capture codec and
+capabilities. ABI 1 uses BinPack codec 1. The operation bits are projection
+(1), join (2), reduction (4) and ordering (8). The next three 64-bit words
+specify the output limit, buffer budget and capture byte length, followed
+by the capture bytes. Each owner checks the table-specific registration,
+descriptor, bounds, resource admission and complete capture decoding before
+pinning its source. Legacy or incompatible owners fail the request.
+
+Captures are serialized when building the pipeline and decoded once per
+owner cursor. Each traversal pins a fresh read cut and validates all sources
+before activation. Implement pure,
+thread-safe callbacks over the supplied values. An empty optional from
+`map` filters out a row. Downstream filters run at the coordinator and
+prevent early limits from passing through them.
+
+- Plain projections preserve primary-key order. Safe owner limits apply
+  after filtering.
+- For partial aggregation, supply `static Output merge(const Output&, const Output&)`.
+  Each nonempty owner emits one state. The coordinator combines the states
+  into one result. Empty input produces no result. Merge must be associative
+  and commutative under its actual precision and overflow rules.
+- For ordering, supply a strict weak ordering `before` and a positive
+  `topK`. Owners retain their best K results in bounded heaps. The coordinator
+  merges sorted streams and enforces the global K. Ties follow left and then
+  right primary-key order. Ordering and reduction are mutually exclusive.
+- For an inner join, add a `Right` type and implement
+  `map(const Input&, const Right&, const Capture&)`. Call
+  `sales.distributedJoin<Module>(tags, capture, options)` on tables sharing
+  one engine. The coordinator pins both tables at the same read cut and
+  broadcasts right values in key order during activation. Each value has a
+  64-bit byte length followed by its BinPack encoding. Left owners evaluate
+  each pair, preserving duplicates. The broadcast and serialized capture
+  together must fit the forwarding payload budget (4 MiB less framing)
+  and the chosen buffer limit.
+
+`DistributedOptions::bufferBytes` defaults to 8 MiB. Each owner reserves
+that amount against its local query spool limit. Encoded inputs, retained
+Top-K rows and partial states are bounded. The coordinator limits broadcast
+data and merge heads. Normal query pages, decoded temporaries and callback
+allocations are separate. Exceeding a budget raises an error. Both prepared
+spooling and streaming delivery use the existing cursor protocol.
+`DistributedOptions::cancellation` accepts a stop token. Cancellation closes
+active left cursors and is checked between callbacks and during coordinator
+traversal. An in-flight callback can finish. Early exit and exceptions release
+readers. Cursor expiry reclaims unreachable sessions.
 
 #### Binding boundary
 
