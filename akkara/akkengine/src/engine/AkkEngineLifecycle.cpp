@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineLifecycle.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     std::unique_ptr<AkkEngine> AkkEngine::Impl::create(AkkEngineOptions options) {

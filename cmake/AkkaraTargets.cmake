@@ -87,7 +87,9 @@ add_custom_target(akkaradb_increment_revision
         COMMENT "Incrementing AkkaraDB build revision"
         VERBATIM
 )
-add_dependencies(akkaradb akkaradb_increment_revision)
+if(NOT AKKARADB_PGO_TRAINING_BUILD)
+    add_dependencies(akkaradb akkaradb_increment_revision)
+endif()
 
 set(AKKARADB_CRC32C_SSE42_SOURCE "${AKKENGINE_SRC_DIR}/cpu/crc32c/CRC32CX86SSE42.cpp")
 set(AKKARADB_CRC32C_AVX2_SOURCE "${AKKENGINE_SRC_DIR}/cpu/crc32c/CRC32CX86AVX2.cpp")
@@ -134,6 +136,7 @@ endif()
 target_include_directories(akkaradb
         PRIVATE
         ${AKKENGINE_PRIVATE_INCLUDE_DIR}
+        ${AKKENGINE_SRC_DIR}/engine/detail
         PUBLIC
         $<BUILD_INTERFACE:${AKKARADB_INCLUDE_DIR}>
         $<BUILD_INTERFACE:${AKKENGINE_INCLUDE_DIR}>

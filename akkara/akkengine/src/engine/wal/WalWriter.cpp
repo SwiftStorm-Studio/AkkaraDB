@@ -13,8 +13,8 @@
 #include "akk/core/record/KeyFingerprint.hpp"
 #include "akk/cpu/CRC32C.hpp"
 #include "akk/engine/wal/WalFraming.hpp"
-#include "WalCheckpoint.hpp"
-#include "WalGenerations.hpp"
+#include "akk/engine/wal/detail/WalCheckpoint.hpp"
+#include "akk/engine/wal/detail/WalGenerations.hpp"
 
 #include <algorithm>
 #include <array>

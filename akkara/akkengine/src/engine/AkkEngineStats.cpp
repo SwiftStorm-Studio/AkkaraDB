@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineStats.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     EngineStats AkkEngine::Impl::stats() noexcept {

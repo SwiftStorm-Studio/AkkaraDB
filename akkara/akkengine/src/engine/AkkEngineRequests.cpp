@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineRequests.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     cluster::ClusterRequestId AkkEngine::Impl::newRequestId(uint64_t retentionMs) {

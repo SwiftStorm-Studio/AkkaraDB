@@ -18,8 +18,8 @@
 #include "akk/engine/cluster/detail/ReplicationTransfer.hpp"
 #include "akk/cpu/CRC32C.hpp"
 #include "akk/crypto/Random.hpp"
-#include "PartitionSnapshotSpool.hpp"
-#include "AuthoritySnapshotFile.hpp"
+#include "akk/engine/cluster/detail/PartitionSnapshotSpool.hpp"
+#include "akk/engine/cluster/detail/AuthoritySnapshotFile.hpp"
 #include "akk/engine/cluster/detail/EngineSnapshot.hpp"
 
 #include <array>

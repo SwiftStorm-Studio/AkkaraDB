@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 4.1)
+project(AkkaraOpenSSLBootstrap NONE)
+include(ExternalProject)
+ExternalProject_Add(openssl
+        URL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+        URL_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        CONFIGURE_COMMAND "@CMAKE_COMMAND@" -E env "CC=@openssl_compiler@"
+            "@PERL_EXECUTABLE@" <SOURCE_DIR>/Configure @openssl_platform@ @openssl_options@ "--prefix=@prefix@"
+        BUILD_COMMAND "@openssl_make@" @openssl_build_args@ build_libs
+        INSTALL_COMMAND "@CMAKE_COMMAND@" "-DOPENSSL_SOURCE=<SOURCE_DIR>" "-DOPENSSL_BUILD=<BINARY_DIR>"
+            "-DOPENSSL_PREFIX=@prefix@" "-DOPENSSL_CRYPTO=@openssl_crypto@" "-DOPENSSL_SSL=@openssl_ssl@"
+            -P "@CMAKE_CURRENT_FUNCTION_LIST_DIR@/InstallOpenSSL.cmake"
+        LOG_DOWNLOAD ON LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON
+        LOG_OUTPUT_ON_FAILURE ON)

@@ -1,0 +1,19 @@
+if (NOT TARGET OpenSSL::Crypto)
+    add_library(OpenSSL::Crypto STATIC IMPORTED)
+    set_target_properties(OpenSSL::Crypto PROPERTIES
+            IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/lib/akkaradb-openssl/@AKKARADB_OPENSSL_CRYPTO_NAME@"
+            INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include")
+    if (WIN32)
+        set_property(TARGET OpenSSL::Crypto PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 crypt32)
+    else ()
+        find_dependency(Threads)
+        set_property(TARGET OpenSSL::Crypto PROPERTY INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS}")
+    endif ()
+endif ()
+if (NOT TARGET OpenSSL::SSL)
+    add_library(OpenSSL::SSL STATIC IMPORTED)
+    set_target_properties(OpenSSL::SSL PROPERTIES
+            IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/lib/akkaradb-openssl/@AKKARADB_OPENSSL_SSL_NAME@"
+            INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
+            INTERFACE_LINK_LIBRARIES OpenSSL::Crypto)
+endif ()

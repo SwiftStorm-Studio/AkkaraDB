@@ -48,7 +48,7 @@ namespace akkaradb::engine::memtable {
         size_t dataArenaMaxBlockSize,
         size_t generatorArenaInitialBlockSize,
         size_t generatorArenaMaxBlockSize,
-        MemTableBackendOptions backendOptions
+        const MemTableBackendOptions& backendOptions
     )
         : dataArena_{dataArenaInitialBlockSize, dataArenaMaxBlockSize},
           generatorArenaInitialBlockSize_{generatorArenaInitialBlockSize},
@@ -91,7 +91,7 @@ namespace akkaradb::engine::memtable {
         const size_t slotBytes = static_cast<size_t>(maxVersionsPerKey_) * sizeof(std::atomic<const core::OwnedRecord*>);
         const size_t bytes = sizeof(VersionChain) + slotBytes;
         std::byte* mem = dataArena_.allocate(bytes, alignof(VersionChain));
-        VersionChain* chain = new(mem) VersionChain{};
+        auto* chain = new(mem) VersionChain{};
         chain->history.sequenceOrdered = sequenceOrderedVersions_;
         if (retainAllVersions_) { chain->history.append(initialRecord, dataArena_, bytes_); }
         chain->capacity = maxVersionsPerKey_;
@@ -105,11 +105,11 @@ namespace akkaradb::engine::memtable {
         return chain;
     }
 
-    SkipListMemTable::Node* SkipListMemTable::newNode(const core::OwnedRecord* initialRecord, uint8_t level) {
+    SkipListMemTable::Node* SkipListMemTable::newNode(const OwnedRecord* initialRecord, uint8_t level) {
         const size_t bytes = sizeof(Node) + static_cast<size_t>(level) * sizeof(std::atomic<Node*>);
         std::byte* mem = dataArena_.allocate(bytes, alignof(Node));
         VersionChain* chain = initialRecord != nullptr ? makeChain(initialRecord) : nullptr;
-        Node* node = new(mem) Node{level, initialRecord, chain};
+        auto node = new(mem) Node{level, initialRecord, chain};
         if (initialRecord != nullptr) {
             node->keyLength = initialRecord->hdr.kLen;
             node->keyPrefix = SearchKey{initialRecord->key()}.prefix;
@@ -120,7 +120,7 @@ namespace akkaradb::engine::memtable {
         return node;
     }
 
-    core::OwnedRecord* SkipListMemTable::makeRecord(
+    OwnedRecord* SkipListMemTable::makeRecord(
         std::span<const uint8_t> key,
         std::span<const uint8_t> value,
         uint64_t seq,
@@ -128,20 +128,21 @@ namespace akkaradb::engine::memtable {
         uint64_t precomputedFp64,
         uint64_t precomputedMk
     ) {
-        const uint64_t fp64 = precomputedFp64 != 0 ? precomputedFp64 : (key.empty() ? 0 : core::computeKeyFp64(key.data(), key.size()));
-        const uint64_t mini = precomputedMk != 0 ? precomputedMk : (key.empty() ? 0 : core::buildMiniKey(key.data(), key.size()));
+        const uint64_t fp64 = precomputedFp64 != 0 ? precomputedFp64 : key.empty() ? 0 : computeKeyFp64(key.data(), key.size());
+        const uint64_t mini = precomputedMk != 0 ? precomputedMk : key.empty() ? 0 : buildMiniKey(key.data(), key.size());
 
-        std::byte* mem = dataArena_.allocate(sizeof(core::OwnedRecord), alignof(core::OwnedRecord));
-        core::OwnedRecord* record = new(mem) core::OwnedRecord{};
-        core::OwnedRecord::createInplace(*record, key, value, seq, flags, dataArena_, fp64, mini);
-        bytes_.fetch_add(sizeof(core::OwnedRecord) + key.size() + value.size(), std::memory_order_relaxed);
+        std::byte* mem = dataArena_.allocate(sizeof(OwnedRecord), alignof(OwnedRecord));
+        auto* record = new(mem) OwnedRecord{};
+        OwnedRecord::createInplace(*record, key, value, seq, flags, dataArena_, fp64, mini);
+        const size_t arenaPayloadBytes = record->data.isArena() ? record->data.size() : 0;
+        bytes_.fetch_add(sizeof(OwnedRecord) + arenaPayloadBytes, std::memory_order_relaxed);
         return record;
     }
 
     int SkipListMemTable::compareNodeKey(const Node* node, const SearchKey& key) noexcept {
         for (size_t i = 0; i < node->keyPrefix.size(); ++i) { if (node->keyPrefix[i] != key.prefix[i]) { return node->keyPrefix[i] < key.prefix[i] ? -1 : 1; } }
         const size_t minLength = std::min(static_cast<size_t>(node->keyLength), key.bytes.size());
-        constexpr size_t cachedBytes = sizeof(node->keyPrefix);
+        constexpr auto cachedBytes = sizeof(node->keyPrefix);
         if (minLength > cachedBytes) {
             const int cmp = std::memcmp(node->keyRecord->key().data() + cachedBytes, key.bytes.data() + cachedBytes, minLength - cachedBytes);
             if (cmp != 0) { return cmp < 0 ? -1 : 1; }
@@ -197,7 +198,7 @@ namespace akkaradb::engine::memtable {
         return next;
     }
 
-    void SkipListMemTable::appendVersion(VersionChain* chain, const core::OwnedRecord* record, std::atomic<size_t>& entries) {
+    void SkipListMemTable::appendVersion(VersionChain* chain, const OwnedRecord* record, std::atomic<size_t>& entries) {
         if (retainAllVersions_) {
             chain->history.append(record, dataArena_, bytes_);
             entries.fetch_add(1, std::memory_order_relaxed);
@@ -209,7 +210,8 @@ namespace akkaradb::engine::memtable {
             auto count = chain->count.load(std::memory_order_relaxed);
             const bool grew = detail::insertSequenceOrdered(chain->capacity, head, count, record,
                 [&](uint16_t index) { return chain->ring()[index].load(std::memory_order_relaxed); },
-                [&](uint16_t index, const core::OwnedRecord* value) { chain->ring()[index].store(value, std::memory_order_relaxed); });
+                [&](uint16_t index, const OwnedRecord* value) { chain->ring()[index].store(value, std::memory_order_relaxed); }
+            );
             chain->head.store(head, std::memory_order_relaxed);
             chain->count.store(count, std::memory_order_relaxed);
             if (grew) { entries.fetch_add(1, std::memory_order_relaxed); }
@@ -220,7 +222,7 @@ namespace akkaradb::engine::memtable {
         const uint16_t capacity = chain->capacity;
         const uint16_t prevHead = chain->head.load(std::memory_order_relaxed);
         const uint16_t prevCount = chain->count.load(std::memory_order_relaxed);
-        const uint16_t nextHead = static_cast<uint16_t>((prevHead + 1) % capacity);
+        const auto nextHead = static_cast<uint16_t>((prevHead + 1) % capacity);
         chain->ring()[nextHead].store(record, std::memory_order_release);
         if (prevCount < capacity) {
             chain->count.store(static_cast<uint16_t>(prevCount + 1), std::memory_order_relaxed);
@@ -239,14 +241,14 @@ namespace akkaradb::engine::memtable {
             const uint16_t capacity = chain->capacity;
             const uint16_t head = chain->head.load(std::memory_order_relaxed);
             const uint16_t count = chain->count.load(std::memory_order_relaxed);
-            const core::OwnedRecord* selected = nullptr;
+            const OwnedRecord* selected = nullptr;
             if (count > 0) {
-                const core::OwnedRecord* newest = chain->ring()[head].load(std::memory_order_relaxed);
+                const OwnedRecord* newest = chain->ring()[head].load(std::memory_order_relaxed);
                 if (newest != nullptr && newest->seq() <= snapshotSeq) { selected = newest; }
                 else {
                     for (uint16_t i = 1; i < count; ++i) {
-                        const uint16_t index = static_cast<uint16_t>((head + capacity - i) % capacity);
-                        const core::OwnedRecord* candidate = chain->ring()[index].load(std::memory_order_relaxed);
+                        const auto index = static_cast<uint16_t>((head + capacity - i) % capacity);
+                        const OwnedRecord* candidate = chain->ring()[index].load(std::memory_order_relaxed);
                         if (candidate != nullptr && candidate->seq() <= snapshotSeq) {
                             selected = candidate;
                             break;
@@ -270,8 +272,8 @@ namespace akkaradb::engine::memtable {
         const uint16_t head = chain->head.load(std::memory_order_acquire);
         const uint16_t count = chain->count.load(std::memory_order_acquire);
         for (uint16_t i = 0; i < count; ++i) {
-            const uint16_t index = static_cast<uint16_t>((head + capacity - i) % capacity);
-            const core::OwnedRecord* candidate = chain->ring()[index].load(std::memory_order_acquire);
+            const auto index = static_cast<uint16_t>((head + capacity - i) % capacity);
+            const OwnedRecord* candidate = chain->ring()[index].load(std::memory_order_acquire);
             if (candidate != nullptr && candidate->seq() <= snapshotSeq) {
                 *out = toView(*candidate);
                 return true;
@@ -280,7 +282,7 @@ namespace akkaradb::engine::memtable {
         return false;
     }
 
-    RecordView SkipListMemTable::toView(const core::OwnedRecord& record) noexcept {
+    RecordView SkipListMemTable::toView(const OwnedRecord& record) noexcept {
         const auto key = record.key();
         const auto value = record.value();
         return {
@@ -313,7 +315,7 @@ namespace akkaradb::engine::memtable {
         const SearchKey searchKey{keyU8};
         std::array<Node*, MAX_LEVEL> update{};
         Node* candidate = findNodeForWrite(searchKey, update);
-        const core::OwnedRecord* record = makeRecord(keyU8, valueU8, seq, flags, precomputedFp64, precomputedMk);
+        const OwnedRecord* record = makeRecord(keyU8, valueU8, seq, flags, precomputedFp64, precomputedMk);
 
         if (candidate != nullptr && compareNodeKey(candidate, searchKey) == 0) {
             appendVersion(candidate->versions, record, entries_);
@@ -409,8 +411,8 @@ namespace akkaradb::engine::memtable {
                 [this, snapshotSeq, frozen] { return iterateSnapshot(snapshotSeq, frozen); }
             );
         }
-        std::vector<uint8_t> startOwned(start.begin(), start.end());
-        std::vector<uint8_t> endOwned(end.begin(), end.end());
+        std::vector startOwned(start.begin(), start.end());
+        std::vector endOwned(end.begin(), end.end());
         return ArenaGenerator<RecordView>::withOwnedArena(
             initialBlockSize,
             generatorArenaMaxBlockSize_,

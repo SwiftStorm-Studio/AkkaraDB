@@ -42,7 +42,7 @@
 namespace akkaradb::crypto {
     namespace {
         constexpr std::array<std::uint8_t, 8> IDENTITY_FILE_MAGIC{'A', 'K', 'K', 'I', 'D', '0', '1', '\0'};
-        constexpr std::string_view FINGERPRINT_CONTEXT = "AkkaraDB node identity ML-DSA-87 v2";
+        constexpr std::string_view FINGERPRINT_CONTEXT = "AkkaraDB node identity ML-DSA-87 v1";
 
         struct WipeSeed {
             IdentitySeed& seed;

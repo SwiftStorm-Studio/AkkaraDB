@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineWrite.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     void detail::ProtocolBulkWriter::put(AkkEngine& engine, std::span<const BulkPutEntry> entries) {

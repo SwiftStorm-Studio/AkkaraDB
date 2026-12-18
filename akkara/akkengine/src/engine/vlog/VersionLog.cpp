@@ -138,7 +138,7 @@ namespace akkaradb::engine::vlog {
             if (!impl_->file_) { throw std::runtime_error("VersionLog: append rejected after close"); }
             const bool remainsResident = impl_->persistSerialized(
                 lock,
-                Impl::PendingWrite{std::move(bytes), keyStr, seq, flags, 0, std::move(completion)}
+                Impl::PendingWrite{.bytes = std::move(bytes), .key = keyStr, .seq = seq, .flags = flags, .offset = 0, .completion = std::move(completion)}
             );
             impl_->trackEntryStats(flags);
             if (remainsResident) { impl_->publishResident(keyStr, std::move(entry)); }
@@ -147,9 +147,11 @@ namespace akkaradb::engine::vlog {
         if (impl_->usesTrueParallelWrites()) {
             auto bytes = impl_->serializeEntry(key.data(), key.size(), seq, sourceNodeId, timestampNs, flags, value.data(), value.size());
             impl_->publishResident(keyStr, makeEntry());
-            try { impl_->appendParallel(Impl::PendingWrite{std::move(bytes), keyStr, seq, flags, 0, {}}); }
+            try {
+                impl_->appendParallel(Impl::PendingWrite{.bytes = std::move(bytes), .key = keyStr, .seq = seq, .flags = flags, .offset = 0, .completion = {}});
+            }
             catch (...) {
-                impl_->removeResidents(std::deque<Impl::PendingWrite>{Impl::PendingWrite{{}, keyStr, seq, flags, 0, {}}});
+                impl_->removeResidents(std::deque{Impl::PendingWrite{.bytes = {}, .key = keyStr, .seq = seq, .flags = flags, .offset = 0, .completion = {}}});
                 throw;
             }
             return;
@@ -242,7 +244,7 @@ namespace akkaradb::engine::vlog {
                 }
                 catch (const Impl::IndexUnavailable&) {}
             }
-            bool found = false;
+            auto found = false;
             (void)impl_->scanPublishedSegment(segment, [&](std::string_view entryKey, const AkvlogV1EntryHeader& header, auto) {
                 if (entryKey == keyView && header.seq == seq && header.sourceNodeId == source && header.timestampNs == timestamp &&
                     (header.flags & ~uint8_t{2}) == (flags & ~uint8_t{2})) { found = true; }
@@ -365,13 +367,11 @@ namespace akkaradb::engine::vlog {
                         if (entryKey == ownedKey && header.seq <= visible) { versions.push_back({header.seq, offset}); }
                     });
             }
-            for (const auto& version : versions) {
-                if (visibility.contains(version.seq)) { locations.push_back({version.seq, version.offset, index}); }
-            }
+            for (const auto& [seq, offset] : versions) { if (visibility.contains(seq)) { locations.push_back({seq, offset, index}); } }
         }
-        std::stable_sort(locations.begin(), locations.end(), [](const auto& left, const auto& right) { return left.seq < right.seq; });
+        std::ranges::stable_sort(locations, [](const auto& left, const auto& right) { return left.seq < right.seq; });
         std::erase_if(resident, [&](const auto& entry) { return !visibility.contains(entry.seq); });
-        std::stable_sort(resident.begin(), resident.end(), [](const auto& left, const auto& right) { return left.seq < right.seq; });
+        std::ranges::stable_sort(resident, [](const auto& left, const auto& right) { return left.seq < right.seq; });
         return core::ArenaGenerator<VersionEntry>::withOwnedArena(4096, 65536, [&] {
             return Impl::historyGenerator(impl_, ownedKey, std::move(segments), std::move(locations), std::move(resident), std::move(pin));
         });
@@ -423,24 +423,21 @@ namespace akkaradb::engine::vlog {
                 records.push_back(std::move(record));
             }
         }
-        std::sort(
-            records.begin(),
-            records.end(),
+        std::ranges::sort(
+            records,
             [](const VersionRecord& left, const VersionRecord& right) {
                 if (left.entry.seq != right.entry.seq) { return left.entry.seq < right.entry.seq; }
                 return left.key < right.key;
             }
         );
         records.erase(
-            std::unique(
-                records.begin(),
-                records.end(),
+            std::ranges::unique(
+                records,
                 [](const VersionRecord& left, const VersionRecord& right) {
-                    return left.entry.seq == right.entry.seq && left.entry.sourceNodeId == right.entry.sourceNodeId && left.entry.timestampNs ==
-                        right.entry.timestampNs && left.entry.flags == right.entry.flags && left.key == right.key && left.entry.value == right.
-                        entry.value;
+                    return left.entry.seq == right.entry.seq && left.entry.sourceNodeId == right.entry.sourceNodeId && left.entry.timestampNs == right.entry.
+                        timestampNs && left.entry.flags == right.entry.flags && left.key == right.key && left.entry.value == right.entry.value;
                 }
-            ),
+            ).begin(),
             records.end()
         );
         return records;
@@ -475,20 +472,18 @@ namespace akkaradb::engine::vlog {
         }
         std::vector<std::pair<std::vector<uint8_t>, std::optional<VersionEntry>>> result;
         for (auto& [key, versions] : entriesByKey) {
-            std::sort(
-                versions.begin(),
-                versions.end(),
+            std::ranges::sort(
+                versions,
                 [](const VersionEntry& left, const VersionEntry& right) { return left.seq < right.seq; }
             );
             versions.erase(
-                std::unique(
-                    versions.begin(),
-                    versions.end(),
+                std::ranges::unique(
+                    versions,
                     [](const VersionEntry& left, const VersionEntry& right) {
                         return left.seq == right.seq && left.sourceNodeId == right.sourceNodeId && left.timestampNs == right.timestampNs && left
                            .flags == right.flags && left.value == right.value;
                     }
-                ),
+                ).begin(),
                 versions.end()
             );
             if (versions.empty() || versions.back().seq <= effectiveTargetSeq) { continue; }
@@ -520,7 +515,7 @@ namespace akkaradb::engine::vlog {
         VersionLogSnapshot out;
         if (!impl_) { return out; }
 
-        std::array<VersionLog::Impl::ParallelLane*, 64> lanes{};
+        std::array<Impl::ParallelLane*, 64> lanes{};
         size_t laneCount = 0;
         {
             std::lock_guard writeLock{impl_->writeMu_};

@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineTransactions.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 #include "akk/engine/detail/QueryIndexReader.hpp"
 
 namespace akkaradb::engine {

@@ -29,7 +29,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(boost_pfr)
 
-find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto SSL)
+include("${CMAKE_CURRENT_LIST_DIR}/AkkaraOpenSSL.cmake")
 
 FetchContent_Declare(
         monocypher

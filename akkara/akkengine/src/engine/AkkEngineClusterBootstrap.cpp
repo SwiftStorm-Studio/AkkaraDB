@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineClusterBootstrap.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     void AkkEngine::Impl::initializeCluster() {

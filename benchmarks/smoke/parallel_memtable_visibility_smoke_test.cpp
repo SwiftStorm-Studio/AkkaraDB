@@ -37,6 +37,29 @@ namespace {
         return {value.data(), value.size()};
     }
 
+    template <class Backend>
+    void verifyRecordMemoryAccounting() {
+        using akkaradb::core::OwnedRecord;
+        using akkaradb::core::SmallBuffer;
+        const std::vector<uint8_t> key{'k'};
+        const std::vector<uint8_t> inlineValue(SmallBuffer::INLINE_CAP - key.size(), 0x61);
+        const std::vector<uint8_t> arenaValue(inlineValue.size() + 1, 0x62);
+        const auto keyBytes = std::as_bytes(bytes(key));
+
+        Backend table;
+        require(table.put(keyBytes, {}, 1, 0).ok(), "memory accounting setup failed");
+        const size_t beforeInline = table.sizeBytes();
+        require(table.put(keyBytes, std::as_bytes(bytes(inlineValue)), 2, 0).ok(), "inline put failed");
+        require(table.sizeBytes() - beforeInline == sizeof(OwnedRecord), "inline payload must be counted only within its record");
+
+        const size_t beforeArena = table.sizeBytes();
+        require(table.put(keyBytes, std::as_bytes(bytes(arenaValue)), 3, 0).ok(), "arena put failed");
+        require(
+            table.sizeBytes() - beforeArena == sizeof(OwnedRecord) + key.size() + arenaValue.size(),
+            "arena payload must be counted in addition to its record"
+        );
+    }
+
     void verifyOutOfOrderApplyUsesApplyOrder(
         std::string_view backendName,
         MemTable::MemTableFactory factory
@@ -374,6 +397,8 @@ int main() {
         verifySstDisabledFlushRetainsMemtable();
         verifyEnginePassesBackendOptionsAtInitialization();
         verifySkipListSnapshotRangeAndFreeze();
+        verifyRecordMemoryAccounting<akkaradb::engine::memtable::SkipListMemTable>();
+        verifyRecordMemoryAccounting<akkaradb::engine::memtable::BPTreeMemTable>();
         verifyConfiguredVersionRetention("SkipList", [](const auto& backendOptions) {
             return std::make_unique<akkaradb::engine::memtable::SkipListMemTable>(
                 akkaradb::core::BufferArena::DEFAULT_INITIAL_BLOCK_SIZE,

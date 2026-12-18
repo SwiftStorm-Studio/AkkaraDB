@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineRollback.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     bool RollbackResult::complete() const noexcept {

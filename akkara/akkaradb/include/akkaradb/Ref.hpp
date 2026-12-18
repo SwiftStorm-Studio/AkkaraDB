@@ -44,7 +44,7 @@ namespace akkaradb {
             Immutable(Immutable&&) = default;
 
             template <typename U> requires std::constructible_from<T, U&&>
-            Immutable(U&& value) : value_{std::forward<U>(value)} {}
+            explicit Immutable(U&& value) : value_{std::forward<U>(value)} {}
 
             /** Construct a sealed field from decoded persistent data. */
             [[nodiscard]] static Immutable persisted(const T& value) {
@@ -71,7 +71,7 @@ namespace akkaradb {
                 return *this;
             }
 
-            Immutable& operator=(Immutable&& other) {
+            Immutable& operator=(Immutable&& other) noexcept {
                 if (this == &other) { return *this; }
                 if (sealed_) {
                     if (!(value_ == other.value_)) { throw std::runtime_error("AkkaraDB Immutable: persisted field cannot be modified"); }

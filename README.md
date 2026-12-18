@@ -27,9 +27,13 @@ Choose the entry point that matches your application:
 
 ## Quick Start
 
-Native builds require the OpenSSL 3.5 or newer development libraries (`libssl` and `libcrypto`).
-If CMake cannot find them, pass `-DOPENSSL_ROOT_DIR=<install-prefix>`.
-For a Windows SDK without an OpenSSL DLL requirement, use an MSVC-compatible static OpenSSL build, such as the vcpkg `x64-windows-static-md` triplet, and set `-DOPENSSL_USE_STATIC_LIBS=ON`.
+Native builds use OpenSSL 3.5 or newer (`libssl` and `libcrypto`).
+When CMake cannot find a suitable installation, it downloads and builds OpenSSL 3.5.10 as static libraries during the first configure. Windows also downloads
+portable Perl and the parallel build tool jom when unavailable. Downloads and build results are cached under the build directory. NASM enables assembly
+optimizations on Windows when available.
+To use an existing installation, pass `-DOPENSSL_ROOT_DIR=<install-prefix>`. Set `-DAKKARADB_FETCH_OPENSSL=OFF` to require an installed OpenSSL.
+For an explicitly provided Windows static installation, use an MSVC-compatible OpenSSL build, such as the vcpkg `x64-windows-static-md` triplet, and set
+`-DOPENSSL_USE_STATIC_LIBS=ON`.
 When linking OpenSSL dynamically, make the matching runtime libraries available on each deployment host.
 
 Build the native library:
@@ -44,6 +48,14 @@ Official native builds use LLVM Clang: `clang-cl` on Windows and `clang++` on Li
 ```powershell
 cmd /c "call ""C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"" >nul && cmake --preset windows-clang-cl-release && cmake --build --preset windows-clang-cl-release"
 ```
+
+Native Windows x64 Release shared-library builds with Ninja or NMake use
+`/O2`, ThinLTO, and profile-guided optimization for the database DLL. Install
+`lld-link`, `llvm-profdata`, and the compiler-rt profiling runtime alongside
+`clang-cl`. The first build trains with the in-memory key-value and typed-query
+benchmarks. The build directory holds the profile and regenerates it when
+training inputs change. Set `AKKARADB_ENABLE_WINDOWS_PGO=OFF` at configure time
+to use the regular Release settings.
 
 Experimental query-rewrite build on Windows:
 

@@ -41,7 +41,7 @@ namespace akkaradb::engine::memtable {
                 size_t dataArenaMaxBlockSize = core::BufferArena::DEFAULT_MAX_BLOCK_SIZE,
                 size_t generatorArenaInitialBlockSize = 64 * 1024,
                 size_t generatorArenaMaxBlockSize = 2 * 1024 * 1024,
-                MemTableBackendOptions backendOptions = {}
+                const MemTableBackendOptions& backendOptions = {}
             );
 
             [[nodiscard]] Status put(
@@ -205,7 +205,7 @@ namespace akkaradb::engine::memtable {
                 uint64_t snapshotSeq,
                 std::vector<uint8_t> startKey,
                 std::vector<uint8_t> endKey,
-                std::shared_lock<std::shared_mutex> lock
+                const std::shared_lock<std::shared_mutex>& lock
             ) const;
             [[nodiscard]] static ArenaGenerator<RecordView> iterateMaterialized(std::vector<RecordView> records);
             [[nodiscard]] std::vector<RecordView> materializeBatchWithReadLock(
@@ -214,7 +214,7 @@ namespace akkaradb::engine::memtable {
                 const std::vector<uint8_t>& endKey,
                 bool startExclusive,
                 size_t batchSize,
-                std::shared_lock<std::shared_mutex> lock
+                const std::shared_lock<std::shared_mutex>& lock
             ) const;
             [[nodiscard]] ArenaGenerator<RecordView> iterateBatchedUnpinned(
                 uint64_t snapshotSeq,

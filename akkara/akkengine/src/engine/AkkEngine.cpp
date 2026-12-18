@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngine.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     AkkEngine::AkkEngine() = default;

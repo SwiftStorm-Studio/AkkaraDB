@@ -333,6 +333,7 @@ add_custom_command(TARGET akkaradb_sstable_throughput_benchmark POST_BUILD
 )
 
 target_link_libraries(akkaradb_cluster_smoke_test PRIVATE akkaradb_cluster)
+target_include_directories(akkaradb_cluster_smoke_test PRIVATE ${AKKENGINE_PRIVATE_INCLUDE_DIR})
 target_link_libraries(akkaradb_cluster_observability_test PRIVATE akkaradb_cluster)
 add_custom_target(akkaradb_cluster_soak
         COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --soak 0xA44A5EED 1

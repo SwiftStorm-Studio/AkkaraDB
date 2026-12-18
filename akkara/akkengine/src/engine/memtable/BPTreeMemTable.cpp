@@ -53,7 +53,7 @@ namespace akkaradb::engine::memtable {
         size_t dataArenaMaxBlockSize,
         size_t generatorArenaInitialBlockSize,
         size_t generatorArenaMaxBlockSize,
-        MemTableBackendOptions backendOptions
+        const MemTableBackendOptions& backendOptions
     )
         : dataArena_{dataArenaInitialBlockSize, dataArenaMaxBlockSize},
           generatorArenaInitialBlockSize_{generatorArenaInitialBlockSize},
@@ -77,16 +77,16 @@ namespace akkaradb::engine::memtable {
         return node;
     }
 
-    BPTreeMemTable::VersionChain* BPTreeMemTable::makeChain(const core::OwnedRecord* initial) {
-        const size_t slotBytes = static_cast<size_t>(maxVersionsPerKey_) * sizeof(std::atomic<const core::OwnedRecord*>);
+    BPTreeMemTable::VersionChain* BPTreeMemTable::makeChain(const OwnedRecord* initial) {
+        const size_t slotBytes = static_cast<size_t>(maxVersionsPerKey_) * sizeof(std::atomic<const OwnedRecord*>);
         const size_t bytes = sizeof(VersionChain) + slotBytes;
         std::byte* mem = dataArena_.allocate(bytes, alignof(VersionChain));
-        VersionChain* chain = new(mem) VersionChain{};
+        auto* chain = new(mem) VersionChain{};
         chain->history.sequenceOrdered = sequenceOrderedVersions_;
         if (retainAllVersions_) { chain->history.append(initial, dataArena_, bytes_); }
         chain->capacity = maxVersionsPerKey_;
         auto* ring = chain->ring();
-        for (uint16_t i = 0; i < maxVersionsPerKey_; ++i) { new(&ring[i]) std::atomic<const core::OwnedRecord*>{nullptr}; }
+        for (uint16_t i = 0; i < maxVersionsPerKey_; ++i) { new(&ring[i]) std::atomic<const OwnedRecord*>{nullptr}; }
         ring[0].store(initial, std::memory_order_relaxed);
         chain->head.store(0, std::memory_order_relaxed);
         chain->count.store(1, std::memory_order_relaxed);
@@ -95,7 +95,7 @@ namespace akkaradb::engine::memtable {
         return chain;
     }
 
-    core::OwnedRecord* BPTreeMemTable::makeRecord(
+    OwnedRecord* BPTreeMemTable::makeRecord(
         std::span<const uint8_t> key,
         std::span<const uint8_t> value,
         uint64_t seq,
@@ -103,12 +103,13 @@ namespace akkaradb::engine::memtable {
         uint64_t precomputedFp64,
         uint64_t precomputedMk
     ) {
-        const uint64_t fp64 = precomputedFp64 != 0 ? precomputedFp64 : (key.empty() ? 0ULL : core::computeKeyFp64(key.data(), key.size()));
-        const uint64_t mini = precomputedMk != 0 ? precomputedMk : (key.empty() ? 0ULL : core::buildMiniKey(key.data(), key.size()));
+        const uint64_t fp64 = precomputedFp64 != 0 ? precomputedFp64 : (key.empty() ? 0ULL : computeKeyFp64(key.data(), key.size()));
+        const uint64_t mini = precomputedMk != 0 ? precomputedMk : (key.empty() ? 0ULL : buildMiniKey(key.data(), key.size()));
 
-        core::OwnedRecord* record = arenaNew<core::OwnedRecord>();
-        core::OwnedRecord::createInplace(*record, key, value, seq, flags, dataArena_, fp64, mini);
-        bytes_.fetch_add(sizeof(core::OwnedRecord) + key.size() + value.size(), std::memory_order_relaxed);
+        auto* record = arenaNew<OwnedRecord>();
+        OwnedRecord::createInplace(*record, key, value, seq, flags, dataArena_, fp64, mini);
+        const size_t arenaPayloadBytes = record->data.isArena() ? record->data.size() : 0;
+        bytes_.fetch_add(sizeof(OwnedRecord) + arenaPayloadBytes, std::memory_order_relaxed);
         return record;
     }
 
@@ -116,11 +117,11 @@ namespace akkaradb::engine::memtable {
 
     void BPTreeMemTable::endWrite(Node* node) noexcept { node->version.fetch_add(1, std::memory_order_release); }
 
-    int BPTreeMemTable::compareRecordKey(const core::OwnedRecord* record, std::span<const uint8_t> key) noexcept {
+    int BPTreeMemTable::compareRecordKey(const OwnedRecord* record, std::span<const uint8_t> key) noexcept {
         return record->compareKey(key);
     }
 
-    int BPTreeMemTable::compareRecordRecord(const core::OwnedRecord* lhs, const core::OwnedRecord* rhs) noexcept {
+    int BPTreeMemTable::compareRecordRecord(const OwnedRecord* lhs, const OwnedRecord* rhs) noexcept {
         return lhs->compareKey(*rhs);
     }
 
@@ -148,8 +149,11 @@ namespace akkaradb::engine::memtable {
             }
             return bytes.empty() ? uint64_t{0} : uint64_t{bytes[0]} << 56;
         };
-        return {word(key.first(std::min<size_t>(8, key.size()))),
-            key.size() > 8 ? word(key.subspan(8, std::min<size_t>(8, key.size() - 8))) : 0, key.size()};
+        return {
+            .head = word(key.first(std::min<size_t>(8, key.size()))),
+            .tail = key.size() > 8 ? word(key.subspan(8, std::min<size_t>(8, key.size() - 8))) : 0,
+            .length = key.size()
+        };
     }
 
     int BPTreeMemTable::compareSearchKey(const Node* node, uint16_t position,
@@ -167,10 +171,10 @@ namespace akkaradb::engine::memtable {
 
     void BPTreeMemTable::cacheSearchKey(Node* node, uint16_t position) noexcept {
         const auto key = node->keys[position].load(std::memory_order_relaxed)->key().subspan(node->prefixLength);
-        const auto search = searchKey(key);
-        node->searchHeads[position] = search.head;
-        node->searchTails[position] = search.tail;
-        node->searchLengths[position] = static_cast<uint16_t>(search.length);
+        const auto [head, tail, length] = searchKey(key);
+        node->searchHeads[position] = head;
+        node->searchTails[position] = tail;
+        node->searchLengths[position] = static_cast<uint16_t>(length);
     }
 
     void BPTreeMemTable::insertSearchKey(Node* node, uint16_t position, uint16_t oldCount) noexcept {
@@ -226,14 +230,14 @@ namespace akkaradb::engine::memtable {
             }
             const auto search = searchKey(key.subspan(node->prefixLength));
             while (lo < hi) {
-                const uint16_t mid = static_cast<uint16_t>(lo + (hi - lo) / 2);
+                const auto mid = static_cast<uint16_t>(lo + (hi - lo) / 2);
                 const int cmp = compareSearchKey(node, mid, search, key);
                 if (cmp < 0 || (upperBound && cmp == 0)) { lo = static_cast<uint16_t>(mid + 1); }
                 else { hi = mid; }
             }
         } else {
             while (lo < hi) {
-                const uint16_t mid = static_cast<uint16_t>(lo + (hi - lo) / 2);
+                const auto mid = static_cast<uint16_t>(lo + (hi - lo) / 2);
                 const int cmp = compareRecordKey(node->keys[mid].load(std::memory_order_relaxed), key);
                 if (cmp < 0 || (upperBound && cmp == 0)) { lo = static_cast<uint16_t>(mid + 1); }
                 else { hi = mid; }
@@ -255,7 +259,7 @@ namespace akkaradb::engine::memtable {
         return findPosition(internal, key, internal->keyCount.load(std::memory_order_relaxed), true);
     }
 
-    void BPTreeMemTable::appendVersion(VersionChain* chain, const core::OwnedRecord* record, std::atomic<size_t>& entries) {
+    void BPTreeMemTable::appendVersion(VersionChain* chain, const OwnedRecord* record, std::atomic<size_t>& entries) {
         if (chain == nullptr) { return; }
         if (retainAllVersions_) {
             chain->history.append(record, dataArena_, bytes_);
@@ -268,7 +272,8 @@ namespace akkaradb::engine::memtable {
             auto count = chain->count.load(std::memory_order_relaxed);
             const bool grew = detail::insertSequenceOrdered(chain->capacity, head, count, record,
                 [&](uint16_t index) { return chain->ring()[index].load(std::memory_order_relaxed); },
-                [&](uint16_t index, const core::OwnedRecord* value) { chain->ring()[index].store(value, std::memory_order_relaxed); });
+                [&](uint16_t index, const OwnedRecord* value) { chain->ring()[index].store(value, std::memory_order_relaxed); }
+            );
             chain->head.store(head, std::memory_order_relaxed);
             chain->count.store(count, std::memory_order_relaxed);
             if (grew) { entries.fetch_add(1, std::memory_order_relaxed); }
@@ -281,7 +286,7 @@ namespace akkaradb::engine::memtable {
         auto* ring = chain->ring();
         const uint16_t prevHead = chain->head.load(std::memory_order_relaxed);
         const uint16_t prevCount = chain->count.load(std::memory_order_relaxed);
-        const uint16_t nextHead = static_cast<uint16_t>((prevHead + 1) % capacity);
+        const auto nextHead = static_cast<uint16_t>((prevHead + 1) % capacity);
 
         ring[nextHead].store(record, std::memory_order_release);
 
@@ -307,14 +312,14 @@ namespace akkaradb::engine::memtable {
             const uint16_t head = chain->head.load(std::memory_order_relaxed);
             const uint16_t count = chain->count.load(std::memory_order_relaxed);
 
-            const core::OwnedRecord* selected = nullptr;
+            const OwnedRecord* selected = nullptr;
             if (count > 0) {
-                const core::OwnedRecord* newest = ring[head].load(std::memory_order_relaxed);
+                const OwnedRecord* newest = ring[head].load(std::memory_order_relaxed);
                 if (newest != nullptr && newest->seq() <= snapshotSeq) { selected = newest; }
                 else {
                     for (uint16_t i = 1; i < count; ++i) {
-                        const uint16_t index = static_cast<uint16_t>((head + capacity - i) % capacity);
-                        const core::OwnedRecord* candidate = ring[index].load(std::memory_order_relaxed);
+                        const auto index = static_cast<uint16_t>((head + capacity - i) % capacity);
+                        const OwnedRecord* candidate = ring[index].load(std::memory_order_relaxed);
                         if (candidate != nullptr && candidate->seq() <= snapshotSeq) {
                             selected = candidate;
                             break;
@@ -332,7 +337,7 @@ namespace akkaradb::engine::memtable {
         }
     }
 
-    RecordView BPTreeMemTable::toView(const core::OwnedRecord& record) noexcept {
+    RecordView BPTreeMemTable::toView(const OwnedRecord& record) noexcept {
         const auto key = record.key();
         const auto value = record.value();
         return {
@@ -349,11 +354,11 @@ namespace akkaradb::engine::memtable {
 
     std::optional<BPTreeMemTable::SplitResult> BPTreeMemTable::insertRecursive(
         Node* node,
-        const core::OwnedRecord* record,
+        const OwnedRecord* record,
         InsertPath* parent,
         Node*& newRoot
     ) {
-        InsertPath path{node, parent};
+        InsertPath path{.node = node, .parent = parent};
         const std::span<const uint8_t> key = record->key();
 
         if (node->isLeaf) {
@@ -361,7 +366,7 @@ namespace akkaradb::engine::memtable {
             const uint16_t keyCount = node->keyCount.load(std::memory_order_relaxed);
 
             if (pos < keyCount) {
-                const core::OwnedRecord* existing = node->keys[pos].load(std::memory_order_relaxed);
+                const OwnedRecord* existing = node->keys[pos].load(std::memory_order_relaxed);
                 if (compareRecordKey(existing, key) == 0) {
                     appendVersion(node->chains[pos].load(std::memory_order_relaxed), record, entries_);
                     return std::nullopt;
@@ -391,7 +396,7 @@ namespace akkaradb::engine::memtable {
             }
             VersionChain* chain = makeChain(record);
 
-            std::array<const core::OwnedRecord*, MAX_KEYS + 1> allKeys{};
+            std::array<const OwnedRecord*, MAX_KEYS + 1> allKeys{};
             std::array<VersionChain*, MAX_KEYS + 1> allChains{};
 
             uint16_t wi = 0;
@@ -413,9 +418,9 @@ namespace akkaradb::engine::memtable {
 
             Node* right = path.right;
 
-            const uint16_t total = static_cast<uint16_t>(MAX_KEYS + 1);
-            const uint16_t leftCount = static_cast<uint16_t>(total / 2);
-            const uint16_t rightCount = static_cast<uint16_t>(total - leftCount);
+            constexpr auto total = static_cast<uint16_t>(MAX_KEYS + 1);
+            constexpr auto leftCount = static_cast<uint16_t>(total / 2);
+            constexpr auto rightCount = static_cast<uint16_t>(total - leftCount);
 
             beginWrite(node);
 
@@ -468,7 +473,7 @@ namespace akkaradb::engine::memtable {
             for (uint16_t i = keyCount; i > insertPos; --i) {
                 node->keys[i].store(node->keys[i - 1].load(std::memory_order_relaxed), std::memory_order_relaxed);
             }
-            for (uint16_t i = static_cast<uint16_t>(keyCount + 1); i > static_cast<uint16_t>(insertPos + 1); --i) {
+            for (auto i = static_cast<uint16_t>(keyCount + 1); i > static_cast<uint16_t>(insertPos + 1); --i) {
                 node->children[i].store(node->children[i - 1].load(std::memory_order_relaxed), std::memory_order_relaxed);
             }
             node->keys[insertPos].store(childSplit->separator, std::memory_order_release);
@@ -490,13 +495,13 @@ namespace akkaradb::engine::memtable {
         for (uint16_t i = keyCount; i > insertPos; --i) { allKeys[i] = allKeys[i - 1]; }
         allKeys[insertPos] = childSplit->separator;
 
-        for (uint16_t i = static_cast<uint16_t>(keyCount + 1); i > static_cast<uint16_t>(insertPos + 1); --i) {
+        for (auto i = static_cast<uint16_t>(keyCount + 1); i > static_cast<uint16_t>(insertPos + 1); --i) {
             allChildren[i] = allChildren[i - 1];
         }
         allChildren[insertPos + 1] = childSplit->right;
 
-        const uint16_t totalKeys = static_cast<uint16_t>(MAX_KEYS + 1);
-        const uint16_t mid = static_cast<uint16_t>(totalKeys / 2);
+        constexpr auto totalKeys = static_cast<uint16_t>(MAX_KEYS + 1);
+        constexpr auto mid = static_cast<uint16_t>(totalKeys / 2);
 
         Node* right = path.right;
 
@@ -508,19 +513,19 @@ namespace akkaradb::engine::memtable {
         }
         node->children[mid].store(allChildren[mid], std::memory_order_relaxed);
         for (uint16_t i = mid; i < MAX_KEYS; ++i) { node->keys[i].store(nullptr, std::memory_order_relaxed); }
-        for (uint16_t i = static_cast<uint16_t>(mid + 1); i < MAX_KEYS + 1; ++i) {
+        for (auto i = static_cast<uint16_t>(mid + 1); i < MAX_KEYS + 1; ++i) {
             node->children[i].store(nullptr, std::memory_order_relaxed);
         }
         node->keyCount.store(mid, std::memory_order_release);
 
-        const uint16_t rightKeyCount = static_cast<uint16_t>(totalKeys - mid - 1);
+        constexpr auto rightKeyCount = static_cast<uint16_t>(totalKeys - mid - 1);
         for (uint16_t i = 0; i < rightKeyCount; ++i) {
             right->keys[i].store(allKeys[mid + 1 + i], std::memory_order_relaxed);
             right->children[i].store(allChildren[mid + 1 + i], std::memory_order_relaxed);
         }
         right->children[rightKeyCount].store(allChildren[totalKeys], std::memory_order_relaxed);
         for (uint16_t i = rightKeyCount; i < MAX_KEYS; ++i) { right->keys[i].store(nullptr, std::memory_order_relaxed); }
-        for (uint16_t i = static_cast<uint16_t>(rightKeyCount + 1); i < MAX_KEYS + 1; ++i) {
+        for (auto i = static_cast<uint16_t>(rightKeyCount + 1); i < MAX_KEYS + 1; ++i) {
             right->children[i].store(nullptr, std::memory_order_relaxed);
         }
         right->keyCount.store(rightKeyCount, std::memory_order_release);
@@ -540,7 +545,7 @@ namespace akkaradb::engine::memtable {
     BPTreeMemTable::Node* BPTreeMemTable::descendToCandidateLeaf(std::span<const uint8_t> key) const noexcept {
         Node* current = root_.load(std::memory_order_acquire);
         while (current != nullptr && !current->isLeaf) {
-            Node* nextChild = nullptr;
+            Node* nextChild;
             for (;;) {
                 const uint64_t begin = current->version.load(std::memory_order_acquire);
                 if ((begin & 1ULL) != 0ULL) { continue; }
@@ -572,7 +577,7 @@ namespace akkaradb::engine::memtable {
 
         const auto keyU8 = asU8(key);
         const auto valueU8 = asU8(value);
-        const core::OwnedRecord* record = makeRecord(keyU8, valueU8, seq, flags, precomputedFp64, precomputedMk);
+        const OwnedRecord* record = makeRecord(keyU8, valueU8, seq, flags, precomputedFp64, precomputedMk);
 
         Node* currentRoot = root_.load(std::memory_order_acquire);
         Node* newRoot = nullptr;
@@ -598,10 +603,10 @@ namespace akkaradb::engine::memtable {
         Node* leaf = descendToCandidateLeaf(target);
 
         while (leaf != nullptr) {
-            uint16_t pos = 0;
-            uint16_t keyCount = 0;
-            int cmp = 1;
-            VersionChain* chain = nullptr;
+            uint16_t pos;
+            uint16_t keyCount;
+            int cmp;
+            VersionChain* chain;
 
             for (;;) {
                 const uint64_t begin = leaf->version.load(std::memory_order_acquire);
@@ -611,7 +616,7 @@ namespace akkaradb::engine::memtable {
                 cmp = 1;
                 chain = nullptr;
                 if (pos < keyCount) {
-                    const core::OwnedRecord* candidateKey = leaf->keys[pos].load(std::memory_order_relaxed);
+                    const OwnedRecord* candidateKey = leaf->keys[pos].load(std::memory_order_relaxed);
                     cmp = compareRecordKey(candidateKey, target);
                     if (cmp == 0) { chain = leaf->chains[pos].load(std::memory_order_relaxed); }
                 }
@@ -670,7 +675,7 @@ namespace akkaradb::engine::memtable {
 
         while (node != nullptr) {
             std::array<VersionChain*, MAX_KEYS> chains{};
-            uint16_t keyCount = 0;
+            uint16_t keyCount;
             for (;;) {
                 const uint64_t begin = node->version.load(std::memory_order_acquire);
                 if ((begin & 1ULL) != 0ULL) { continue; }
@@ -774,13 +779,13 @@ namespace akkaradb::engine::memtable {
         std::vector<RecordView> visibleRecords;
         const size_t reserveHint = std::min<size_t>(entryCount(), 1024);
         visibleRecords.reserve(reserveHint);
-        bool orderedUnique = true;
-        bool hasPrev = false;
+        auto orderedUnique = true;
+        auto hasPrev = false;
         RecordView prev;
 
-        Node* node = nullptr;
+        Node* node;
         uint16_t firstPos = 0;
-        bool firstLeaf = true;
+        auto firstLeaf = true;
 
         if (start.empty()) {
             node = root_.load(std::memory_order_acquire);
@@ -789,8 +794,8 @@ namespace akkaradb::engine::memtable {
         else {
             node = descendToCandidateLeaf(start);
             while (node != nullptr) {
-                Node* nextLeaf = nullptr;
-                uint16_t keyCount = 0;
+                Node* nextLeaf;
+                uint16_t keyCount;
                 for (;;) {
                     const uint64_t begin = node->version.load(std::memory_order_acquire);
                     if ((begin & 1ULL) != 0ULL) { continue; }
@@ -807,10 +812,10 @@ namespace akkaradb::engine::memtable {
         }
 
         while (node != nullptr) {
-            std::array<const core::OwnedRecord*, MAX_KEYS> keys{};
+            std::array<const OwnedRecord*, MAX_KEYS> keys{};
             std::array<VersionChain*, MAX_KEYS> chains{};
-            Node* nextLeaf = nullptr;
-            uint16_t keyCount = 0;
+            Node* nextLeaf;
+            uint16_t keyCount;
 
             for (;;) {
                 const uint64_t begin = node->version.load(std::memory_order_acquire);
@@ -829,7 +834,7 @@ namespace akkaradb::engine::memtable {
             firstLeaf = false;
 
             for (uint16_t i = startPos; i < keyCount; ++i) {
-                const core::OwnedRecord* keyRecord = keys[i];
+                const OwnedRecord* keyRecord = keys[i];
                 if (keyRecord == nullptr) { continue; }
                 if (!start.empty() && compareRecordKey(keyRecord, start) < 0) { continue; }
                 if (!end.empty() && compareRecordKey(keyRecord, end) >= 0) {
@@ -853,9 +858,8 @@ namespace akkaradb::engine::memtable {
             co_return;
         }
 
-        std::sort(
-            visibleRecords.begin(),
-            visibleRecords.end(),
+        std::ranges::sort(
+            visibleRecords,
             [](const RecordView& a, const RecordView& b) {
                 const int cmp = a.compareKey(b);
                 if (cmp != 0) { return cmp < 0; }
@@ -870,8 +874,7 @@ namespace akkaradb::engine::memtable {
     }
 
     ArenaGenerator<RecordView> BPTreeMemTable::iterateStreamingSnapshot(uint64_t snapshotSeq) const {
-        std::vector<uint8_t> empty;
-        for (const RecordView& record : iterateStreamingSnapshotRange(snapshotSeq, std::move(empty), {})) { co_yield record; }
+        for (const RecordView& record : iterateStreamingSnapshotRange(snapshotSeq, {}, {})) { co_yield record; }
     }
 
     ArenaGenerator<RecordView> BPTreeMemTable::iterateStreamingSnapshotRange(
@@ -884,19 +887,19 @@ namespace akkaradb::engine::memtable {
         if (!start.empty() && !end.empty() && compareKeyBytes(start, end) >= 0) { co_return; }
 
         std::vector<uint8_t> resumeKey;
-        bool hasResumeKey = false;
+        auto hasResumeKey = false;
 
         while (true) {
             const std::span<const uint8_t> lowerBound = hasResumeKey ? std::span<const uint8_t>{resumeKey.data(), resumeKey.size()} : start;
             Node* node = lowerBound.empty() ? root_.load(std::memory_order_acquire) : descendToCandidateLeaf(lowerBound);
             if (!hasResumeKey) { while (node != nullptr && !node->isLeaf) { node = node->children[0].load(std::memory_order_acquire); } }
 
-            bool advanced = false;
+            auto advanced = false;
             while (node != nullptr && !advanced) {
-                std::array<const core::OwnedRecord*, MAX_KEYS> keys{};
+                std::array<const OwnedRecord*, MAX_KEYS> keys{};
                 std::array<VersionChain*, MAX_KEYS> chains{};
-                Node* nextLeaf = nullptr;
-                uint16_t keyCount = 0;
+                Node* nextLeaf;
+                uint16_t keyCount;
                 for (;;) {
                     const uint64_t begin = node->version.load(std::memory_order_acquire);
                     if ((begin & 1ULL) != 0ULL) { continue; }
@@ -911,7 +914,7 @@ namespace akkaradb::engine::memtable {
                 }
 
                 for (uint16_t i = 0; i < keyCount; ++i) {
-                    const core::OwnedRecord* keyRecord = keys[i];
+                    const OwnedRecord* keyRecord = keys[i];
                     if (keyRecord == nullptr) { continue; }
                     const std::span<const uint8_t> key = keyRecord->key();
                     if (!lowerBound.empty()) {
@@ -951,7 +954,7 @@ namespace akkaradb::engine::memtable {
         uint64_t snapshotSeq,
         std::vector<uint8_t> startKey,
         std::vector<uint8_t> endKey,
-        std::shared_lock<std::shared_mutex> lock
+        const std::shared_lock<std::shared_mutex>& lock
     ) const {
         (void)lock;
         std::vector<RecordView> materialized;
@@ -975,14 +978,14 @@ namespace akkaradb::engine::memtable {
         const std::vector<uint8_t>& endKey,
         bool startExclusive,
         size_t batchSize,
-        std::shared_lock<std::shared_mutex> lock
+        const std::shared_lock<std::shared_mutex>& lock
     ) const {
         (void)lock;
         std::vector<RecordView> materialized;
         materialized.reserve(std::min(batchSize, static_cast<size_t>(MAX_KEYS)));
 
-        const std::span<const uint8_t> lowerBound{startKey.data(), startKey.size()};
-        const std::span<const uint8_t> upperBound{endKey.data(), endKey.size()};
+        const std::span lowerBound{startKey.data(), startKey.size()};
+        const std::span upperBound{endKey.data(), endKey.size()};
         if (!lowerBound.empty() && !upperBound.empty()) {
             const int cmp = compareKeyBytes(lowerBound, upperBound);
             if (cmp > 0 || (cmp == 0 && startExclusive)) { return materialized; }
@@ -994,7 +997,7 @@ namespace akkaradb::engine::memtable {
         while (node != nullptr && materialized.size() < batchSize) {
             const uint16_t keyCount = node->keyCount.load(std::memory_order_acquire);
             for (uint16_t i = 0; i < keyCount && materialized.size() < batchSize; ++i) {
-                const core::OwnedRecord* keyRecord = node->keys[i].load(std::memory_order_acquire);
+                const OwnedRecord* keyRecord = node->keys[i].load(std::memory_order_acquire);
                 if (keyRecord == nullptr) { continue; }
 
                 if (!lowerBound.empty()) {
@@ -1018,7 +1021,7 @@ namespace akkaradb::engine::memtable {
         std::vector<uint8_t> startKey,
         std::vector<uint8_t> endKey
     ) const {
-        bool startExclusive = false;
+        auto startExclusive = false;
         while (true) {
             std::vector<RecordView> batch = materializeBatchWithReadLock(
                 snapshotSeq,
@@ -1046,7 +1049,7 @@ namespace akkaradb::engine::memtable {
             return ArenaGenerator<RecordView>::withOwnedArena(
                 generatorArenaInitialBlockSize_,
                 generatorArenaMaxBlockSize_,
-                [this, snapshotSeq]() {
+                [this, snapshotSeq] {
                     const bool frozen = frozen_.load(std::memory_order_acquire);
                     if (concurrencyMode_ == BPTreeConcurrencyMode::LOCKED) {
                         if (frozen) { return iterateFrozenSnapshot(snapshotSeq); }
@@ -1064,8 +1067,8 @@ namespace akkaradb::engine::memtable {
             );
         }
 
-        std::vector<uint8_t> startOwned(start.begin(), start.end());
-        std::vector<uint8_t> endOwned(end.begin(), end.end());
+        std::vector startOwned(start.begin(), start.end());
+        std::vector endOwned(end.begin(), end.end());
         return ArenaGenerator<RecordView>::withOwnedArena(
             generatorArenaInitialBlockSize_,
             generatorArenaMaxBlockSize_,

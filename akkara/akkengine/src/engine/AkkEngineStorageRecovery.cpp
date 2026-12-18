@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineStorageRecovery.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 #include <charconv>
 

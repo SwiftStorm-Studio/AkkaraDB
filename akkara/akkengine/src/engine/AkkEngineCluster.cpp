@@ -8,7 +8,7 @@
  */
 
 // akkengine/src/engine/AkkEngineCluster.cpp
-#include "detail/AkkEngineImpl.hpp"
+#include "akk/engine/detail/AkkEngineImpl.hpp"
 
 namespace akkaradb::engine {
     void AkkEngine::Impl::addClusterVotingNode(const cluster::NodeInfo& node) {

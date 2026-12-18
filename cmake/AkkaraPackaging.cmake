@@ -1,4 +1,16 @@
 # ==================== Installation ====================
+if(AKKARADB_BUNDLED_OPENSSL)
+    install(FILES "${AKKARADB_OPENSSL_LICENSE}" DESTINATION share/licenses/openssl COMPONENT SDK)
+    if(NOT BUILD_SHARED_LIBS)
+        install(FILES "${OPENSSL_CRYPTO_LIBRARY}" "${OPENSSL_SSL_LIBRARY}"
+                DESTINATION lib/akkaradb-openssl COMPONENT SDK)
+        install(DIRECTORY "${OPENSSL_INCLUDE_DIR}/openssl" DESTINATION include COMPONENT SDK)
+        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/AkkaraBundledOpenSSL.cmake.in"
+                "${CMAKE_CURRENT_BINARY_DIR}/AkkaraBundledOpenSSL.cmake" @ONLY)
+        install(FILES "${CMAKE_CURRENT_BINARY_DIR}/AkkaraBundledOpenSSL.cmake"
+                DESTINATION lib/cmake/AkkaraDB COMPONENT SDK)
+    endif()
+endif()
 install(TARGETS akkaradb
         EXPORT AkkaraDBTargets
         LIBRARY DESTINATION lib COMPONENT SDK
@@ -104,13 +116,15 @@ if (BUILD_SHARED_LIBS)
                 COMMENT "Packaging AkkaraDB Windows and Linux release artifacts"
         )
     endif ()
-    add_custom_command(TARGET akkaradb POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${AKKARADB_NATIVE_DIST_DIR}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:akkaradb>
-            "${AKKARADB_NATIVE_DIST_DIR}/${AKKARADB_NATIVE_DIST_LIBRARY_NAME}"
-            COMMENT "Copying akkaradb native library to dist/native/${AKKARADB_RELEASE_VERSION}"
-    )
+    if(NOT AKKARADB_PGO_TRAINING_BUILD)
+        add_custom_command(TARGET akkaradb POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${AKKARADB_NATIVE_DIST_DIR}"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:akkaradb>
+                "${AKKARADB_NATIVE_DIST_DIR}/${AKKARADB_NATIVE_DIST_LIBRARY_NAME}"
+                COMMENT "Copying akkaradb native library to dist/native/${AKKARADB_RELEASE_VERSION}"
+        )
+    endif()
     if (TARGET akkaradb_api)
         add_custom_command(TARGET akkaradb_api POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E make_directory "${AKKARADB_NATIVE_DIST_DIR}"

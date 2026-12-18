@@ -23,7 +23,7 @@
 #include <unistd.h>
 #endif
 #include "TestErrorHandlers.hpp"
-#include "../../akkara/akkengine/src/engine/detail/ClusterQuerySpool.hpp"
+#include "akk/engine/detail/ClusterQuerySpool.hpp"
 
 #include "akk/core/record/KeyFingerprint.hpp"
 #include "akk/core/record/MemHdr16.hpp"

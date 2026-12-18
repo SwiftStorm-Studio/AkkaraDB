@@ -7,7 +7,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
-// akkengine/src/engine/detail/AkkEngineImpl.hpp
+// akkengine/private/include/akk/engine/detail/AkkEngineImpl.hpp
 #pragma once
 
 #include "AkkEngineSupport.hpp"

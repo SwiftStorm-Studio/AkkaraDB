@@ -41,7 +41,7 @@ namespace akkaradb::engine::memtable {
                 size_t dataArenaMaxBlockSize = core::BufferArena::DEFAULT_MAX_BLOCK_SIZE,
                 size_t generatorArenaInitialBlockSize = 0,
                 size_t generatorArenaMaxBlockSize = 2 * 1024 * 1024,
-                MemTableBackendOptions backendOptions = {}
+                const MemTableBackendOptions& backendOptions = {}
             );
 
             [[nodiscard]] Status put(

@@ -15,7 +15,11 @@
 
 if (NOT @BUILD_SHARED_LIBS@)
     include(CMakeFindDependencyMacro)
-    find_dependency(OpenSSL 3.5 COMPONENTS Crypto SSL)
+    if (@AKKARADB_BUNDLED_OPENSSL@)
+        include("${CMAKE_CURRENT_LIST_DIR}/AkkaraBundledOpenSSL.cmake")
+    else ()
+        find_dependency(OpenSSL 3.5 COMPONENTS Crypto SSL)
+    endif ()
 endif ()
 
 # Pull in the exported target definitions (akkaradb shared/static library).
