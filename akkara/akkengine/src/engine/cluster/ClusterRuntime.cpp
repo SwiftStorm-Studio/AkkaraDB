@@ -1000,7 +1000,7 @@ namespace akkaradb::engine::cluster {
                     throw std::runtime_error("MIRROR promotion: replica has a divergent/ahead prefix; restore an authoritative copy before rejoining");
                 }
                 if (runtimeOptions_.transportMode == TransportMode::SECURE && runtimeOptions_.secure.identitySeedPath.empty() && !dbDir.
-                    empty()) { runtimeOptions_.secure.identitySeedPath = dbDir / "cluster.identity"; }
+                    empty()) { runtimeOptions_.secure.identitySeedPath = dbDir / "cluster.identity.v2"; }
                 if (runtimeOptions_.clusterMembershipPath.empty() && !dbDir.empty() && !config_.usesDataConsensus()) { runtimeOptions_.clusterMembershipPath = dbDir / "cluster.membership"; }
                 if (!replicationRecoveryPath().empty() && std::filesystem::exists(replicationRecoveryPath())) {
                     throw std::runtime_error("ClusterRuntime: recovery/resynchronization required; persistent replication inconsistency at " +

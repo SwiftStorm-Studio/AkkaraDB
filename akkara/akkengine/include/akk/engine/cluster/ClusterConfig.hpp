@@ -351,7 +351,7 @@ namespace akkaradb::engine::cluster {
 
     struct AKDB_API ClusterPeerPublicKeyPin {
         uint64_t nodeId = 0; ///< Cluster node id this key is expected to identify.
-        crypto::PublicKey publicKey{}; ///< Raw X25519 static public key.
+        crypto::PublicKey publicKey{}; ///< Raw ML-DSA-87 signing public key.
     };
 
     /**

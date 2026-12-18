@@ -16,7 +16,7 @@
 #include "akk/engine/cluster/detail/PeerLiveness.hpp"
 #include "akk/engine/cluster/detail/ReplicationTransfer.hpp"
 #include "akk/cpu/CRC32C.hpp"
-#include "akk/crypto/SecureChannel.hpp"
+#include "akk/engine/cluster/detail/ClusterTls.hpp"
 
 #include <array>
 #include <algorithm>
@@ -193,10 +193,14 @@ namespace akkaradb::engine::cluster {
             return !context.expired() && context.cancellation.readAll(s, data, size, context.deadline);
         }
 
-        bool recvFrame(SocketHandle s, DecodedFrame& out, const std::shared_ptr<detail::TransferBudget>& budget,
-                       const ReceiveContext& context) {
+        bool recvFrame(SocketHandle s, crypto::SecureSession* secure, DecodedFrame& out,
+                       const std::shared_ptr<detail::TransferBudget>& budget, const ReceiveContext& context) {
+            const auto read = [&](uint8_t* data, size_t size) {
+                return secure ? !context.expired() && secure->read({data, size}, context.deadline) :
+                    recvAll(s, data, size, context);
+            };
             uint8_t header[ReplFrameHeader::SIZE];
-            if (!recvAll(s, header, sizeof(header), context)) { return false; }
+            if (!read(header, sizeof(header))) { return false; }
 
             const auto payloadLen = static_cast<uint32_t>(header[6]) | (static_cast<uint32_t>(header[7]) << 8) | (static_cast<uint32_t>(
                 header[8]) << 16) | (static_cast<uint32_t>(header[9]) << 24);
@@ -206,133 +210,14 @@ namespace akkaradb::engine::cluster {
 
             std::vector<uint8_t> wire(sizeof(header) + payloadLen);
             std::memcpy(wire.data(), header, sizeof(header));
-            if (payloadLen > 0 && !recvAll(s, wire.data() + sizeof(header), payloadLen, context)) { return false; }
+            if (payloadLen > 0 && !read(wire.data() + sizeof(header), payloadLen)) { return false; }
             return decodeFrame(wire, out);
-        }
-
-        constexpr uint32_t SECURE_HELLO_MAGIC = 0x48434B41; // "AKCH"
-        constexpr uint32_t SECURE_FRAME_MAGIC = 0x46434B41; // "AKCF"
-        constexpr uint8_t SECURE_VERSION = 1;
-        constexpr uint8_t SECURE_CLIENT_HELLO = 1;
-        constexpr uint8_t SECURE_SERVER_HELLO = 2;
-        constexpr size_t SECURE_HELLO_HEADER_SIZE = 6;
-        constexpr size_t SECURE_CLIENT_HELLO_SIZE = SECURE_HELLO_HEADER_SIZE + 64;
-        constexpr size_t SECURE_SERVER_HELLO_SIZE = SECURE_HELLO_HEADER_SIZE + 80;
-        constexpr size_t SECURE_FRAME_HEADER_SIZE = 34;
-        constexpr uint32_t SECURE_MAX_CIPHERTEXT_SIZE = ReplFrameHeader::SIZE + detail::TRANSFER_FRAME_LIMIT;
-
-        void writeU32Le(uint8_t* out, uint32_t value) noexcept {
-            for (size_t i = 0; i < 4; ++i) { out[i] = static_cast<uint8_t>(value >> (i * 8)); }
-        }
-
-        void writeU64Le(uint8_t* out, uint64_t value) noexcept {
-            for (size_t i = 0; i < 8; ++i) { out[i] = static_cast<uint8_t>(value >> (i * 8)); }
-        }
-
-        uint32_t readU32Le(const uint8_t* in) noexcept {
-            return static_cast<uint32_t>(in[0]) | (static_cast<uint32_t>(in[1]) << 8) | (static_cast<uint32_t>(in[2]) << 16) | (static_cast<
-                uint32_t>(in[3]) << 24);
         }
 
         uint64_t readU64Le(const uint8_t* in) noexcept {
             uint64_t out = 0;
             for (size_t i = 0; i < 8; ++i) { out |= static_cast<uint64_t>(in[i]) << (i * 8); }
             return out;
-        }
-
-        crypto::NodeIdentity loadSecureIdentity(const ClusterRuntimeOptions& options) {
-            if (options.secure.identitySeedPath.empty()) { return crypto::generateNodeIdentity(); }
-            return crypto::IdentityStore{options.secure.identitySeedPath}.loadOrCreate();
-        }
-
-        std::optional<crypto::PublicKey> pinnedPeerKey(const ClusterRuntimeOptions& options, uint64_t nodeId) {
-            if (nodeId == 0) { return std::nullopt; }
-            const auto pin = std::ranges::find(options.secure.pinnedPeers, nodeId, &ClusterPeerPublicKeyPin::nodeId);
-            if (pin == options.secure.pinnedPeers.end()) { return std::nullopt; }
-            return pin->publicKey;
-        }
-
-        bool writeSecureClientHello(SocketHandle socket, const crypto::ClientHello& hello) {
-            std::array<uint8_t, SECURE_CLIENT_HELLO_SIZE> wire{};
-            writeU32Le(wire.data(), SECURE_HELLO_MAGIC);
-            wire[4] = SECURE_VERSION;
-            wire[5] = SECURE_CLIENT_HELLO;
-            std::memcpy(wire.data() + SECURE_HELLO_HEADER_SIZE, hello.staticPublicKey.data(), hello.staticPublicKey.size());
-            std::memcpy(
-                wire.data() + SECURE_HELLO_HEADER_SIZE + hello.staticPublicKey.size(),
-                hello.ephemeralPublicKey.data(),
-                hello.ephemeralPublicKey.size()
-            );
-            return sendAll(socket, wire.data(), wire.size());
-        }
-
-        bool readSecureServerHello(SocketHandle socket, crypto::ServerHello& hello, const ReceiveContext& context) {
-            std::array<uint8_t, SECURE_SERVER_HELLO_SIZE> wire{};
-            if (!recvAll(socket, wire.data(), wire.size(), context)) { return false; }
-            if (readU32Le(wire.data()) != SECURE_HELLO_MAGIC || wire[4] != SECURE_VERSION || wire[5] != SECURE_SERVER_HELLO) {
-                return false;
-            }
-            std::memcpy(hello.staticPublicKey.data(), wire.data() + SECURE_HELLO_HEADER_SIZE, hello.staticPublicKey.size());
-            std::memcpy(
-                hello.ephemeralPublicKey.data(),
-                wire.data() + SECURE_HELLO_HEADER_SIZE + hello.staticPublicKey.size(),
-                hello.ephemeralPublicKey.size()
-            );
-            std::memcpy(
-                hello.authenticator.data(),
-                wire.data() + SECURE_HELLO_HEADER_SIZE + hello.staticPublicKey.size() + hello.ephemeralPublicKey.size(),
-                hello.authenticator.size()
-            );
-            return true;
-        }
-
-        bool sendSecureFrame(SocketHandle socket, crypto::SecureSession& session, const uint8_t* data, size_t size,
-            const std::shared_ptr<detail::TransferBudget>& budget,
-            std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
-            if (size > SECURE_MAX_CIPHERTEXT_SIZE) { return false; }
-            auto encryptedMemory = budget->reserve(detail::TransferBudget::Resource::MEMORY, size);
-            const auto encrypted = session.seal(std::span<const uint8_t>{data, size});
-            if (encrypted.ciphertext.size() > SECURE_MAX_CIPHERTEXT_SIZE) { return false; }
-
-            std::array<uint8_t, SECURE_FRAME_HEADER_SIZE> header{};
-            writeU32Le(header.data(), SECURE_FRAME_MAGIC);
-            header[4] = SECURE_VERSION;
-            header[5] = 0;
-            writeU64Le(header.data() + 6, encrypted.counter);
-            writeU32Le(header.data() + 14, static_cast<uint32_t>(encrypted.ciphertext.size()));
-            std::memcpy(header.data() + 18, encrypted.tag.data(), encrypted.tag.size());
-
-            if (deadline) {
-                return sendAllUntil(socket, header.data(), header.size(), *deadline) &&
-                    sendAllUntil(socket, encrypted.ciphertext.data(), encrypted.ciphertext.size(), *deadline);
-            }
-            return sendAll(socket, header.data(), header.size()) && (encrypted.ciphertext.empty() || sendAll(
-                socket,
-                encrypted.ciphertext.data(),
-                encrypted.ciphertext.size()
-            ));
-        }
-
-        bool recvSecureFrame(SocketHandle socket, crypto::SecureSession& session, DecodedFrame& out,
-                             const std::shared_ptr<detail::TransferBudget>& budget, const ReceiveContext& context) {
-            std::array<uint8_t, SECURE_FRAME_HEADER_SIZE> header{};
-            if (!recvAll(socket, header.data(), header.size(), context)) { return false; }
-            if (readU32Le(header.data()) != SECURE_FRAME_MAGIC || header[4] != SECURE_VERSION) { return false; }
-
-            crypto::EncryptedFrame encrypted;
-            encrypted.counter = readU64Le(header.data() + 6);
-            const auto ciphertextSize = readU32Le(header.data() + 14);
-            if (ciphertextSize > SECURE_MAX_CIPHERTEXT_SIZE) { return false; }
-            std::memcpy(encrypted.tag.data(), header.data() + 18, encrypted.tag.size());
-            auto decryptMemory = budget->reserve(detail::TransferBudget::Resource::MEMORY, 2ull * ciphertextSize);
-            out.memoryReservation = budget->reserve(detail::TransferBudget::Resource::MEMORY,
-                ciphertextSize > ReplFrameHeader::SIZE ? ciphertextSize - ReplFrameHeader::SIZE : 0);
-            encrypted.ciphertext.resize(ciphertextSize);
-            if (ciphertextSize > 0 && !recvAll(socket, encrypted.ciphertext.data(), ciphertextSize, context)) { return false; }
-
-            std::vector<uint8_t> plaintext;
-            if (!session.open(encrypted, plaintext)) { return false; }
-            return decodeFrame(plaintext, out);
         }
 
         struct MembershipState {
@@ -527,11 +412,11 @@ namespace akkaradb::engine::cluster {
                   getLastSeq_{std::move(getLastSeq)},
                   ackPolicy_{ackPolicy},
                   runtimeOptions_{std::move(runtimeOptions)},
-                  localIdentity_{
-                      runtimeOptions_.transportMode == TransportMode::SECURE ? loadSecureIdentity(runtimeOptions_) : crypto::NodeIdentity{}
-                  },
                   targetedEntries_{targetedEntries}, allowSequenceGaps_{allowSequenceGaps},
                   transferBudget_{std::move(transferBudget)} {
+                if (runtimeOptions_.transportMode == TransportMode::SECURE) {
+                    tls_ = std::make_unique<crypto::ClusterTlsContext>(runtimeOptions_.secure);
+                }
                 transferSession_->setScope(runtimeOptions_.clusterGroupId, selfNodeId_, runtimeOptions_.secure.expectedPrimaryNodeId);
             }
 
@@ -581,6 +466,7 @@ namespace akkaradb::engine::cluster {
                     std::lock_guard lock{retryMutex_};
                     running_ = false;
                     receiveCancellation_.cancel();
+                    if (tls_) { tls_->cancel(); }
                 }
                 retryCv_.notify_all();
                 transferSession_->cancel();
@@ -762,10 +648,10 @@ namespace akkaradb::engine::cluster {
                         std::lock_guard lock{retryMutex_};
                         if (!running_) { break; }
                         receiveCancellation_.reset();
+                        if (tls_) { tls_->resetCancellation(); }
                     }
                     SocketHandle socket = INVALID_SOCKET_HANDLE;
                     std::unique_ptr<crypto::SecureSession> secure;
-                    crypto::PublicKey secureRemotePublicKey{};
 
                     socket = detail::connectWithDeadline(primaryHost_, primaryReplPort_,
                         std::chrono::steady_clock::now() + std::chrono::milliseconds{1000}, [this] { return !running_; });
@@ -784,11 +670,10 @@ namespace akkaradb::engine::cluster {
                     transferSession_->reset();
                     liveness_.reset();
 
-                    if (runtimeOptions_.transportMode == TransportMode::SECURE) {
+                    if (tls_) {
                         try {
-                            auto opened = openSecureSession(socket);
-                            secureRemotePublicKey = opened.remotePublicKey;
-                            secure = std::make_unique<crypto::SecureSession>(std::move(opened.session));
+                            secure = tls_->open(socket, receiveDeadline_, runtimeOptions_.secure.expectedPrimaryNodeId);
+                            if (!secure) { throw std::runtime_error("ReplicationClient: Cluster TLS handshake failed"); }
                         }
                         catch (...) {
                             {
@@ -802,8 +687,8 @@ namespace akkaradb::engine::cluster {
                     }
 
                     try {
-                        if (handshake(socket, secure.get(), secureRemotePublicKey)) {
-                            if (!clearReceiveTimeout(socket)) {
+                        if (handshake(socket, secure.get())) {
+                            if (!secure && !clearReceiveTimeout(socket)) {
                                 throw std::runtime_error("ReplicationClient: failed to clear handshake receive timeout");
                             }
                             {
@@ -838,28 +723,6 @@ namespace akkaradb::engine::cluster {
                 }
             }
 
-            struct OpenSecureSession {
-                crypto::SecureSession session;
-                crypto::PublicKey remotePublicKey{};
-            };
-
-            OpenSecureSession openSecureSession(SocketHandle socket) {
-                crypto::NoiseInitiator initiator{localIdentity_};
-                if (!writeSecureClientHello(socket, initiator.hello())) {
-                    throw std::runtime_error("ReplicationClient: secure hello send failed");
-                }
-
-                crypto::ServerHello serverHello{};
-                if (!readSecureServerHello(socket, serverHello, ReceiveContext{running_, receiveDeadline_, receiveCancellation_})) {
-                    throw std::runtime_error("ReplicationClient: secure hello receive failed");
-                }
-
-                const auto expected = pinnedPeerKey(runtimeOptions_, runtimeOptions_.secure.expectedPrimaryNodeId);
-                if (!expected) { throw std::runtime_error("ReplicationClient: missing secure primary peer pin"); }
-                auto session = initiator.finish(serverHello, expected);
-                return OpenSecureSession{std::move(session), serverHello.staticPublicKey};
-            }
-
             std::filesystem::path mirrorResyncPath() const {
                 if (runtimeOptions_.clusterMembershipPath.empty()) { return {}; }
                 auto path = runtimeOptions_.clusterMembershipPath;
@@ -877,7 +740,7 @@ namespace akkaradb::engine::cluster {
                 }
             }
 
-            bool handshake(SocketHandle socket, crypto::SecureSession* secure, const crypto::PublicKey& secureRemotePublicKey) {
+            bool handshake(SocketHandle socket, crypto::SecureSession* secure) {
                 const auto resyncPath = mirrorResyncPath();
                 const auto resyncPending = !resyncPath.empty() && std::filesystem::exists(resyncPath);
                 const ClientHello hello{
@@ -909,8 +772,8 @@ namespace akkaradb::engine::cluster {
                 if (runtimeOptions_.secure.expectedPrimaryNodeId != 0 && serverHello.nodeId != runtimeOptions_.secure.
                     expectedPrimaryNodeId) { return false; }
                 if (secure != nullptr) {
-                    const auto expected = pinnedPeerKey(runtimeOptions_, serverHello.nodeId);
-                    if (!expected || secureRemotePublicKey != *expected) { return false; }
+                    const auto* expected = crypto::pinnedPeerKey(runtimeOptions_.secure, serverHello.nodeId);
+                    if (!expected || secure->remotePublicKey() != *expected) { return false; }
                 }
                 const MembershipState incoming{
                     .groupId = serverHello.groupId,
@@ -978,9 +841,10 @@ namespace akkaradb::engine::cluster {
                 try {
                     std::unique_lock messageLock{messageMutex_, std::defer_lock};
                     if (!messageLock.try_lock_until(deadline) || std::chrono::steady_clock::now() >= deadline) { return false; }
-                    detail::ForwardDeadline sendDeadline{deadline, [this, socket, session = transferSession_] {
+                    detail::ForwardDeadline sendDeadline{deadline, [this, socket, secure, session = transferSession_] {
                         connected_.store(false);
                         receiveCancellation_.cancel();
+                        if (secure) { tls_->cancel(); }
                         shutdownSocket(socket);
                         session->cancel();
                     }};
@@ -989,7 +853,7 @@ namespace akkaradb::engine::cluster {
                         if (!sendLock.try_lock_until(deadline) || std::chrono::steady_clock::now() >= deadline) { return false; }
                         attempted = true;
                         if (!flushHeartbeatControls(socket, secure, deadline)) { return false; }
-                        return secure ? sendSecureFrame(socket, *secure, wire.data(), wire.size(), transferBudget_, deadline) :
+                        return secure ? secure->write(wire, deadline) :
                             sendAllUntil(socket, wire.data(), wire.size(), deadline);
                     });
                 }
@@ -997,6 +861,7 @@ namespace akkaradb::engine::cluster {
                 if (!success && attempted) {
                     connected_.store(false);
                     receiveCancellation_.cancel();
+                    if (secure) { tls_->cancel(); }
                     shutdownSocket(socket);
                     transferSession_->cancel();
                 }
@@ -1004,14 +869,14 @@ namespace akkaradb::engine::cluster {
             }
 
             // Caller owns sendMutex_; controls can interleave with chunked
-            // messages without disturbing secure frame counter ordering.
+            // messages without disturbing frame ordering.
             bool flushHeartbeatControls(SocketHandle socket, crypto::SecureSession* secure,
                 std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
                 if (!connected_.load(std::memory_order_acquire)) { return true; }
                 const auto send = [&](ReplMsgType type, uint64_t nonce) {
                     const auto wire = encodeHeartbeat(type, nonce);
                     const auto memory = transferBudget_->reserve(detail::TransferBudget::Resource::MEMORY, wire.size());
-                    return secure ? sendSecureFrame(socket, *secure, wire.data(), wire.size(), transferBudget_, deadline) :
+                    return secure ? secure->write(wire, deadline ? *deadline : sendDeadline()) :
                         deadline ? sendAllUntil(socket, wire.data(), wire.size(), *deadline) : sendAll(socket, wire.data(), wire.size());
                 };
                 if (const auto nonce = liveness_.takePong(); nonce != 0 && !send(ReplMsgType::HEARTBEAT_PONG, nonce)) { return false; }
@@ -1019,11 +884,17 @@ namespace akkaradb::engine::cluster {
                 return true;
             }
 
+            detail::ConnectionDeadline sendDeadline() const {
+                return receiveDeadline_ == detail::ConnectionDeadline::max()
+                    ? std::chrono::steady_clock::now() + std::chrono::milliseconds{runtimeOptions_.replicationLiveness.peerTimeoutMs}
+                    : receiveDeadline_;
+            }
+
             bool sendFrame(SocketHandle socket, crypto::SecureSession* secure, std::span<const uint8_t> wire) {
                 std::lock_guard lock{sendMutex_};
                 try {
                     if (!flushHeartbeatControls(socket, secure)) { return false; }
-                    return secure ? sendSecureFrame(socket, *secure, wire.data(), wire.size(), transferBudget_) :
+                    return secure ? secure->write(wire, sendDeadline()) :
                            sendAll(socket, wire.data(), wire.size());
                 }
                 catch (...) { return false; }
@@ -1041,8 +912,7 @@ namespace akkaradb::engine::cluster {
                 for (;;) {
                     const auto established = receiveDeadline_ == std::chrono::steady_clock::time_point::max();
                     const ReceiveContext context{running_, established ? liveness_.readDeadline() : receiveDeadline_, receiveCancellation_};
-                    const auto ok = secure ? recvSecureFrame(socket, *secure, frame, transferBudget_, context) :
-                        recvFrame(socket, frame, transferBudget_, context);
+                    const auto ok = recvFrame(socket, secure, frame, transferBudget_, context);
                     if (!ok) { return false; }
                     if (frame.type == ReplMsgType::HEARTBEAT_PONG) {
                         uint64_t nonce;
@@ -1265,7 +1135,7 @@ namespace akkaradb::engine::cluster {
             std::function<uint64_t()> getLastSeq_;
             AckPolicy ackPolicy_;
             ClusterRuntimeOptions runtimeOptions_;
-            crypto::NodeIdentity localIdentity_;
+            std::unique_ptr<crypto::ClusterTlsContext> tls_;
 
             std::atomic<bool> running_{false};
             std::atomic<bool> connected_{false};

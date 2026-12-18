@@ -178,6 +178,7 @@ void restoreDurableHardStateLocked(DurableHardState state) noexcept {
 
 void stopRuntimeLocked() noexcept {
     running_ = false;
+    if (tls_) { tls_->cancel(); }
     forceElection_ = false;
     electionScheduled_ = false;
     role_.store(RaftRole::FOLLOWER);

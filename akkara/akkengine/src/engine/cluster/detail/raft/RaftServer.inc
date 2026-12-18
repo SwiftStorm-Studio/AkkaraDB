@@ -71,40 +71,44 @@ void acceptLoop(SocketHandle listenSock) {
 
 void handleClient(SocketHandle client, IncomingChannel& channel) {
     std::unique_ptr<crypto::SecureSession> secure;
-    crypto::PublicKey remotePublicKey{};
-    if (runtimeOptions_.transportMode == TransportMode::SECURE) {
-        secure = acceptSecureSession(client, remotePublicKey);
+    const auto deadline = Clock::now() + std::chrono::milliseconds{1000};
+    if (tls_) {
+        secure = tls_->open(client, deadline);
         if (!secure) { return; }
     }
+    const crypto::PublicKey remotePublicKey = secure ? secure->remotePublicKey() : crypto::PublicKey{};
     DecodedFrame helloFrame;
     RaftPeerHello hello;
     RaftPeerHelloResponse helloResponse;
-    if (recvFrame(client, secure.get(), helloFrame, handshakeReceiveBudget_, 107) && helloFrame.type == ReplMsgType::RAFT_PEER_HELLO &&
-        decodeRaftPeerHello(helloFrame.payload, hello)) {
-        bool knownNode = false;
-        {
-            auto lock = stateLock();
-            knownNode = hello.nodeId != selfNodeId_ && (isReplicationMemberLocked(hello.nodeId) ||
-                (runtimeOptions_.raftGroupKind == RaftGroupKind::REQUEST_AUTHORITY && hello.channelKind != RaftChannelKind::CONSENSUS &&
-                 std::ranges::contains(requestForwardClients_, hello.nodeId)));
+    {
+        const SocketIoDeadline helloDeadline{deadline};
+        if (recvFrame(client, secure.get(), helloFrame, handshakeReceiveBudget_, 107) && helloFrame.type == ReplMsgType::RAFT_PEER_HELLO &&
+            decodeRaftPeerHello(helloFrame.payload, hello)) {
+            bool knownNode = false;
+            {
+                auto lock = stateLock();
+                knownNode = hello.nodeId != selfNodeId_ && (isReplicationMemberLocked(hello.nodeId) ||
+                    (runtimeOptions_.raftGroupKind == RaftGroupKind::REQUEST_AUTHORITY && hello.channelKind != RaftChannelKind::CONSENSUS &&
+                     std::ranges::contains(requestForwardClients_, hello.nodeId)));
+            }
+            if (!knownNode || !verifySecurePeer(hello.nodeId, remotePublicKey)) { helloResponse.status = RaftPeerHelloStatus::UNKNOWN_NODE; }
+            else if (hello.clusterId != config_.clusterId() || hello.groupIdentity != groupIdentity_) {
+                helloResponse.status = RaftPeerHelloStatus::CLUSTER_MISMATCH;
+                ++foreignClusterRejects_;
+                recordFailure(ClusterFailureCode::FOREIGN_CLUSTER, ClusterHealthState::DEGRADED);
+            }
+            else if (hello.compatibilityFingerprint != compatibilityFingerprint_ || hello.blobPolicy != runtimeOptions_.raftBlobPolicy || hello.
+                requestsEnabled != runtimeOptions_.requests.enabled || hello.requestMaxRetentionMs != runtimeOptions_.requests.maxRetentionMs || hello.
+                requestCapacity != runtimeOptions_.requests.maxPendingRequests) {
+                helloResponse.status = RaftPeerHelloStatus::POLICY_MISMATCH;
+                ++peerPolicyMismatchRejects_;
+                recordFailure(ClusterFailureCode::POLICY_MISMATCH, ClusterHealthState::DEGRADED);
+            }
+            else if (channel.admit(hello)) { helloResponse.status = RaftPeerHelloStatus::ACCEPTED; }
         }
-        if (!knownNode || !verifySecurePeer(hello.nodeId, remotePublicKey)) { helloResponse.status = RaftPeerHelloStatus::UNKNOWN_NODE; }
-        else if (hello.clusterId != config_.clusterId() || hello.groupIdentity != groupIdentity_) {
-            helloResponse.status = RaftPeerHelloStatus::CLUSTER_MISMATCH;
-            ++foreignClusterRejects_;
-            recordFailure(ClusterFailureCode::FOREIGN_CLUSTER, ClusterHealthState::DEGRADED);
+        if (!sendFrame(client, secure.get(), encodeRaftPeerHelloResponse(helloResponse)) || helloResponse.status != RaftPeerHelloStatus::ACCEPTED) {
+            return;
         }
-        else if (hello.compatibilityFingerprint != compatibilityFingerprint_ || hello.blobPolicy != runtimeOptions_.raftBlobPolicy || hello.
-            requestsEnabled != runtimeOptions_.requests.enabled || hello.requestMaxRetentionMs != runtimeOptions_.requests.maxRetentionMs || hello.
-            requestCapacity != runtimeOptions_.requests.maxPendingRequests) {
-            helloResponse.status = RaftPeerHelloStatus::POLICY_MISMATCH;
-            ++peerPolicyMismatchRejects_;
-            recordFailure(ClusterFailureCode::POLICY_MISMATCH, ClusterHealthState::DEGRADED);
-        }
-        else if (channel.admit(hello)) { helloResponse.status = RaftPeerHelloStatus::ACCEPTED; }
-    }
-    if (!sendFrame(client, secure.get(), encodeRaftPeerHelloResponse(helloResponse)) || helloResponse.status != RaftPeerHelloStatus::ACCEPTED) {
-        return;
     }
     helloFrame = {};
     const auto& channelBudget = hello.channelKind == RaftChannelKind::CONSENSUS
@@ -123,9 +127,10 @@ void handleClient(SocketHandle client, IncomingChannel& channel) {
         FD_ZERO(&readable);
         FD_SET(client, &readable);
         timeval timeout{0, 100000};
-        const auto ready = ::select(0, &readable, nullptr, nullptr, &timeout);
+        const auto ready = secure && secure->hasBufferedInput() ? 1 : ::select(0, &readable, nullptr, nullptr, &timeout);
         #else
-        pollfd readable{client, POLLIN, 0}; const auto ready = ::poll(&readable, 1, 100);
+        pollfd readable{client, POLLIN, 0};
+        const auto ready = secure && secure->hasBufferedInput() ? 1 : ::poll(&readable, 1, 100);
         #endif
         if (ready == 0) { continue; }
         if (ready < 0) { return; }

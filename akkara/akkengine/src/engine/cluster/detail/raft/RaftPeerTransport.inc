@@ -277,7 +277,7 @@ bool exchangeRpc(
         if (handshakeBudget <= 0) { reset(); return false; }
         setTimeouts(socket, static_cast<int>(handshakeBudget));
         if (runtimeOptions_.transportMode == TransportMode::SECURE) {
-            worker->secure = openSecureSession(socket, peer.nodeId);
+            worker->secure = tls_->open(socket, deadline, peer.nodeId);
             if (!worker->secure) {
                 reset();
                 return false;
@@ -404,35 +404,9 @@ bool timeoutNow(const NodeInfo& peer, const TimeoutNow& request, TimeoutNowRespo
         decodeTimeoutNowResponse(frame.payload, response);
 }
 
-std::unique_ptr<crypto::SecureSession> openSecureSession(SocketHandle socket, uint64_t peerNodeId) {
-    try {
-        crypto::NoiseInitiator initiator{localIdentity_};
-        if (!writeSecureClientHello(socket, initiator.hello())) { return nullptr; }
-        crypto::ServerHello serverHello{};
-        if (!readSecureServerHello(socket, serverHello)) { return nullptr; }
-        const auto expected = pinnedPeerKey(runtimeOptions_, peerNodeId);
-        if (!expected) { return nullptr; }
-        auto session = initiator.finish(serverHello, expected);
-        return std::make_unique<crypto::SecureSession>(std::move(session));
-    }
-    catch (...) { return nullptr; }
-}
-
-std::unique_ptr<crypto::SecureSession> acceptSecureSession(SocketHandle socket, crypto::PublicKey& remotePublicKey) {
-    try {
-        crypto::ClientHello hello{};
-        if (!readSecureClientHello(socket, hello)) { return nullptr; }
-        auto accepted = crypto::acceptResponder(localIdentity_, hello);
-        remotePublicKey = accepted.remoteStaticPublicKey;
-        if (!writeSecureServerHello(socket, accepted.hello)) { return nullptr; }
-        return std::make_unique<crypto::SecureSession>(std::move(accepted.session));
-    }
-    catch (...) { return nullptr; }
-}
-
 bool verifySecurePeer(uint64_t nodeId, const crypto::PublicKey& remotePublicKey) const {
     if (runtimeOptions_.transportMode != TransportMode::SECURE) { return true; }
-    const auto expected = pinnedPeerKey(runtimeOptions_, nodeId);
+    const auto* expected = crypto::pinnedPeerKey(runtimeOptions_.secure, nodeId);
     return expected && remotePublicKey == *expected;
 }
 

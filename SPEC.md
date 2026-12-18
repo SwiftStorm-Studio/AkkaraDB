@@ -3217,8 +3217,13 @@ for catch-up and are not acknowledgement-gated. Engine Blob replication uses
 
 ### 15.5 Transport and Trust Boundary
 
-Replication transport is `SECURE` by default. Secure mode uses native
-raw-public-key identity:
+Replication transport is `SECURE` by default. Raft and non-Raft `SECURE`
+connections use TLS 1.3 with the `MLKEM1024` key establishment group,
+`TLS_AES_256_GCM_SHA384`, and mutual ML-DSA-87 raw public keys (RFC 7250).
+They require the `akkaradb-cluster/1` ALPN protocol. Session resumption, early
+data, and transport fallback are disabled. The TLS handshake requires a pinned
+peer key. The replication or Raft Hello then binds that key to the claimed
+cluster node id before the peer is admitted.
 
 - persistent identity seed can be loaded or created,
 - peers can be pinned by node id and public key,
@@ -3227,9 +3232,21 @@ raw-public-key identity:
 New identity seed files are written to an exclusively created temporary file
 with owner-only access before any secret bytes are written (mode `0600` on
 POSIX, a protected DACL granting only the current account access on Windows).
-The completed file is synced and renamed without changing the seed format.
+New files use `AKKID02` followed by a 32-byte ML-DSA-87 seed. The default file
+under the cluster data directory is `cluster.identity.v2`. The completed seed
+is synced and published atomically without replacing a concurrently created
+identity. The public key can be obtained from `IdentityStore::loadOrCreate()`
+and formatted with `publicKeyToHex()`. A pin holds the 2,592-byte ML-DSA-87 raw
+public key for its configured cluster node id.
 Existing seed files retain their permissions; their parent directories and
 access controls must also be protected by the deployment.
+
+For an upgrade from the X25519 transport, generate a new seed per node and
+distribute its public key over an authenticated management channel. Update
+every peer pin, including voters and witnesses, before switching all nodes
+during a maintenance window. Old `SECURE` peers and `AKKID01` identities are
+incompatible with the TLS transport. The cluster ids, topology, Raft state and
+database files carry over to the new build.
 
 Non-Raft replication always checks the configured replica node-id allowlist.
 An empty allowlist accepts no replicas; low-level callers must provide node ids
@@ -4098,9 +4115,13 @@ Non-Raft receive shutdown uses a stop event (Windows) or pipe (POSIX), with no
 periodic idle-peer polling. Pending Windows receive buffers and OVERLAPPED
 operations are retained until cancellation completes. The receive worker owns
 and closes its socket; close interrupts the worker and wakes reconnect backoff.
-The secure exchange and replication Hello share a 1-second receive handshake
-deadline; established replication connections then use the finite liveness
-deadline described below.
+On the replica, the TLS exchange and replication Hello share a 1-second
+handshake deadline. Established connections then use the finite liveness
+deadline described below. TLS I/O waits include a separate cancellation
+signal, so shutdown can interrupt a socket waiting for traffic without
+polling an idle peer. The existing pending-handshake limits bound the number
+of concurrent TLS handshakes. Each TLS connection uses two 32 KiB BIO queues
+and the handshake reads at most 64 KiB from the peer.
 
 Every Raft connection performs a peer-contract Hello before its first RPC. The
 peer node id and exact `requests.enabled`, `maxRetentionMs`, and
@@ -5337,8 +5358,8 @@ to `bindHost = 127.0.0.1` and `transportMode = PLAIN`.
 | `raftBlobChunkSizeBytes` | 1048576 | Maximum payload bytes per automatic `RAFT_LOG` Blob and Raft snapshot chunk; must fit one Raft frame. Snapshot install streams entries into receiver staging instead of buffering the full snapshot in memory, records CRC32C per staged entry, externalizes large staged values to Blob refs before WAL finish, and finish recovery is WAL-transactional via snapshot record/commit markers |
 | `maxReplicaQueueFrames` | 16384 | Per-replica outbound frame queue limit for non-Raft live and bootstrap replication; bootstrap waits for capacity; 0 disables the frame-count limit |
 | `maxReplicaQueueBytes` | 268435456 | Per-replica outbound queued wire-byte limit for non-Raft live and bootstrap replication; one bootstrap message larger than this requires resynchronization; 0 disables the byte limit |
-| `secure.identitySeedPath` | empty | Persistent identity seed path |
-| `secure.pinnedPeers` | empty | Peer public-key pins. `transportMode=SECURE` requires a pin for every accepted or dialed peer; use `PLAIN` only for explicitly unauthenticated test/local transport |
+| `secure.identitySeedPath` | empty | Persistent `AKKID02` seed path. The engine defaults to `cluster.identity.v2` in the data directory |
+| `secure.pinnedPeers` | empty | Node id and 2,592-byte ML-DSA-87 public key. `SECURE` requires a pin for every accepted or dialed peer. `PLAIN` is for explicitly unauthenticated test/local transport |
 | `secure.expectedPrimaryNodeId` | 0 | Expected primary id or unknown |
 
 ## 21. Statistics

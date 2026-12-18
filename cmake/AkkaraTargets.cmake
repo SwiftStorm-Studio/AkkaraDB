@@ -112,7 +112,11 @@ if (AKKARADB_DIST_ARCH STREQUAL "x86_64")
     endif ()
 endif ()
 
-target_link_libraries(akkaradb PRIVATE libzstd_static akkaradb_monocypher mbedtls tfpsacrypto mbedx509)
+target_link_libraries(akkaradb PRIVATE libzstd_static akkaradb_monocypher OpenSSL::SSL mbedtls tfpsacrypto mbedx509)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Keep static OpenSSL symbols private when a backend also uses BoringSSL.
+    target_link_options(akkaradb PRIVATE "LINKER:--exclude-libs,libssl.a:libcrypto.a")
+endif ()
 target_compile_definitions(akkaradb PRIVATE
         AKKARADB_TLS_ENABLED
         AKKARADB_API_SERVER_LIBRARY_FILENAME="${AKKARADB_API_DIST_LIBRARY_NAME}"
@@ -128,6 +132,8 @@ if(CMAKE_DL_LIBS)
     target_link_libraries(akkaradb PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(akkaradb
+        PRIVATE
+        ${AKKENGINE_PRIVATE_INCLUDE_DIR}
         PUBLIC
         $<BUILD_INTERFACE:${AKKARADB_INCLUDE_DIR}>
         $<BUILD_INTERFACE:${AKKENGINE_INCLUDE_DIR}>
@@ -287,6 +293,7 @@ target_sources(akkaradb_cluster PRIVATE ${AKKENGINE_CLUSTER_RUNTIME_SOURCES})
 target_include_directories(akkaradb_cluster PRIVATE
         ${AKKARADB_INCLUDE_DIR}
         ${AKKENGINE_INCLUDE_DIR}
+        ${AKKENGINE_PRIVATE_INCLUDE_DIR}
         ${boost_pfr_SOURCE_DIR}/include
 )
 target_link_libraries(akkaradb_cluster PRIVATE akkaradb ${CMAKE_DL_LIBS})
@@ -471,6 +478,9 @@ if (TARGET akkaradb_api_grpc)
         endif ()
         target_include_directories(akkaradb_api_grpc PRIVATE ${AKKARADB_GRPC_GENERATED_DIR})
         target_link_libraries(akkaradb_api_grpc PRIVATE ${AKKARADB_GRPCPP_TARGET} ${AKKARADB_PROTOBUF_TARGET})
+        if (AKKARADB_FETCHED_GRPC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_link_options(akkaradb_api_grpc PRIVATE "LINKER:--exclude-libs,libssl.a:libcrypto.a")
+        endif ()
         target_compile_definitions(akkaradb_api_grpc PRIVATE
                 AKKARADB_GRPC_ENABLED
                 _SILENCE_ALL_CXX23_DEPRECATION_WARNINGS

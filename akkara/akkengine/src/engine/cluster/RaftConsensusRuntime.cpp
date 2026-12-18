@@ -20,7 +20,7 @@
 #include "akk/core/record/MemHdr16.hpp"
 #include "akk/cpu/CRC32C.hpp"
 #include "akk/crypto/Random.hpp"
-#include "akk/crypto/SecureChannel.hpp"
+#include "akk/engine/cluster/detail/ClusterTls.hpp"
 
 #include <algorithm>
 #include <array>
@@ -165,7 +165,7 @@ namespace akkaradb::engine::cluster {
             std::array<uint8_t, 32> groupIdentity_{};
             std::array<uint8_t, 32> transactionApplyFingerprint_{};
             std::array<uint8_t, 32> compatibilityFingerprint_{};
-            crypto::NodeIdentity localIdentity_{};
+            std::unique_ptr<crypto::ClusterTlsContext> tls_;
 
             mutable std::mutex mutex_;
             mutable std::condition_variable persistenceCv_;
@@ -516,7 +516,9 @@ namespace akkaradb::engine::cluster {
                 self_ = requestClientOnly_ ? &*requestClientSelf_ : config_.findById(selfNodeId_);
                 if (self_ == nullptr || !self_->dataBearing()) { throw std::invalid_argument("RaftConsensusRuntime: local node must be data-bearing"); }
                 learnerBootstrapPending_ = self_->raftLearner();
-                if (runtimeOptions_.transportMode == TransportMode::SECURE) { localIdentity_ = loadSecureIdentity(runtimeOptions_); }
+                if (runtimeOptions_.transportMode == TransportMode::SECURE) {
+                    tls_ = std::make_unique<crypto::ClusterTlsContext>(runtimeOptions_.secure);
+                }
                 committedMembers_ = config_.dataNodes();
                 refreshPeersFromMembershipLocked();
                 if (config_.dataNodes().empty()) { throw std::invalid_argument("RaftConsensusRuntime: no data-bearing nodes"); }
@@ -560,6 +562,7 @@ namespace akkaradb::engine::cluster {
                     if (timerTask_ || proposalTask_ || snapshotTask_ || applicationThread_.joinable()) {
                         throw std::runtime_error("RaftConsensusRuntime: close the stopped runtime before restarting");
                     }
+                    if (tls_) { tls_->resetCancellation(); }
                     running_ = true;
                     resetElectionDeadlineLocked();
                     nextCompactionCheck_ = Clock::now();

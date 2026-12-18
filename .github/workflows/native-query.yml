@@ -39,6 +39,12 @@ jobs:
           ctest --test-dir builds/query-ci-plugin --no-tests=error --output-on-failure
           printf 'AKKARA_CI_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install OpenSSL for the native build
+        shell: pwsh
+        run: |
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          & $vcpkg install openssl:x64-windows-static-md --classic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build plain and rewritten query tests
         shell: pwsh
         run: |
@@ -50,6 +56,8 @@ jobs:
             "-DCMAKE_CXX_COMPILER=$toolchain/bin/clang-cl.exe" `
             -DCMAKE_BUILD_TYPE=Debug -DAKKARADB_BUILD_TESTS=ON `
             -DAKKARADB_BUILD_API_SERVERS=OFF -DAKKARADB_BUILD_JNI=OFF `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DOPENSSL_USE_STATIC_LIBS=ON `
             "-DAKKARADB_QUERY_TEST_CLANGXX=$toolchain/bin/clang++.exe" `
             "-DAKKARADB_QUERY_TEST_PLUGIN=$plugin"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -63,6 +71,8 @@ jobs:
         shell: pwsh
         run: |
           $ctest = "$env:AKKARA_CI_TOOLCHAIN/bin/ctest.exe"
+          & $ctest --test-dir builds/query-ci-native --no-tests=error --output-on-failure -R '^akkaradb_cluster_tls_test$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $ctest --test-dir builds/query-ci-native --no-tests=error --output-on-failure -L '^query$'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $ctest --test-dir builds/query-ci-native --no-tests=error --output-on-failure -L '^queries$'

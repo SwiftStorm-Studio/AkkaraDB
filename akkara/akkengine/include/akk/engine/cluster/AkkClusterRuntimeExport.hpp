@@ -16,6 +16,8 @@
 #  else
 #    define AKKARADB_CLUSTER_RUNTIME_API __declspec(dllimport)
 #  endif
+#elif defined(__GNUC__) && !defined(_WIN32)
+#  define AKKARADB_CLUSTER_RUNTIME_API __attribute__((visibility("default")))
 #else
 #  define AKKARADB_CLUSTER_RUNTIME_API
 #endif

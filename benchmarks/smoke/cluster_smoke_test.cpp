@@ -13,7 +13,6 @@
 #include "akkaradb/AkkaraDB.hpp"
 #include "detail/CollectHistory.hpp"
 #ifdef _WIN32
-#include <akk/engine/cluster/detail/ReconfigurationDeadline.hpp>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -46,6 +45,7 @@
 #include "akk/engine/cluster/detail/ReplicationTransfer.hpp"
 #include "akk/engine/cluster/detail/NodeResourceBudget.hpp"
 #include "akk/engine/cluster/detail/ForwardDeadline.hpp"
+#include "akk/engine/cluster/detail/ReconfigurationDeadline.hpp"
 #include "akk/engine/cluster/detail/ClusterConnection.hpp"
 #include "akk/engine/cluster/detail/PeerLiveness.hpp"
 #include "akk/engine/erasure/ErasureCodec.hpp"
@@ -6910,10 +6910,19 @@ namespace {
         n1->runtime->close();
     }
 
+    uint16_t connectionListenerPort(const RaftTestSocket& listener);
+
+    uint16_t unusedLoopbackPort() {
+        RaftTestSocket listener;
+        listener.listen(0);
+        return connectionListenerPort(listener);
+    }
+
     void testParallelReplicationHandshakes(bool secure) {
-        constexpr uint16_t port = 23001;
+        const auto port = unusedLoopbackPort();
         const auto dir = makeTempDir(secure ? "parallel-secure-handshake" : "parallel-plain-handshake");
         ClusterRuntimeOptions options;
+        options.replBindHost = "127.0.0.1";
         options.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
         if (secure) {
             for (uint64_t id : {1, 2}) {
@@ -7026,7 +7035,7 @@ namespace {
         auto engineOptions = stripeStorageOptions(dir, 1);
         engineOptions.cluster.runtime.transportMode = TransportMode::SECURE;
         rejects([&] { (void)akkaradb::engine::AkkEngine::open(engineOptions); });
-        AKK_CLUSTER_CHECK(!std::filesystem::exists(engineOptions.paths.dataDir / "cluster.identity"));
+        AKK_CLUSTER_CHECK(!std::filesystem::exists(engineOptions.paths.dataDir / "cluster.identity.v2"));
         AKK_CLUSTER_CHECK(!std::filesystem::exists(engineOptions.paths.dataDir / "cluster.membership"));
         const ClusterConfig singleRaft{{node(1, 23011, 23012)}, ReplicationMode::MIRROR, {},
             ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM}, onlineRaftMembership()};
@@ -7592,6 +7601,72 @@ namespace {
         AKK_CLUSTER_CHECK(serverRejected && clientRejected);
         AKK_CLUSTER_CHECK(!std::filesystem::exists(serverOptions.secure.identitySeedPath));
         AKK_CLUSTER_CHECK(!std::filesystem::exists(clientOptions.secure.identitySeedPath));
+    }
+
+    void testClusterTlsAuthentication() {
+        const auto port = unusedLoopbackPort();
+        const auto dir = makeTempDir("cluster-tls-authentication");
+        const auto primaryPath = dir / "primary.identity";
+        const auto replicaPath = dir / "replica.identity";
+        const auto primary = akkaradb::crypto::IdentityStore{primaryPath}.loadOrCreate().publicKey;
+        const auto replica = akkaradb::crypto::IdentityStore{replicaPath}.loadOrCreate().publicKey;
+        const auto other = akkaradb::crypto::generateNodeIdentity().publicKey;
+
+        ClusterRuntimeOptions options;
+        options.replBindHost = "127.0.0.1";
+        options.secure.identitySeedPath = primaryPath;
+        options.secure.pinnedPeers = {{1, primary}, {2, replica}, {3, other}};
+        auto server = ReplicationServer::create(port, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2, 3}, options);
+        server->start();
+
+        auto clientOptions = options;
+        clientOptions.secure.expectedPrimaryNodeId = 1;
+        clientOptions.secure.identitySeedPath = replicaPath;
+        const auto checkRejected = [&](uint64_t id, const ClusterRuntimeOptions& config) {
+            auto client = ReplicationClient::create("127.0.0.1", port, id, [] { return uint64_t{0}; }, {}, config);
+            client->start();
+            AKK_CLUSTER_CHECK(!waitUntil([&] { return client->connected() || server->replicaCount() != 0; }, std::chrono::milliseconds{350}));
+            client->close();
+        };
+
+        auto wrongPrimary = clientOptions;
+        wrongPrimary.secure.pinnedPeers.front().publicKey = other;
+        checkRejected(2, wrongPrimary);
+        auto wrongReplica = clientOptions;
+        wrongReplica.secure.identitySeedPath = dir / "unrecognized.identity";
+        checkRejected(2, wrongReplica);
+        checkRejected(3, clientOptions); // TLS key is allowed, but belongs to node 2.
+        auto plain = clientOptions;
+        plain.transportMode = TransportMode::PLAIN;
+        checkRejected(2, plain);
+
+        auto client = ReplicationClient::create("127.0.0.1", port, 2, [] { return uint64_t{0}; }, {}, clientOptions);
+        client->start();
+        AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected() && server->replicaCount() == 1; }));
+        client->close();
+        server->close();
+    }
+
+    void testClusterIdentitySeed() {
+        const auto dir = makeTempDir("cluster-identity-seed");
+        const akkaradb::crypto::IdentityStore store{dir / "new.identity"};
+        const auto load = [&] { return store.loadOrCreate().publicKey; };
+        auto first = std::async(std::launch::async, load);
+        auto second = std::async(std::launch::async, load);
+        const auto key = first.get();
+        AKK_CLUSTER_CHECK(key == second.get() && key == load());
+
+        const auto legacy = dir / "legacy.identity";
+        {
+            std::ofstream file{legacy, std::ios::binary};
+            const std::array<char, 40> v1{'A', 'K', 'K', 'I', 'D', '0', '1', '\0'};
+            file.write(v1.data(), static_cast<std::streamsize>(v1.size()));
+        }
+        bool rejected = false;
+        try { (void)akkaradb::crypto::IdentityStore{legacy}.loadOrCreate(); }
+        catch (const std::runtime_error&) { rejected = true; }
+        AKK_CLUSTER_CHECK(rejected);
+        AKK_CLUSTER_CHECK(std::filesystem::file_size(legacy) == 40);
     }
 
     void testPrimaryAckAllTargetsFailsWithoutReplicas() {
@@ -9156,6 +9231,14 @@ int main(int argc, char** argv) {
         akkaradb::test::installMsvcTestErrorHandlers();
         enableDeterministicRaftElection();
         AKK_CLUSTER_CHECK(akkaradb_cluster_register());
+        if (argc == 2 && std::string_view{argv[1]} == "--cluster-tls") {
+            testClusterIdentitySeed();
+            testSecureReplicationRequiresPeerPins();
+            testClusterTlsAuthentication();
+            testParallelReplicationHandshakes(false);
+            testParallelReplicationHandshakes(true);
+            return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-runtime-regressions") {
             runClusterRuntimeRegressionTests();
             return 0;

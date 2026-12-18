@@ -29,6 +29,8 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(boost_pfr)
 
+find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto SSL)
+
 FetchContent_Declare(
         monocypher
         GIT_REPOSITORY https://github.com/LoupVaillant/Monocypher.git

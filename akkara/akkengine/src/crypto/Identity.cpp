@@ -12,7 +12,9 @@
 
 #include "akk/crypto/Random.hpp"
 
-#include <monocypher.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/params.h>
 
 #include <algorithm>
 #include <array>
@@ -22,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -38,21 +41,13 @@
 
 namespace akkaradb::crypto {
     namespace {
-        constexpr std::array<std::uint8_t, 8> IDENTITY_FILE_MAGIC{'A', 'K', 'K', 'I', 'D', '0', '1', '\0',};
-        constexpr std::string_view NODE_IDENTITY_CONTEXT = "AkkaraDB node identity v1";
+        constexpr std::array<std::uint8_t, 8> IDENTITY_FILE_MAGIC{'A', 'K', 'K', 'I', 'D', '0', '2', '\0'};
+        constexpr std::string_view FINGERPRINT_CONTEXT = "AkkaraDB node identity ML-DSA-87 v2";
 
-        void deriveKeyedBlake2b(std::span<std::uint8_t> out, const SecretKey& key, std::string_view context) {
-            auto mutableKey = key;
-            crypto_blake2b_keyed(
-                out.data(),
-                out.size(),
-                mutableKey.data(),
-                mutableKey.size(),
-                reinterpret_cast<const std::uint8_t*>(context.data()),
-                context.size()
-            );
-            secureWipe(mutableKey);
-        }
+        struct WipeSeed {
+            IdentitySeed& seed;
+            ~WipeSeed() { secureWipe(seed); }
+        };
 
         template <typename T>
         [[nodiscard]] std::string bytesToHex(const T& bytes) {
@@ -105,17 +100,33 @@ namespace akkaradb::crypto {
     } // namespace
 
     NodeIdentity generateNodeIdentity() {
-        SecretKey seed{};
+        IdentitySeed seed{};
+        const WipeSeed wipe{seed};
         secureRandom(seed);
-        auto identity = nodeIdentityFromSeed(seed);
-        secureWipe(seed);
-        return identity;
+        return nodeIdentityFromSeed(seed);
     }
 
-    NodeIdentity nodeIdentityFromSeed(const SecretKey& seed) {
+    NodeIdentity nodeIdentityFromSeed(const IdentitySeed& seed) {
+        auto input = seed;
+        const WipeSeed wipe{input};
+        const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx{
+            EVP_PKEY_CTX_new_from_name(nullptr, "ML-DSA-87", nullptr), EVP_PKEY_CTX_free
+        };
+        OSSL_PARAM params[]{
+            OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_DSA_SEED, input.data(), input.size()),
+            OSSL_PARAM_construct_end()
+        };
+        EVP_PKEY* key = nullptr;
+        if (!ctx || EVP_PKEY_fromdata_init(ctx.get()) != 1 || EVP_PKEY_fromdata(ctx.get(), &key, EVP_PKEY_KEYPAIR, params) != 1) {
+            throw std::runtime_error("NodeIdentity: cannot import ML-DSA-87 seed");
+        }
         NodeIdentity identity{};
-        deriveKeyedBlake2b(identity.secretKey, seed, NODE_IDENTITY_CONTEXT);
-        crypto_x25519_public_key(identity.publicKey.data(), identity.secretKey.data());
+        identity.key_.reset(key, EVP_PKEY_free);
+        size_t size = 0;
+        if (EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY, identity.publicKey.data(), identity.publicKey.size(), &size) != 1 ||
+            size != identity.publicKey.size()) {
+            throw std::runtime_error("NodeIdentity: cannot export ML-DSA-87 public key");
+        }
         identity.fingerprint = fingerprintPublicKey(identity.publicKey);
         std::copy_n(identity.fingerprint.begin(), identity.nodeId.size(), identity.nodeId.begin());
         return identity;
@@ -123,7 +134,13 @@ namespace akkaradb::crypto {
 
     Fingerprint fingerprintPublicKey(const PublicKey& publicKey) {
         Fingerprint fp{};
-        crypto_blake2b(fp.data(), fp.size(), publicKey.data(), publicKey.size());
+        std::array<std::uint8_t, FINGERPRINT_CONTEXT.size() + PublicKey{}.size()> input{};
+        const auto pub = std::copy(FINGERPRINT_CONTEXT.begin(), FINGERPRINT_CONTEXT.end(), input.begin());
+        std::copy(publicKey.begin(), publicKey.end(), pub);
+        size_t size = 0;
+        if (EVP_Q_digest(nullptr, "SHA3-256", nullptr, input.data(), input.size(), fp.data(), &size) != 1 || size != fp.size()) {
+            throw std::runtime_error("NodeIdentity: cannot fingerprint ML-DSA-87 public key");
+        }
         return fp;
     }
 
@@ -141,34 +158,22 @@ namespace akkaradb::crypto {
     IdentityStore::IdentityStore(std::filesystem::path path) : path_(std::move(path)) {}
 
     NodeIdentity IdentityStore::loadOrCreate() const {
-        if (std::filesystem::exists(path_)) {
-            auto seed = loadSeed();
-            try {
-                auto identity = nodeIdentityFromSeed(seed);
-                secureWipe(seed);
-                return identity;
-            }
-            catch (...) {
-                secureWipe(seed);
-                throw;
-            }
+        if (!std::filesystem::exists(path_)) {
+            IdentitySeed seed{};
+            const WipeSeed wipe{seed};
+            secureRandom(seed);
+            if (createSeed(seed)) { return nodeIdentityFromSeed(seed); }
         }
-
-        SecretKey seed{};
-        secureRandom(seed);
-        try {
-            saveSeed(seed);
-            auto identity = nodeIdentityFromSeed(seed);
-            secureWipe(seed);
-            return identity;
-        }
-        catch (...) {
-            secureWipe(seed);
-            throw;
-        }
+        auto seed = loadSeed();
+        const WipeSeed wipe{seed};
+        return nodeIdentityFromSeed(seed);
     }
 
-    void IdentityStore::saveSeed(const SecretKey& seed) const {
+    void IdentityStore::saveSeed(const IdentitySeed& seed) const {
+        if (!createSeed(seed)) { throw std::runtime_error("IdentityStore: seed already exists"); }
+    }
+
+    bool IdentityStore::createSeed(const IdentitySeed& seed) const {
         const auto parent = path_.parent_path();
         if (!parent.empty()) { std::filesystem::create_directories(parent); }
 
@@ -218,7 +223,31 @@ namespace akkaradb::crypto {
             if (::fsync(file) != 0) { throw std::runtime_error("IdentityStore: failed to sync seed file"); }
             if (::close(std::exchange(file, -1)) != 0) { throw std::runtime_error("IdentityStore: failed to close seed file"); }
 #endif
-            std::filesystem::rename(tmp, path_);
+#ifdef _WIN32
+            if (::MoveFileExW(tmp.c_str(), path_.c_str(), MOVEFILE_WRITE_THROUGH)) { return true; }
+            const auto error = ::GetLastError();
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+                throw std::system_error(static_cast<int>(error), std::system_category(), "IdentityStore: cannot publish seed");
+            }
+            std::filesystem::remove(tmp);
+            return false;
+#else
+            // Publish the completed seed without replacing a competing creator's file.
+            const bool created = ::link(tmp.c_str(), path_.c_str()) == 0;
+            if (!created && errno != EEXIST) {
+                throw std::system_error(errno, std::generic_category(), "IdentityStore: cannot publish seed");
+            }
+            std::filesystem::remove(tmp);
+            if (created) {
+                const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (directory < 0) { throw std::system_error(errno, std::generic_category(), "IdentityStore: cannot open parent directory"); }
+                const bool synced = ::fsync(directory) == 0;
+                const int error = errno;
+                ::close(directory);
+                if (!synced) { throw std::system_error(error, std::generic_category(), "IdentityStore: cannot sync parent directory"); }
+            }
+            return created;
+#endif
         }
         catch (...) {
 #ifdef _WIN32
@@ -232,12 +261,12 @@ namespace akkaradb::crypto {
         }
     }
 
-    SecretKey IdentityStore::loadSeed() const {
+    IdentitySeed IdentityStore::loadSeed() const {
         std::ifstream in(path_, std::ios::binary);
         if (!in) { throw std::runtime_error("IdentityStore: failed to open seed file"); }
 
         std::array<std::uint8_t, IDENTITY_FILE_MAGIC.size()> magic{};
-        SecretKey seed{};
+        IdentitySeed seed{};
         in.read(reinterpret_cast<char*>(magic.data()), static_cast<std::streamsize>(magic.size()));
         in.read(reinterpret_cast<char*>(seed.data()), static_cast<std::streamsize>(seed.size()));
         if (!in) {
@@ -246,13 +275,17 @@ namespace akkaradb::crypto {
         }
         if (magic != IDENTITY_FILE_MAGIC) {
             secureWipe(seed);
-            throw std::runtime_error("IdentityStore: invalid seed file magic");
+            throw std::runtime_error("IdentityStore: expected an AKKID02 ML-DSA-87 seed file");
         }
 
         char extra = 0;
         if (in.read(&extra, 1)) {
             secureWipe(seed);
             throw std::runtime_error("IdentityStore: seed file has trailing bytes");
+        }
+        if (in.bad()) {
+            secureWipe(seed);
+            throw std::runtime_error("IdentityStore: failed to read seed file");
         }
         return seed;
     }

@@ -20,6 +20,8 @@
 #  else
 #    define AKDB_API __declspec(dllimport)
 #  endif
+#elif defined(__GNUC__) && !defined(AKKARADB_STATIC)
+#  define AKDB_API __attribute__((visibility("default")))
 #else
 #  define AKDB_API
 #endif

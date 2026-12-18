@@ -27,6 +27,11 @@ Choose the entry point that matches your application:
 
 ## Quick Start
 
+Native builds require the OpenSSL 3.5 or newer development libraries (`libssl` and `libcrypto`).
+If CMake cannot find them, pass `-DOPENSSL_ROOT_DIR=<install-prefix>`.
+For a Windows SDK without an OpenSSL DLL requirement, use an MSVC-compatible static OpenSSL build, such as the vcpkg `x64-windows-static-md` triplet, and set `-DOPENSSL_USE_STATIC_LIBS=ON`.
+When linking OpenSSL dynamically, make the matching runtime libraries available on each deployment host.
+
 Build the native library:
 
 ```cmake
