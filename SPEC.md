@@ -2701,6 +2701,9 @@ migration, or automatic data deletion. All STRIPE nodes must use the same build.
 
 `ClusterRuntimeOptions::stripeReadRepair` enables owner-side best-effort repair
 of missing shards when an owner read can reconstruct the value.
+Readers request shards from connected holders first and wait for disconnected
+holders to reconnect only if more logical shards are required. Read repair
+records a failed attempt for a disconnected target immediately.
 `EngineStats::stripeReadRepair` reports engine-instance-lifetime `attempts`, `succeeded`,
 `failed`, and `lastFailureNodeId` (zero before any failure). Each missing shard
 is one attempt; failure includes reconstruction or shard-write failure and never

@@ -227,31 +227,36 @@ void repairStripeShards(
     for (size_t placement = 0; placement < metadata.nodeIds.size(); ++placement) {
         if (placement < present.size() && present[placement]) { continue; }
         const uint16_t shardIndex = placement / metadata.copiesPerShard;
+        const auto target = metadata.nodeIds[placement];
         {
             std::lock_guard lock{stripeRepairStatsMu};
             ++stripeRepairStats.attempts;
         }
-        try {
-            erasure::ErasureShard repaired;
-            if (metadata.copiesPerShard == 2) {
-                const auto source = std::ranges::find(available, shardIndex, &erasure::ErasureShard::index);
-                if (source == available.end()) { throw std::runtime_error("AkkEngine: missing RAID.10 mirror source"); }
-                repaired = *source;
+        bool repairedSuccessfully = false;
+        if (!clusterRuntime || clusterRuntime->stripeNodeReachable(target)) {
+            try {
+                erasure::ErasureShard repaired;
+                if (metadata.copiesPerShard == 2) {
+                    const auto source = std::ranges::find(available, shardIndex, &erasure::ErasureShard::index);
+                    if (source == available.end()) { throw std::runtime_error("AkkEngine: missing RAID.10 mirror source"); }
+                    repaired = *source;
+                }
+                else { repaired = erasure::RsErasureCodec::repairOne(shardIndex, available, metadata.layout); }
+                writeStripeRecordToNode(
+                    target,
+                    stripeShardKey(publicKey, metadata.version, shardIndex),
+                    encodeStripeShard(metadata.version, repaired, metadata.layout),
+                    metadata.version
+                );
+                repairedSuccessfully = true;
             }
-            else { repaired = erasure::RsErasureCodec::repairOne(shardIndex, available, metadata.layout); }
-            writeStripeRecordToNode(
-                metadata.nodeIds[placement],
-                stripeShardKey(publicKey, metadata.version, shardIndex),
-                encodeStripeShard(metadata.version, repaired, metadata.layout),
-                metadata.version
-            );
-            std::lock_guard lock{stripeRepairStatsMu};
-            ++stripeRepairStats.succeeded;
+            catch (...) { /* Read repair has no effect on the reconstructed value. */ }
         }
-        catch (...) {
-            std::lock_guard lock{stripeRepairStatsMu};
+        std::lock_guard lock{stripeRepairStatsMu};
+        if (repairedSuccessfully) { ++stripeRepairStats.succeeded; }
+        else {
             ++stripeRepairStats.failed;
-            stripeRepairStats.lastFailureNodeId = metadata.nodeIds[placement];
+            stripeRepairStats.lastFailureNodeId = target;
         }
     }
 }
@@ -269,12 +274,19 @@ struct StripeShardSet {
     StripeShardSet out;
     out.present.assign(metadata.nodeIds.size(), false);
     std::vector<std::optional<erasure::ErasureShard>> decoded(metadata.nodeIds.size());
+    std::vector<bool> logicalPresent(metadata.layout.totalShards(), false);
     const auto budget = cluster::detail::ReconfigurationDeadline::current();
     auto* executor = migrationExecutor ? migrationExecutor : stripeExecutor.get();
-    executor->forEach(
-        metadata.nodeIds.size(),
-        [&](size_t placement) {
+
+    std::vector<size_t> reachable, disconnected;
+    for (size_t placement = 0; placement < metadata.nodeIds.size(); ++placement) {
+        auto& group = clusterRuntime && !clusterRuntime->stripeNodeReachable(metadata.nodeIds[placement]) ? disconnected : reachable;
+        group.push_back(placement);
+    }
+    const auto readPlacements = [&](const std::vector<size_t>& placements) {
+        executor->forEach(placements.size(), [&](size_t i) {
             cluster::detail::ReconfigurationDeadline scope{budget};
+            const auto placement = placements[i];
             const uint16_t shardIndex = placement / metadata.copiesPerShard;
             std::optional<std::vector<uint8_t>> stored;
             try { stored = readStripeRecordFromNode(metadata.nodeIds[placement], stripeShardKey(publicKey, metadata.version, shardIndex)); }
@@ -282,18 +294,20 @@ struct StripeShardSet {
             if (!stored) { return; }
             auto shard = decodeStripeShard(*stored, metadata.version, metadata.layout);
             if (shard && shard->index == shardIndex && shard->originalSize == metadata.originalSize) { decoded[placement] = std::move(shard); }
+        });
+        for (const auto placement : placements) {
+            if (!decoded[placement]) { continue; }
+            const auto index = decoded[placement]->index;
+            out.present[placement] = true;
+            if (!logicalPresent[index]) {
+                logicalPresent[index] = true;
+                out.available.push_back(std::move(*decoded[placement]));
+            }
         }
-    );
-    std::vector<bool> logicalPresent(metadata.layout.totalShards(), false);
-    for (size_t placement = 0; placement < decoded.size(); ++placement) {
-        if (!decoded[placement]) { continue; }
-        const auto index = decoded[placement]->index;
-        out.present[placement] = true;
-        if (!logicalPresent[index]) {
-            logicalPresent[index] = true;
-            out.available.push_back(std::move(*decoded[placement]));
-        }
-    }
+    };
+    // Wait for reconnection only when the reachable copies could not reconstruct the value.
+    readPlacements(reachable);
+    if (out.available.size() < metadata.layout.dataShards) { readPlacements(disconnected); }
     return out;
 }
 
