@@ -41,7 +41,7 @@
 
 namespace akkaradb::crypto {
     namespace {
-        constexpr std::array<std::uint8_t, 8> IDENTITY_FILE_MAGIC{'A', 'K', 'K', 'I', 'D', '0', '2', '\0'};
+        constexpr std::array<std::uint8_t, 8> IDENTITY_FILE_MAGIC{'A', 'K', 'K', 'I', 'D', '0', '1', '\0'};
         constexpr std::string_view FINGERPRINT_CONTEXT = "AkkaraDB node identity ML-DSA-87 v2";
 
         struct WipeSeed {
@@ -275,7 +275,7 @@ namespace akkaradb::crypto {
         }
         if (magic != IDENTITY_FILE_MAGIC) {
             secureWipe(seed);
-            throw std::runtime_error("IdentityStore: expected an AKKID02 ML-DSA-87 seed file");
+            throw std::runtime_error("IdentityStore: expected an AKKID01 ML-DSA-87 seed file");
         }
 
         char extra = 0;

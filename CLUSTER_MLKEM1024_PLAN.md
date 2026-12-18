@@ -29,7 +29,7 @@ Raft と非 Raft の両方に実装済み。Cluster の TLS プロトコル識�
 
 ### 2. ノード鍵とピン留め
 
-- ノードごとに新しい ML-DSA-87 の 32 バイトシードを安全な乱数で生成する。新しいファイル識別子を `AKKID02`、既定ファイル名を `cluster.identity.v2` とする案。ファイルは作成時点から所有者限定にし、同期と原子的な確定を維持する。同時起動や生成途中の異常終了から再試行しても、確定済みの鍵が置き換わらないことをテストする。不正な形式や旧ファイルを指定した起動は理由を返して停止する。[NIST FIPS 204 §3.1](https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.204.pdf) · [OpenSSL の ML-DSA 鍵 API](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/)
+- ノードごとに新しい ML-DSA-87 の 32 バイトシードを安全な乱数で生成する。ファイル識別子は AKKID01、既定ファイル名は cluster.identity.v2 とする。既存の AKKID01 シードを指定した場合も、公開鍵は ML-DSA-87 として導出される。ファイルは作成時点から所有者限定にし、同期と原子的な確定を維持する。同時起動や生成途中の異常終了から再試行しても、確定済みの鍵が置き換わらないことをテストする。不正な形式のファイルを指定した起動は理由を返して停止する。[NIST FIPS 204 §3.1](https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.204.pdf) · [OpenSSL の ML-DSA 鍵 API](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/)
 - `pinnedPeers` にはノード ID と ML-DSA-87 の公開鍵を登録する。設定側の鍵表現を 2,592 バイトの標準の公開鍵エンコードに統一し、TLS 上の RPK は RFC 7250 の `SubjectPublicKeyInfo` としてライブラリで処理する。公開鍵とフィンガープリントの書き出し方法を用意し、フィンガープリントにはアルゴリズムを区別できる情報を含める。旧 SDK で構築したピンや `NodeIdentity` を渡す呼び出し側は更新・再ビルドが必要。クラスタの `uint64_t` のノード ID、メンバー構成、クラスタ／グループ ID は引き継ぐ。
 - 発信側は接続相手のノード ID に対応するピンを照合する。非 Raft で相手の ID が後続 Hello まで分からない経路は、許可済みピンのいずれかと TLS 中に照合し、Hello の ID に対応するピンと再照合する。着信側も相手の RPK と秘密鍵の所持を TLS 中に確認し、後続 Hello でピンとノード ID を結び付ける。既存の allowlist、Raft membership、cluster/group/role/policy の検証を通ってから、投票・転送・複製・ACK を処理する。ピンの照合は TLS の検証コールバックで行い、ピンのない相手や RPK を提示しない相手は接続を閉じる。[OpenSSL の RPK 検証 API](https://docs.openssl.org/3.5/man3/SSL_get0_peer_rpk/)
 

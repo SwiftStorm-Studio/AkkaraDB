@@ -7662,11 +7662,17 @@ namespace {
             const std::array<char, 40> v1{'A', 'K', 'K', 'I', 'D', '0', '1', '\0'};
             file.write(v1.data(), static_cast<std::streamsize>(v1.size()));
         }
+        const auto expected = akkaradb::crypto::nodeIdentityFromSeed(akkaradb::crypto::IdentitySeed{}).publicKey;
+        AKK_CLUSTER_CHECK(akkaradb::crypto::IdentityStore{legacy}.loadOrCreate().publicKey == expected);
+        {
+            std::ofstream file{legacy, std::ios::binary | std::ios::app};
+            file.put('x');
+        }
         bool rejected = false;
         try { (void)akkaradb::crypto::IdentityStore{legacy}.loadOrCreate(); }
         catch (const std::runtime_error&) { rejected = true; }
         AKK_CLUSTER_CHECK(rejected);
-        AKK_CLUSTER_CHECK(std::filesystem::file_size(legacy) == 40);
+        AKK_CLUSTER_CHECK(std::filesystem::file_size(legacy) == 41);
     }
 
     void testPrimaryAckAllTargetsFailsWithoutReplicas() {
