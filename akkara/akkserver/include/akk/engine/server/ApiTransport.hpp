@@ -94,7 +94,21 @@ namespace akkaradb::engine::server::detail {
         std::string caPath;
         std::string pskIdentity;
         std::vector<uint8_t> psk;
-        net::TlsConfig config{};
+        bool verifyPeer = true;
+        net::TlsAuthMode authMode = net::TlsAuthMode::UNSPECIFIED;
+
+        [[nodiscard]] net::TlsConfig config() const {
+            net::TlsConfig result;
+            result.certPath = certPath.empty() ? nullptr : certPath.c_str();
+            result.keyPath = keyPath.empty() ? nullptr : keyPath.c_str();
+            result.caPath = caPath.empty() ? nullptr : caPath.c_str();
+            result.psk = psk.empty() ? nullptr : psk.data();
+            result.pskLen = psk.size();
+            result.pskIdentity = pskIdentity.empty() ? nullptr : pskIdentity.c_str();
+            result.verifyPeer = verifyPeer;
+            result.authMode = authMode;
+            return result;
+        }
     };
 
     inline TlsConfigStorage makeTlsConfig(const AkkEngineOptions::ApiTlsOptions& options) {
@@ -104,13 +118,8 @@ namespace akkaradb::engine::server::detail {
         storage.caPath = options.caPath.string();
         storage.pskIdentity = options.pskIdentity;
         storage.psk = options.psk;
-        storage.config.certPath = storage.certPath.empty() ? nullptr : storage.certPath.c_str();
-        storage.config.keyPath = storage.keyPath.empty() ? nullptr : storage.keyPath.c_str();
-        storage.config.caPath = storage.caPath.empty() ? nullptr : storage.caPath.c_str();
-        storage.config.psk = storage.psk.empty() ? nullptr : storage.psk.data();
-        storage.config.pskLen = storage.psk.size();
-        storage.config.pskIdentity = storage.pskIdentity.empty() ? nullptr : storage.pskIdentity.c_str();
-        storage.config.verifyPeer = options.verifyPeer;
+        storage.verifyPeer = options.verifyPeer;
+        storage.authMode = options.authMode;
         return storage;
     }
 
@@ -268,7 +277,11 @@ namespace akkaradb::engine::server::detail {
 
     inline bool recvAll(net::TlsStream& stream, uint8_t* data, size_t size) {
         size_t got = 0;
-        while (got < size) { got += stream.recv(data + got, size - got); }
+        while (got < size) {
+            const auto count = stream.recv(data + got, size - got);
+            if (count == 0) { return false; }
+            got += count;
+        }
         return true;
     }
 
@@ -288,7 +301,7 @@ namespace akkaradb::engine::server::detail {
                 auto stream = std::make_unique<net::TlsStream>();
                 const SocketHandle rawSocket = socket_;
                 socket_ = BAD_SOCKET_VALUE;
-                stream->accept(static_cast<std::uintptr_t>(rawSocket), storage.config);
+                stream->accept(static_cast<std::uintptr_t>(rawSocket), storage.config());
                 tls_ = std::move(stream);
             }
 

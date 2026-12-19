@@ -46,41 +46,25 @@ namespace akkaradb::net {
         constexpr NativeSocket INVALID_NATIVE_SOCKET = -1;
         #endif
 
-        constexpr std::array<unsigned char, 32> DEFAULT_CLUSTER_PSK{
-            0x41,
-            0x6b,
-            0x6b,
-            0x61,
-            0x72,
-            0x61,
-            0x44,
-            0x42,
-            0x53,
-            0x50,
-            0x45,
-            0x43,
-            0x76,
-            0x35,
-            0x54,
-            0x4c,
-            0x53,
-            0x50,
-            0x53,
-            0x4b,
-            0x21,
-            0x63,
-            0x6c,
-            0x75,
-            0x73,
-            0x74,
-            0x65,
-            0x72,
-            0x21,
-            0x30,
-            0x31,
-            0x00,
-        };
-        constexpr const char* DEFAULT_CLUSTER_IDENTITY = "akkaradb-cluster";
+        void validateTlsConfigImpl(const TlsConfig& config, bool server) {
+            const auto present = [](const char* value) { return value && *value; };
+            const bool cert = present(config.certPath);
+            const bool key = present(config.keyPath);
+            const bool ca = present(config.caPath);
+            if (cert != key) { throw std::invalid_argument("TlsStream: certificate and key must be supplied together"); }
+            if (config.authMode == TlsAuthMode::PSK) {
+                if (!config.psk || config.pskLen < MIN_PSK_LENGTH || !present(config.pskIdentity) || cert || ca) {
+                    throw std::invalid_argument("TlsStream: PSK authentication requires a 32-byte key and identity without certificate settings");
+                }
+            }
+            else if (config.authMode == TlsAuthMode::CERTIFICATE) {
+                if ((server && !cert) || config.psk || config.pskLen || present(config.pskIdentity)) {
+                    throw std::invalid_argument("TlsStream: invalid certificate authentication settings");
+                }
+                if (config.verifyPeer && !ca) { throw std::invalid_argument("TlsStream: peer verification requires a CA"); }
+            }
+            else { throw std::invalid_argument("TlsStream: select PSK or certificate authentication"); }
+        }
 
         [[nodiscard]] std::string portToString(uint16_t port) {
             char buf[6]{};
@@ -265,10 +249,11 @@ namespace akkaradb::net {
                 return MBEDTLS_ERR_NET_RECV_FAILED;
             }
             #endif
-            if (n == 0) { return MBEDTLS_ERR_NET_CONN_RESET; }
             return n;
         }
     } // namespace
+
+    void validateTlsConfig(const TlsConfig& config, bool server) { validateTlsConfigImpl(config, server); }
 
     struct TlsStream::Impl {
         SocketBio bio{};
@@ -315,12 +300,14 @@ namespace akkaradb::net {
         ensureTlsSocketRuntime();
         close();
         if (host == nullptr) { throw std::invalid_argument("TlsStream::connect: host is null"); }
+        validateTlsConfig(config, false);
 
         impl_ = new Impl();
-        impl_->bio.socket = connectNativeSocket(host, port);
-        applyNativeSocketTimeouts(impl_->bio.socket, readTimeoutMs, writeTimeoutMs);
-
-        try { setup(config, MBEDTLS_SSL_IS_CLIENT, host); }
+        try {
+            impl_->bio.socket = connectNativeSocket(host, port);
+            applyNativeSocketTimeouts(impl_->bio.socket, readTimeoutMs, writeTimeoutMs);
+            setup(config, MBEDTLS_SSL_IS_CLIENT, host);
+        }
         catch (...) {
             close();
             throw;
@@ -341,6 +328,7 @@ namespace akkaradb::net {
     }
 
     void TlsStream::setup(const TlsConfig& config, int endpoint, const char* hostname) {
+        validateTlsConfig(config, endpoint == MBEDTLS_SSL_IS_SERVER);
         ensurePsaCryptoInitialized();
 
         int ret = mbedtls_ssl_config_defaults(&impl_->cfg, endpoint, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
@@ -365,20 +353,23 @@ namespace akkaradb::net {
             if (ret != 0) { throwMbedtls("mbedtls_ssl_conf_own_cert", ret); }
         }
 
-        if (!hasCert) {
-            const unsigned char* psk = config.psk != nullptr ? config.psk : DEFAULT_CLUSTER_PSK.data();
-            const size_t pskLen = config.psk != nullptr ? config.pskLen : DEFAULT_CLUSTER_PSK.size();
-            const char* identity = config.pskIdentity != nullptr ? config.pskIdentity : DEFAULT_CLUSTER_IDENTITY;
-            ret = mbedtls_ssl_conf_psk(&impl_->cfg, psk, pskLen, reinterpret_cast<const unsigned char*>(identity), std::strlen(identity));
+        if (config.authMode == TlsAuthMode::PSK) {
+            ret = mbedtls_ssl_conf_psk(
+                &impl_->cfg,
+                config.psk,
+                config.pskLen,
+                reinterpret_cast<const unsigned char*>(config.pskIdentity),
+                std::strlen(config.pskIdentity)
+            );
             if (ret != 0) { throwMbedtls("mbedtls_ssl_conf_psk", ret); }
             mbedtls_ssl_conf_authmode(&impl_->cfg, MBEDTLS_SSL_VERIFY_NONE);
         }
-        else { mbedtls_ssl_conf_authmode(&impl_->cfg, config.verifyPeer && hasCa ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE); }
+        else { mbedtls_ssl_conf_authmode(&impl_->cfg, config.verifyPeer ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE); }
 
         ret = mbedtls_ssl_setup(&impl_->ssl, &impl_->cfg);
         if (ret != 0) { throwMbedtls("mbedtls_ssl_setup", ret); }
 
-        if (hostname != nullptr && hasCa) {
+        if (hostname != nullptr && config.authMode == TlsAuthMode::CERTIFICATE && config.verifyPeer) {
             ret = mbedtls_ssl_set_hostname(&impl_->ssl, hostname);
             if (ret != 0) { throwMbedtls("mbedtls_ssl_set_hostname", ret); }
         }
@@ -392,7 +383,7 @@ namespace akkaradb::net {
             throwMbedtls("mbedtls_ssl_handshake", ret);
         }
 
-        if (config.verifyPeer && hasCa) {
+        if (config.authMode == TlsAuthMode::CERTIFICATE && config.verifyPeer) {
             const uint32_t flags = mbedtls_ssl_get_verify_result(&impl_->ssl);
             if (flags != 0) { throw std::runtime_error("TlsStream: peer certificate verification failed"); }
         }
@@ -413,7 +404,7 @@ namespace akkaradb::net {
         for (;;) {
             const int ret = mbedtls_ssl_read(&impl_->ssl, static_cast<unsigned char*>(data), size);
             if (ret > 0) { return static_cast<std::size_t>(ret); }
-            if (ret == 0) { throw std::runtime_error("tls connection closed"); }
+            if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) { return 0; }
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) { continue; }
             throwMbedtls("mbedtls_ssl_read", ret);
         }

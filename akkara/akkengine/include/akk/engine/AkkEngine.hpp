@@ -23,6 +23,7 @@
 #include "akk/engine/wal/WalWriter.hpp"
 #include "akk/core/buffer/BufferArena.hpp"
 #include "akk/core/utils/ArenaGenerator.hpp"
+#include "akk/net/tls/TlsStream.hpp"
 
 #include <cstdint>
 #include <array>
@@ -268,6 +269,7 @@ namespace akkaradb::engine {
             std::vector<uint8_t> psk;
             std::string pskIdentity;
             bool verifyPeer = true;
+            net::TlsAuthMode authMode = net::TlsAuthMode::UNSPECIFIED;
         };
 
         struct ApiOptions {

@@ -11,7 +11,7 @@
 [[nodiscard]] AkkaraDB::Options readOptions(JNIEnv* env, jobject optionsBuffer) {
     BytesReader in(readDirectBuffer(env, optionsBuffer));
     const auto version = in.u8();
-    if (version != 1) {
+    if (version != 1 && version != 6) {
         throw std::runtime_error("Unsupported AkkaraDB options payload version");
     }
 
@@ -98,6 +98,11 @@
         if (const auto value = readOptionalBytes(in)) { api.tls.psk = std::move(*value); }
         if (const auto value = readOptionalUtf8String(in)) { api.tls.pskIdentity = *value; }
         api.tls.verifyPeer = boolFromInt(static_cast<jint>(in.i32()), "api.tls.verifyPeer");
+        if (version >= 6) {
+            const auto authMode = in.i32();
+            if (authMode < 0 || authMode > 2) { throw std::runtime_error("Invalid api.tls.authMode"); }
+            api.tls.authMode = static_cast<akkaradb::net::TlsAuthMode>(authMode);
+        }
         options.api = std::move(api);
     }
 

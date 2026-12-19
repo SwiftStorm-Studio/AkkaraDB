@@ -4252,12 +4252,20 @@ The low-level engine API transport mode defaults to TLS. The high-level
 
 API TLS options include:
 
+- explicit authentication mode (`PSK` or `CERTIFICATE`),
 - certificate path,
 - private key path,
 - CA path,
 - pre-shared key bytes,
 - PSK identity,
 - peer verification toggle.
+
+PSK authentication requires a cryptographically random 32-byte key and an
+identity. Certificate authentication requires a certificate and private key for the server, and
+requires a CA whenever peer verification is enabled. Clients may omit their
+own certificate and key when mutual TLS is not required. The gRPC backend
+requires certificate authentication. TLS mode without an explicit
+authentication mode is rejected before the API server starts.
 
 ### 16.3 TCP Protocol
 

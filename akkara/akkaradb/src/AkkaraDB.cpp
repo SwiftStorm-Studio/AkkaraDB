@@ -141,6 +141,7 @@ namespace akkaradb {
                 out.api.tls.psk = options.api->tls.psk;
                 out.api.tls.pskIdentity = options.api->tls.pskIdentity;
                 out.api.tls.verifyPeer = options.api->tls.verifyPeer;
+                out.api.tls.authMode = options.api->tls.authMode;
             }
 
             return out;

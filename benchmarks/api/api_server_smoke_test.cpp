@@ -19,6 +19,7 @@
 
 #ifdef AKKARADB_TEST_HAS_GRPC
 #include "akkaradb_grpc.grpc.pb.h"
+#include "akkaradb/grpc/AkkaraGRPCServer.hpp"
 
 #include <grpcpp/grpcpp.h>
 #endif
@@ -47,6 +48,33 @@ namespace wire = ::akkaradb::grpcapi::v1;
 
 namespace {
     constexpr uint32_t kSmokeIoTimeoutMs = 5000;
+    constexpr std::array<unsigned char, 32> kTestPsk{0x7a, 0x62, 0x19, 0x32, 0x51, 0x67, 0x88, 0x90};
+
+    akkaradb::net::TlsConfig testTlsConfig() {
+        akkaradb::net::TlsConfig config;
+        config.authMode = akkaradb::net::TlsAuthMode::PSK;
+        config.psk = kTestPsk.data();
+        config.pskLen = kTestPsk.size();
+        config.pskIdentity = "api-smoke-test";
+        return config;
+    }
+
+    void configureTestTls(AkkEngineOptions& options) {
+        options.api.backends = {AkkEngineOptions::ApiBackend::HTTP, AkkEngineOptions::ApiBackend::TCP};
+        options.api.tls.authMode = akkaradb::net::TlsAuthMode::PSK;
+        options.api.tls.psk.assign(kTestPsk.begin(), kTestPsk.end());
+        options.api.tls.pskIdentity = "api-smoke-test";
+    }
+    #ifdef AKKARADB_TEST_HAS_GRPC
+    auto startGrpcTestServer(AkkEngine& engine, uint16_t port) {
+        akkaradb::grpcapi::AkkaraGRPCServerOptions options;
+        options.port = port;
+        auto server = akkaradb::grpcapi::AkkaraGRPCServer::create(engine, options);
+        server->start();
+        return server;
+    }
+    #endif
+
 
     class PlainTestStream {
     public:
@@ -107,7 +135,11 @@ namespace {
     template <typename Stream>
     void recvAll(Stream& stream, uint8_t* data, size_t size) {
         size_t got = 0;
-        while (got < size) { got += stream.recv(data + got, size - got); }
+        while (got < size) {
+            const auto count = stream.recv(data + got, size - got);
+            if (count == 0) { throw std::runtime_error("unexpected TLS EOF"); }
+            got += count;
+        }
     }
 
     [[nodiscard]] std::vector<uint8_t> makeRequest(uint32_t requestId, ApiOp op, std::span<const uint8_t> key, std::span<const uint8_t> value = {}) {
@@ -266,6 +298,7 @@ namespace {
         for (;;) {
             try {
                 const size_t got = stream.recv(chunk.data(), chunk.size());
+                if (got == 0) { break; }
                 response.append(chunk.data(), got);
             }
             catch (...) { break; }
@@ -287,7 +320,7 @@ namespace {
 
     [[nodiscard]] std::string httpRequest(uint16_t port, std::string_view request) {
         akkaradb::net::TlsStream stream;
-        stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        stream.connect("127.0.0.1", port, testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
         return httpRequestOn(stream, request);
     }
 
@@ -389,7 +422,7 @@ namespace {
 
     void testTcp(uint16_t port, const std::vector<VersionEntry>& history) {
         akkaradb::net::TlsStream stream;
-        stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        stream.connect("127.0.0.1", port, testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
 
         auto put = makeRequest(1, ApiOp::PUT, bytes("tcp"), bytes("one"));
         sendAll(stream, put.data(), put.size());
@@ -620,6 +653,7 @@ namespace {
     void testGrpcIndependentOfTcpLimit(AkkEngineOptions options) {
         options.paths.dataDir /= "grpc_tcp_limit";
         options.api.backends = {AkkEngineOptions::ApiBackend::GRPC};
+        options.api.transportMode = AkkEngineOptions::ApiTransportMode::PLAIN;
         options.api.tcpMaxPendingResponseBytes = 1;
         auto engine = AkkEngine::open(options);
         auto channel = ::grpc::CreateChannel("127.0.0.1:" + std::to_string(options.api.grpcPort), ::grpc::InsecureChannelCredentials());
@@ -647,7 +681,7 @@ namespace {
 
     void testTcpProtocolError(uint16_t port) {
         akkaradb::net::TlsStream stream;
-        stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        stream.connect("127.0.0.1", port, testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
 
         auto invalidOpcode = makeRequest(100, static_cast<ApiOp>(0x7f), bytes("bad-op"));
         sendAll(stream, invalidOpcode.data(), invalidOpcode.size());
@@ -675,6 +709,7 @@ namespace {
         auto replica = primary; replica.nodeId = 2; replica.dataPort = static_cast<uint16_t>(port + 10); replica.replPort = static_cast<uint16_t>(port + 13);
         const ClusterConfig config{{primary, replica}, ReplicationMode::MIRROR, {}, {}, {}, {}, 1};
         AkkEngineOptions options;
+        configureTestTls(options);
         options.paths.dataDir = dir / "routing";
         options.components.clusterEnabled = true; options.components.blobEnabled = false; options.components.apiEnabled = true;
         options.cluster.config = config;
@@ -692,7 +727,7 @@ namespace {
         }
         auto engine = AkkEngine::open(options);
         akkaradb::net::TlsStream stream;
-        stream.connect("127.0.0.1", options.api.tcpPort, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        stream.connect("127.0.0.1", options.api.tcpPort, testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
         const auto request = makeRequest(901, ApiOp::PUT, bytes("routed"), bytes("denied"));
         sendAll(stream, request.data(), request.size());
         const auto result = readResponse(stream);
@@ -706,15 +741,15 @@ namespace {
         AKK_TEST_CHECK(http.find("409 Conflict") != std::string::npos && http.find("application/json") != std::string::npos);
         AKK_TEST_CHECK(http.find("\"outcomeUnknown\":false") != std::string::npos);
 #ifdef AKKARADB_TEST_HAS_GRPC
-        const auto channel = ::grpc::CreateChannel("127.0.0.1:" + std::to_string(options.api.grpcPort), ::grpc::InsecureChannelCredentials());
+        auto grpcServer = startGrpcTestServer(*engine, options.api.grpcPort); const auto channel = ::grpc::CreateChannel("127.0.0.1:" + std::to_string(options.api.grpcPort), ::grpc::InsecureChannelCredentials());
         auto stub = wire::AkkaraDB::NewStub(channel);
         ::grpc::ClientContext context;
         wire::PutRequest put; put.set_key("routed"); put.set_value("denied");
         wire::Empty response;
         const auto status = stub->Put(&context, put, &response);
         AKK_TEST_CHECK(status.error_code() == ::grpc::StatusCode::FAILED_PRECONDITION);
-        AKK_TEST_CHECK(status.error_details().find("\"nodeId\":1") != std::string::npos);
-#endif
+        AKK_TEST_CHECK(status.error_details().find("\"nodeId\":1") != std::string::npos); grpcServer->close();
+        #endif
         stream.close(); engine->close();
     }
 
@@ -726,6 +761,7 @@ namespace {
         const ClusterConfig config{{n1, n2}, ReplicationMode::MIRROR, {}, {}, {}, {}, 1};
         const auto makeOptions = [&](uint64_t id) {
             AkkEngineOptions options;
+            configureTestTls(options);
             options.paths.dataDir = dir / ("query-node-" + std::to_string(id));
             options.components.clusterEnabled = true; options.components.blobEnabled = false;
             options.components.versionLogEnabled = true; options.components.apiEnabled = id == 2;
@@ -747,7 +783,7 @@ namespace {
         const auto seq = akk_test::collectHistory(primary->history(bytes("query-key"))).front().seq;
         primary->put(bytes("query-key"), bytes("after"));
         akkaradb::net::TlsStream stream;
-        stream.connect("127.0.0.1", static_cast<uint16_t>(port + 10), {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        stream.connect("127.0.0.1", static_cast<uint16_t>(port + 10), testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
         const auto exchange = [&](ApiOp op, std::span<const uint8_t> value = {}) {
             const auto request = makeRequest(950, op, bytes("query-key"), value);
             sendAll(stream, request.data(), request.size());
@@ -771,22 +807,22 @@ namespace {
             AKK_TEST_CHECK(response.find("200 OK") != std::string::npos);
         }
 #ifdef AKKARADB_TEST_HAS_GRPC
-        auto stub = wire::AkkaraDB::NewStub(::grpc::CreateChannel("127.0.0.1:" + std::to_string(port + 12), ::grpc::InsecureChannelCredentials()));
+        auto grpcServer = startGrpcTestServer(*replica, static_cast<uint16_t>(port + 12)); auto stub = wire::AkkaraDB::NewStub(::grpc::CreateChannel("127.0.0.1:" + std::to_string(port + 12), ::grpc::InsecureChannelCredentials()));
         ::grpc::ClientContext countContext; wire::CountRequest countRequest; wire::CountResponse countResponse;
         AKK_TEST_CHECK(stub->Count(&countContext, countRequest, &countResponse).ok() && countResponse.count() == 1);
         ::grpc::ClientContext scanContext; wire::ScanRequest scanRequest; wire::ScanResponse scanResponse;
         AKK_TEST_CHECK(stub->Scan(&scanContext, scanRequest, &scanResponse).ok() && scanResponse.items_size() == 1);
         ::grpc::ClientContext historyContext; wire::HistoryRequest historyRequest; wire::HistoryResponse historyResponse;
         historyRequest.set_key("query-key");
-        AKK_TEST_CHECK(stub->History(&historyContext, historyRequest, &historyResponse).ok() && historyResponse.entries_size() == 2);
-#endif
+        AKK_TEST_CHECK(stub->History(&historyContext, historyRequest, &historyResponse).ok() && historyResponse.entries_size() == 2); grpcServer->close();
+        #endif
         stream.close(); replica->close(); primary->close();
     }
 
     void testHttp(uint16_t port) {
         {
             akkaradb::net::TlsStream stream;
-            stream.connect("127.0.0.1", port, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+            stream.connect("127.0.0.1", port, testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
             const std::string requests =
                 "POST /v1/put?key=pipeline HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\none"
                 "GET /v1/get?key=pipeline HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -1191,6 +1227,7 @@ namespace {
 
     void testSstScanResponses(const std::filesystem::path& dir, uint16_t httpPort, uint16_t tcpPort) {
         AkkEngineOptions options;
+        configureTestTls(options);
         options.paths.dataDir = dir / "sst-scan";
         options.components.blobEnabled = false;
         options.components.apiEnabled = true;
@@ -1218,7 +1255,7 @@ namespace {
         };
 
         akkaradb::net::TlsStream tcp;
-        tcp.connect("127.0.0.1", tcpPort, {}, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        tcp.connect("127.0.0.1", tcpPort, testTlsConfig(), kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
         for (uint32_t limit : {0u, 1u, 2u, 3u}) {
             const uint32_t count = limit == 0 ? 2u : std::min(limit, 2u);
             const auto want = expected(count, limit != 0 && limit < 2);
@@ -1251,6 +1288,7 @@ int main(int argc, char** argv) try {
     const uint16_t grpcPort = static_cast<uint16_t>(httpPort + 2);
 
     AkkEngineOptions options;
+    configureTestTls(options);
     options.paths.dataDir = tempDir();
     options.components.blobEnabled = false;
     options.components.manifestEnabled = false;
@@ -1265,6 +1303,19 @@ int main(int argc, char** argv) try {
     options.api.tcpWriteTimeoutMs = kSmokeIoTimeoutMs;
 
     auto engine = AkkEngine::open(options);
+    {
+        auto wrongKey = kTestPsk;
+        wrongKey[0] ^= 1;
+        auto wrongConfig = testTlsConfig();
+        wrongConfig.psk = wrongKey.data();
+        bool rejected = false;
+        try {
+            akkaradb::net::TlsStream connection;
+            connection.connect("127.0.0.1", tcpPort, wrongConfig, kSmokeIoTimeoutMs, kSmokeIoTimeoutMs);
+        }
+        catch (const std::runtime_error&) { rejected = true; }
+        AKK_TEST_CHECK(rejected);
+    }
     engine->put(bytes("history"), bytes("v1"));
     engine->put(bytes("history"), bytes("v2"));
     const auto history = akk_test::collectHistory(engine->history(bytes("history")));
@@ -1274,8 +1325,8 @@ int main(int argc, char** argv) try {
     testTcpProtocolError(tcpPort);
     testHttp(httpPort);
 #ifdef AKKARADB_TEST_HAS_GRPC
-    testGrpc(grpcPort);
-#endif
+    auto grpcServer = startGrpcTestServer(*engine, grpcPort); testGrpc(grpcPort); grpcServer->close();
+    #endif
 
     const auto stats = engine->stats();
     AKK_TEST_CHECK(stats.api.tcpEnabled);

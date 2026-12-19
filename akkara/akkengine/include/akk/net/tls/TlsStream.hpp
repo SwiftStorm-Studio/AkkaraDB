@@ -16,6 +16,12 @@
 #include <cstdint>
 
 namespace akkaradb::net {
+    enum class TlsAuthMode : uint8_t {
+        UNSPECIFIED, PSK, CERTIFICATE
+    };
+
+    constexpr std::size_t MIN_PSK_LENGTH = 32;
+
     struct AKDB_API TlsConfig {
         const char* certPath = nullptr;
         const char* keyPath = nullptr;
@@ -24,7 +30,11 @@ namespace akkaradb::net {
         std::size_t pskLen = 0;
         const char* pskIdentity = nullptr;
         bool verifyPeer = true;
+        TlsAuthMode authMode = TlsAuthMode::UNSPECIFIED;
     };
+
+    /** Validate an explicitly selected TLS authentication mode before opening a socket. */
+    AKDB_API void validateTlsConfig(const TlsConfig& config, bool server);
 
     /**
      * @brief TLS stream over a TCP socket.
@@ -72,7 +82,7 @@ namespace akkaradb::net {
             /**
              * @brief Receive data over TLS.
              *
-             * @return Number of bytes received
+             * @return Number of bytes received, or zero on a clean EOF.
              */
             std::size_t recv(void* data, std::size_t size);
 

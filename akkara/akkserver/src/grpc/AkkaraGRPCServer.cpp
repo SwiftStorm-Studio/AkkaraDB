@@ -233,6 +233,9 @@ namespace akkaradb::grpcapi {
             if (options.certPath.empty() || options.keyPath.empty()) {
                 throw std::runtime_error("AkkaraGRPCServer: both certPath and keyPath are required for TLS");
             }
+            if (options.requireClientCert && options.rootCertPath.empty()) {
+                throw std::invalid_argument("AkkaraGRPCServer: client certificate verification requires a CA");
+            }
 
             ::grpc::SslServerCredentialsOptions sslOptions;
             sslOptions.pem_key_cert_pairs.push_back(
@@ -994,7 +997,7 @@ namespace {
             grpcOptions.certPath = options.tls.certPath;
             grpcOptions.keyPath = options.tls.keyPath;
             grpcOptions.rootCertPath = options.tls.caPath;
-            grpcOptions.requireClientCert = options.tls.verifyPeer && !options.tls.caPath.empty();
+            grpcOptions.requireClientCert = options.tls.verifyPeer;
         }
         return grpcOptions;
     }

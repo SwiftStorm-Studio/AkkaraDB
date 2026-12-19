@@ -156,6 +156,7 @@ namespace akkaradb {
                     std::vector<uint8_t> psk;
                     std::string pskIdentity;
                     bool verifyPeer = true;
+                    net::TlsAuthMode authMode = net::TlsAuthMode::UNSPECIFIED;
                 };
 
                 /** HTTP, TCP, and gRPC listener settings, backend paths, and request limits. */

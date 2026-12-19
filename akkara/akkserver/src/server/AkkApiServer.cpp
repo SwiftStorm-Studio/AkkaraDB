@@ -15,7 +15,9 @@
 
 // akkserver/src/server/AkkApiServer.cpp
 #include "akk/engine/server/AkkApiServer.hpp"
+#include "akk/engine/server/ApiTransport.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <stdexcept>
 #include <utility>
@@ -71,6 +73,14 @@ namespace akkaradb::engine::server {
         }
 
         if (backends.empty()) { throw std::runtime_error("AkkApiServer: this build does not contain any API transport backends"); }
+
+        if (options.transportMode == AkkEngineOptions::ApiTransportMode::TLS) {
+            const auto tls = detail::makeTlsConfig(options.tls);
+            net::validateTlsConfig(tls.config(), true);
+            if (std::ranges::find(backends, AkkEngineOptions::ApiBackend::GRPC) != backends.end() && options.tls.authMode != net::TlsAuthMode::CERTIFICATE) {
+                throw std::invalid_argument("AkkApiServer: gRPC requires certificate authentication");
+            }
+        }
 
         for (const auto backend : backends) {
             if (!akkApiTransportFactoryAvailable(backend) && !loadAkkApiTransportBackend(backend, backendPath(options, backend))) {
