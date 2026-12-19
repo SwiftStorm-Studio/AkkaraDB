@@ -16,7 +16,7 @@ P1 — Socket
   * POSIX: poll() の無期限待機を廃止
   * Windows: select() の無期限待機を廃止
   * EINTRや複数アドレスへの接続試行も考慮
-* [ ]	recv() == 0 をconnection resetではなく正常EOFとして扱う
+* [x]	recv() == 0 をconnection resetではなく正常EOFとして扱う
 * [ ]	Winsock errorから std::errc へのマッピング改善
   * 現在は一部のみ変換済み
 

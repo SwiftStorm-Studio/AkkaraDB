@@ -167,6 +167,7 @@ set(AKKARADB_COMMON_TEST_TARGETS
         akkaradb_sst_memtable_safety_smoke_test|benchmarks/smoke/sst_memtable_safety_smoke_test.cpp
         akkaradb_sst_sequence_order_smoke_test|benchmarks/smoke/sst_sequence_order_smoke_test.cpp
         akkaradb_memtable_snapshot_failure_smoke_test|benchmarks/smoke/memtable_snapshot_failure_smoke_test.cpp
+        akkaradb_socket_eof_smoke_test|benchmarks/smoke/socket_eof_smoke_test.cpp
 )
 
 set(AKKARADB_QUERY_TEST_PLUGIN "" CACHE FILEPATH "Clang plugin module for rewritten query tests")
@@ -227,6 +228,10 @@ foreach (AKKARADB_TARGET_SPEC IN LISTS AKKARADB_COMMON_TEST_TARGETS)
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
 endforeach ()
+
+if (WIN32)
+    target_link_libraries(akkaradb_socket_eof_smoke_test PRIVATE ws2_32)
+endif ()
 
 if (TARGET akkaradb_aot_query_rewritten_smoke_test)
     target_compile_definitions(akkaradb_aot_query_rewritten_smoke_test PRIVATE AKKARADB_EXPECT_AOT_REWRITE)
@@ -397,6 +402,7 @@ set(AKKARADB_SMOKE_TEST_TARGETS
         akkaradb_sst_memtable_safety_smoke_test
         akkaradb_sst_sequence_order_smoke_test
         akkaradb_memtable_snapshot_failure_smoke_test
+        akkaradb_socket_eof_smoke_test
 )
 list(APPEND AKKARADB_SMOKE_TEST_TARGETS ${AKKARADB_API_SMOKE_TEST_TARGETS})
 if (TARGET akkaradb_aot_query_rewritten_smoke_test)

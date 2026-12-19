@@ -295,7 +295,8 @@ namespace akkaradb::platform {
              * @param data Output buffer.
              * @param size Maximum number of bytes to receive.
              * @param outRecv Number of bytes actually received.
-             * @return Empty error_code on success, or a portable error on failure.
+             * @return Empty error_code on success (outRecv == 0 signals normal EOF after the
+             *         peer's orderly shutdown), or a portable error on failure.
              */
     std::error_code Socket::recvSome(void* data, std::size_t size, std::size_t& outRecv) noexcept {
         outRecv = 0;
@@ -317,7 +318,7 @@ namespace akkaradb::platform {
                 return {};
             }
 
-            if (n == 0) { return std::make_error_code(std::errc::connection_reset); }
+            if (n == 0) { return {}; } // peer performed an orderly shutdown: normal EOF
 
             const int err = WSAGetLastError();
             if (err == WSAEINTR) { continue; }

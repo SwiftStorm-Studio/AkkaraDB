@@ -77,6 +77,10 @@ namespace akkaradb::platform {
             /**
              * @brief Receive up to @p size bytes without blocking.
              *
+             * A successful call with outRecv == 0 signals normal EOF: the peer
+             * performed an orderly shutdown. An actual connection reset is still
+             * reported as std::errc::connection_reset.
+             *
              * @param data Output buffer.
              * @param size Maximum number of bytes to receive.
              * @param outRecv Number of bytes received on success.

@@ -325,7 +325,8 @@ std::error_code Socket::sendSome(const void* data, std::size_t size, std::size_t
 * @param data Destination buffer.
 * @param size Maximum number of bytes to receive.
 * @param outRecv Number of bytes actually received.
-* @return Empty error_code on success, would-block or a POSIX error otherwise.
+* @return Empty error_code on success (outRecv == 0 signals normal EOF after the
+*         peer's orderly shutdown), would-block or a POSIX error otherwise.
 */
 std::error_code Socket::recvSome(void* data, std::size_t size, std::size_t& outRecv) noexcept {
     outRecv = 0;
@@ -346,7 +347,7 @@ std::error_code Socket::recvSome(void* data, std::size_t size, std::size_t& outR
             return {};
         }
 
-        if (n == 0) { return std::make_error_code(std::errc::connection_reset); }
+        if (n == 0) { return {}; } // peer performed an orderly shutdown: normal EOF
 
         if (errno == EINTR) { continue; }
 
