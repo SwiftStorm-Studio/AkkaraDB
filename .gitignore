@@ -12,3 +12,5 @@ scripts
 bin
 results
 docs
+.awb
+AGENTS.md
