@@ -22,7 +22,7 @@
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             const auto k = readDirectBuffer(env, key);
             const auto v = readDirectBuffer(env, value);
-            db->engine().put(k, v);
+            jniPut(db, k, v);
             return 0;
         }
     );
@@ -42,12 +42,10 @@
         [&]() {
             auto* db = dbFrom(handle);
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
-            db->engine().putHinted(
-                readDirectBuffer(env, key),
-                readDirectBuffer(env, value),
-                static_cast<uint64_t>(fp64),
-                static_cast<uint64_t>(miniKey)
-            );
+            const auto k = readDirectBuffer(env, key);
+            const auto v = readDirectBuffer(env, value);
+            if (auto* tx = activeTransaction(db)) { tx->put(k, v); }
+            else { db->engine().putHinted(k, v, static_cast<uint64_t>(fp64), static_cast<uint64_t>(miniKey)); }
             return 0;
         }
     );
@@ -60,7 +58,7 @@
             auto* db = dbFrom(handle);
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             const auto k = readDirectBuffer(env, key);
-            auto value = db->engine().get(k);
+            auto value = jniGet(db, k);
             if (!value) { return nullptr; }
             return makeDirectBuffer(env, *value);
         }
@@ -80,7 +78,7 @@
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             const auto k = readDirectBuffer(env, key);
             auto view = std::make_unique<NativeValueView>();
-            if (!db->engine().getIntoArena(k, view->arena, view->value)) { return 0; }
+            if (!jniGetInto(db, k, view->arena, view->value)) { return 0; }
             return toHandle(view.release());
         }
     );
@@ -120,7 +118,9 @@
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             std::vector<std::span<const uint8_t>> keySpans;
             readDirectBufferArray(env, keys, keySpans);
-            const auto results = db->engine().getBatch(keySpans);
+            std::vector<AkkEngine::BatchGetResult> results;
+            if (auto* tx = activeTransaction(db)) { results = tx->getBatch(keySpans); }
+            else { results = db->engine().getBatch(keySpans); }
             const auto& ids = bindings(env);
             jobjectArray out = env->NewObjectArray(static_cast<jsize>(results.size()), ids.batchGetResultClass, nullptr);
             if (out == nullptr || env->ExceptionCheck()) { return nullptr; }
@@ -160,7 +160,8 @@
             for (jsize i = 0; i < keyCount; ++i) {
                 entries.push_back({keySpans[static_cast<size_t>(i)], valueSpans[static_cast<size_t>(i)]});
             }
-            akkaradb::engine::detail::ProtocolBulkWriter::put(db->engine(), entries);
+            if (auto* tx = activeTransaction(db)) { for (const auto& entry : entries) { tx->put(entry.key, entry.value); } }
+            else { akkaradb::engine::detail::ProtocolBulkWriter::put(db->engine(), entries); }
             return 0;
         }
     );
@@ -173,7 +174,7 @@
             auto* db = dbFrom(handle);
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             const auto k = readDirectBuffer(env, key);
-            db->engine().remove(k);
+            jniRemove(db, k);
             return 0;
         }
     );
@@ -192,7 +193,9 @@
         [&]() {
             auto* db = dbFrom(handle);
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
-            db->engine().removeHinted(readDirectBuffer(env, key), static_cast<uint64_t>(fp64), static_cast<uint64_t>(miniKey));
+            const auto k = readDirectBuffer(env, key);
+            if (auto* tx = activeTransaction(db)) { tx->remove(k); }
+            else { db->engine().removeHinted(k, static_cast<uint64_t>(fp64), static_cast<uint64_t>(miniKey)); }
             return 0;
         }
     );
@@ -205,7 +208,7 @@
             auto* db = dbFrom(handle);
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             const auto k = readDirectBuffer(env, key);
-            return db->engine().exists(k) ? JNI_TRUE : JNI_FALSE;
+            return (activeTransaction(db) ? activeTransaction(db)->exists(k) : db->engine().exists(k)) ? JNI_TRUE : JNI_FALSE;
         }
     );
 }
@@ -224,7 +227,7 @@
             if (db == nullptr) { throw std::runtime_error("AkkEngine handle is null"); }
             const auto start = readDirectBuffer(env, startKey);
             const auto end = readDirectBuffer(env, endKey);
-            return static_cast<jlong>(db->engine().count(start, end));
+            return static_cast<jlong>((activeTransaction(db) ? activeTransaction(db)->count(start, end) : db->engine().count(start, end)));
         }
     );
 }

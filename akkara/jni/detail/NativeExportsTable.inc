@@ -91,9 +91,9 @@ JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_native
             const auto pk = readDirectBuffer(env, pkBytes);
             const auto rowValue = readDirectBuffer(env, value);
             const auto pkKey = concatBytes(table->tablePrefix, pk);
-            auto oldValue = table->db->engine().get(pkKey);
+            auto oldValue = jniGet(table->db, pkKey);
             if (oldValue) { updateIndexEntries(*table, pk, *oldValue, true); }
-            table->db->engine().put(pkKey, rowValue);
+            jniPut(table->db, pkKey, rowValue);
             updateIndexEntries(*table, pk, rowValue, false);
             return 0;
         }
@@ -108,9 +108,9 @@ JNIEXPORT void JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_native
             if (table == nullptr) { throw std::runtime_error("JNIPackedTable handle is null"); }
             const auto pk = readDirectBuffer(env, pkBytes);
             const auto pkKey = concatBytes(table->tablePrefix, pk);
-            auto oldValue = table->db->engine().get(pkKey);
+            auto oldValue = jniGet(table->db, pkKey);
             if (oldValue) { updateIndexEntries(*table, pk, *oldValue, true); }
-            table->db->engine().remove(pkKey);
+            jniRemove(table->db, pkKey);
             return 0;
         }
     );
@@ -140,7 +140,7 @@ JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativ
             cursor->indexLookup->db = table->db;
             cursor->indexLookup->tablePrefix = table->tablePrefix;
             cursor->indexLookup->searchPrefixSize = startKey.size();
-            cursor->rows = table->db->engine().scan(cursor->arena, startKey, endKey);
+            cursor->rows = jniScan(table->db, cursor->arena, startKey, endKey);
             cursor->it = cursor->rows.begin();
             return toHandle(cursor.release());
         }
@@ -174,7 +174,7 @@ JNIEXPORT jlong JNICALL Java_dev_swiftstorm_akkaradb_engine_JNIPackedTable_nativ
             cursor->indexLookup->tablePrefix = table->tablePrefix;
             cursor->indexLookup->searchPrefixSize = startKey.size();
             cursor->query = std::make_unique<RuntimeBytecodeQuery>(parseQuery(readDirectBuffer(env, queryBytes), readDirectBuffer(env, schemaBytes)));
-            cursor->rows = table->db->engine().scan(cursor->arena, startKey, endKey);
+            cursor->rows = jniScan(table->db, cursor->arena, startKey, endKey);
             cursor->it = cursor->rows.begin();
             return toHandle(cursor.release());
         }

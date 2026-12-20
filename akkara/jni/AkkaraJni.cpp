@@ -52,6 +52,7 @@ namespace {
     #include "detail/SchemaCodec.inc"
     #include "detail/RowValueCodec.inc"
     #include "detail/QueryBytecodeRuntime.inc"
+    #include "detail/NativeTransactions.inc"
     #include "detail/NativeTableIndex.inc"
     #include "detail/JavaObjects.inc"
     #include "detail/StatsObjects.inc"
@@ -59,6 +60,7 @@ namespace {
 }
 
 extern "C" {
+    #include "detail/NativeExportsTransactions.inc"
     #include "detail/NativeExportsTable.inc"
     #include "detail/NativeExportsEngine.inc"
     #include "detail/NativeExportsScanHistory.inc"

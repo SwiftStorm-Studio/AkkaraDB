@@ -227,7 +227,7 @@ void updateIndexEntries(NativeTable& table, std::span<const uint8_t> pkBytes, st
         encodeIndexFieldFromRow(rowValue, table.schema, index.column, fieldBytes);
         buildIndexSearchPrefix(index.prefix, fieldBytes, key);
         key.insert(key.end(), pkBytes.begin(), pkBytes.end());
-        if (remove) { table.db->engine().remove(key); }
-        else { table.db->engine().put(key, std::span<const uint8_t>{}); }
+        if (remove) { jniRemove(table.db, key); }
+        else { jniPut(table.db, key, std::span<const uint8_t>{}); }
     }
 }

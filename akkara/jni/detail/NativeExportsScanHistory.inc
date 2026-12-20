@@ -24,7 +24,7 @@
             const auto end = readDirectBuffer(env, endKey);
 
             auto cursor = std::make_unique<ScanCursor>();
-            cursor->rows = db->engine().scan(cursor->arena, start, end);
+            cursor->rows = jniScan(db, cursor->arena, start, end);
             cursor->it = cursor->rows.begin();
             return toHandle(cursor.release());
         }
@@ -52,7 +52,7 @@
 
             auto cursor = std::make_unique<ScanCursor>();
             cursor->query = std::make_unique<RuntimeBytecodeQuery>(parseQuery(query, schema));
-            cursor->rows = db->engine().scan(cursor->arena, start, end);
+            cursor->rows = jniScan(db, cursor->arena, start, end);
             cursor->it = cursor->rows.begin();
             return toHandle(cursor.release());
         }
@@ -224,14 +224,13 @@
                 if (cursor->indexLookup != nullptr) {
                     const auto& state = *cursor->indexLookup;
                     const auto key = row.key;
+                    if (key.size() <= state.searchPrefixSize) { ++cursor->it; continue; }
+                    const auto pkKey = concatBytes(state.tablePrefix, key.subspan(state.searchPrefixSize));
                     ++cursor->it;
-                    if (key.size() <= state.searchPrefixSize) { continue; }
-                    const std::span<const uint8_t> pkBytes{key.data() + state.searchPrefixSize, key.size() - state.searchPrefixSize};
-                    const auto pkKey = concatBytes(state.tablePrefix, pkBytes);
-                    auto value = state.db->engine().get(pkKey);
+                    auto value = jniGet(state.db, pkKey);
                     if (!value) { continue; }
                     if (cursor->query != nullptr && !matchesQuery(*cursor->query, *value)) { continue; }
-                    return makeRow(env, pkKey, *value);
+                    return makeOwnedRow(env, pkKey, *value);
                 }
                 const bool matched = cursor->query == nullptr || matchesQuery(*cursor->query, row.value);
                 if (matched) {

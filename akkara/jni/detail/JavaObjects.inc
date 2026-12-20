@@ -17,6 +17,15 @@
     return env->NewObject(ids.rowViewClass, ids.rowViewCtor, keyBuffer, valueBuffer, nullptr);
 }
 
+[[nodiscard]] jobject makeOwnedRow(JNIEnv* env, std::span<const uint8_t> key, std::span<const uint8_t> value) {
+    const auto& ids = bindings(env);
+    jobject keyBuffer = makeDirectBuffer(env, key);
+    if (!keyBuffer || env->ExceptionCheck()) { return nullptr; }
+    jobject valueBuffer = makeDirectBuffer(env, value);
+    if (!valueBuffer || env->ExceptionCheck()) { return nullptr; }
+    return env->NewObject(ids.rowViewClass, ids.rowViewCtor, keyBuffer, valueBuffer, nullptr);
+}
+
 [[nodiscard]] jbyteArray makeByteArray(JNIEnv* env, std::span<const uint8_t> bytes) {
     if (bytes.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
         throw std::runtime_error("AkkaraDB JNI byte array is too large");
