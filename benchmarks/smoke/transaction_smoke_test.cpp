@@ -48,7 +48,7 @@ static AkkEngineOptions persistentOptions(const fs::path& dir, int mode = 0) {
     return options;
 }
 static void conflict(AkkEngine::Transaction& tx) {
-    bool rejected = false; try { tx.end(); } catch (const TransactionConflict&) { rejected = true; }
+    bool rejected = false; try { tx.commit(); } catch (const TransactionConflict&) { rejected = true; }
     require(rejected && !tx.active(), "conflict did not abort transaction");
 }
 static void testSemantics() {
@@ -61,40 +61,40 @@ static void testSemantics() {
     akkaradb::core::BufferArena arena{4096}; std::string keys;
     for (const auto& row : tx.scan(arena)) { keys.append(row.key.begin(), row.key.end()); }
     require(keys == "ab", "scan did not merge staged changes in byte order");
-    tx.end(); require(!tx.active() && text(engine->get(bytes("a"))) == "changed" && engine->count() == 2, "commit results");
+    tx.commit(); require(!tx.active() && text(engine->get(bytes("a"))) == "changed" && engine->count() == 2, "commit results");
     { auto abandoned = engine->begin(); abandoned.put(bytes("a"), bytes("discard")); }
     require(text(engine->get(bytes("a"))) == "changed", "destructor did not cancel");
     auto cancelled = engine->begin(); cancelled.remove(bytes("a")); cancelled.rollback();
     require(engine->exists(bytes("a")), "explicit rollback changed engine");
     auto snapshot = engine->begin({TransactionIsolation::SNAPSHOT_ISOLATION});
     engine->put(bytes("a"), bytes("later"));
-    require(text(snapshot.get(bytes("a"))) == "changed", "snapshot changed after normal write"); snapshot.end();
+    require(text(snapshot.get(bytes("a"))) == "changed", "snapshot changed after normal write"); snapshot.commit();
     auto serial = engine->begin(); require(!serial.exists(bytes("missing")), "missing read");
     engine->put(bytes("missing"), bytes("temporary")); engine->remove(bytes("missing")); conflict(serial);
     auto writer = engine->begin({TransactionIsolation::SNAPSHOT_ISOLATION}); writer.put(bytes("a"), bytes("collision"));
     engine->put(bytes("a"), bytes("winner")); conflict(writer);
     require(text(engine->get(bytes("a"))) == "winner", "conflicting write escaped");
-    auto independent = engine->begin(); (void)independent.get(bytes("a")); engine->put(bytes("z"), bytes("unrelated")); independent.end();
+    auto independent = engine->begin(); (void)independent.get(bytes("a")); engine->put(bytes("z"), bytes("unrelated")); independent.commit();
     for (auto isolation : {TransactionIsolation::SERIALIZABLE, TransactionIsolation::SNAPSHOT_ISOLATION}) {
         engine->put(bytes("doctor:a"), bytes("on")); engine->put(bytes("doctor:b"), bytes("on"));
         auto first = engine->begin({isolation}); auto second = engine->begin({isolation});
         for (auto* current : {&first, &second}) { require(text(current->get(bytes("doctor:a"))) == "on" && text(current->get(bytes("doctor:b"))) == "on", "write-skew setup"); }
-        first.put(bytes("doctor:a"), bytes("off")); second.put(bytes("doctor:b"), bytes("off")); first.end();
+        first.put(bytes("doctor:a"), bytes("off")); second.put(bytes("doctor:b"), bytes("off")); first.commit();
         if (isolation == TransactionIsolation::SERIALIZABLE) { conflict(second); }
-        else { second.end(); require(text(engine->get(bytes("doctor:b"))) == "off", "snapshot isolation rejected disjoint writes"); }
+        else { second.commit(); require(text(engine->get(bytes("doctor:b"))) == "off", "snapshot isolation rejected disjoint writes"); }
     }
     auto range = engine->begin(); const auto before = range.count(bytes("range:"), bytes("range;"));
     engine->put(bytes("range:new"), bytes("phantom"));
     require(range.count(bytes("range:"), bytes("range;")) == before, "range snapshot gained phantom"); conflict(range);
     auto bounded = engine->begin(); (void)bounded.count(bytes("range:"), bytes("range;"));
-    engine->put(bytes("range;"), bytes("exclusive end")); bounded.end();
+    engine->put(bytes("range;"), bytes("exclusive end")); bounded.commit();
     auto moved = engine->begin(); moved.put(bytes("thread"), bytes("handoff"));
-    auto worker = std::async(std::launch::async, [tx = std::move(moved)]() mutable { require(text(tx.get(bytes("thread"))) == "handoff", "thread handoff"); tx.end(); });
+    auto worker = std::async(std::launch::async, [tx = std::move(moved)]() mutable { require(text(tx.get(bytes("thread"))) == "handoff", "thread handoff"); tx.commit(); });
     worker.get(); engine->close();
 }
 static void testAtomicReaders() {
     auto engine = AkkEngine::open(memoryOptions());
-    { auto tx = engine->begin(); tx.put(bytes("left"), bytes("0")); tx.put(bytes("right"), bytes("0")); tx.end(); }
+    { auto tx = engine->begin(); tx.put(bytes("left"), bytes("0")); tx.put(bytes("right"), bytes("0")); tx.commit(); }
     const std::string left = "left", right = "right";
     const std::array<std::span<const uint8_t>, 2> keys{bytes(left), bytes(right)};
     std::atomic<bool> torn = false;
@@ -113,7 +113,7 @@ static void testAtomicReaders() {
         });
     }
     while (reads.load(std::memory_order_relaxed) == 0) { std::this_thread::yield(); }
-    for (int i = 1; i <= 100; ++i) { auto tx = engine->begin(); const auto value = std::to_string(i); tx.put(bytes("left"), bytes(value)); tx.put(bytes("right"), bytes(value)); tx.end(); }
+    for (int i = 1; i <= 100; ++i) { auto tx = engine->begin(); const auto value = std::to_string(i); tx.put(bytes("left"), bytes(value)); tx.put(bytes("right"), bytes(value)); tx.commit(); }
     for (auto& reader : readers) { reader.request_stop(); }
     for (auto& reader : readers) { reader.join(); }
     require(!torn.load(), "getBatchInto observed a partial transaction");
@@ -124,7 +124,7 @@ static void testCloseWaitsForCommit() {
         auto engine = AkkEngine::open(memoryOptions()); auto tx = engine->begin();
         tx.put(bytes("close"), bytes("committed"));
         auto closing = std::async(std::launch::async, [&] { engine->close(); });
-        tx.end(); closing.get(); require(!tx.active(), "concurrent close did not wait for commit publication");
+        tx.commit(); closing.get(); require(!tx.active(), "concurrent close did not wait for commit publication");
     }
 }
 static void testLimits() {
@@ -134,7 +134,7 @@ static void testLimits() {
     require(rejected, "open limit ignored");
     rejected = false; try { tx.put(bytes("large"), bytes(std::string(2048, 'x'))); } catch (const std::length_error&) { rejected = true; }
     require(rejected && !tx.exists(bytes("large")), "oversized staging was not atomic"); tx.rollback();
-    auto next = engine->begin(); next.end(); engine->close();
+    auto next = engine->begin(); next.commit(); engine->close();
 }
 static void setWalFailure(const char* value) {
 #ifdef _WIN32
@@ -148,7 +148,7 @@ static void testStorageFailure(const fs::path& dir) {
     auto options = persistentOptions(dir); options.wal.execution = wal::WalExecutionMode::INLINE;
     setWalFailure("1"); auto engine = AkkEngine::open(options); setWalFailure("");
     auto tx = engine->begin(); tx.put(bytes("a"), bytes("committed-a-value")); tx.put(bytes("b"), bytes("committed-b-value"));
-    bool unknown = false; try { tx.end(); } catch (const TransactionOutcomeUnknown&) { unknown = true; }
+    bool unknown = false; try { tx.commit(); } catch (const TransactionOutcomeUnknown&) { unknown = true; }
     require(unknown && !tx.active(), "storage failure did not terminate with unknown outcome");
     bool blocked = false; try { (void)engine->get(bytes("a")); } catch (const std::runtime_error&) { blocked = true; }
     require(blocked, "failed engine exposed a partial commit");
@@ -171,10 +171,10 @@ static void testPersistentSemantics(const fs::path& dir) {
                 "batch did not retain externalized values across flush");
     }
     auto worker = std::async(std::launch::async, [tx = std::move(snapshot)]() mutable {
-        require(text(tx.get(bytes("a"))) == "old-a-value", "Blob snapshot did not survive thread handoff and flush"); tx.end();
+        require(text(tx.get(bytes("a"))) == "old-a-value", "Blob snapshot did not survive thread handoff and flush"); tx.commit();
     }); worker.get();
     auto tx = engine->begin(); tx.put(bytes("a"), bytes("discarded-staging"));
-    tx.put(bytes("a"), bytes("committed-a-value")); tx.put(bytes("b"), bytes("committed-b-value")); tx.end();
+    tx.put(bytes("a"), bytes("committed-a-value")); tx.put(bytes("b"), bytes("committed-b-value")); tx.commit();
     uint64_t aSeq = 0, bSeq = 0; size_t aCount = 0;
     for (const auto& entry : engine->history(bytes("a"))) { aSeq = std::max(aSeq, entry.seq); ++aCount; }
     for (const auto& entry : engine->history(bytes("b"))) { bSeq = std::max(bSeq, entry.seq); }
@@ -184,7 +184,7 @@ static void testPersistentSemantics(const fs::path& dir) {
     // Exhaust the journal byte budget so a checkpoint runs while commit holds
     // Blob preparation admission; flush callbacks must never wait on that lock.
     for (int i = 0; i < 30; ++i) {
-        auto batch = engine->begin(); batch.put(bytes("a"), bytes("journal-a-value")); batch.put(bytes("b"), bytes("journal-b-value")); batch.end();
+        auto batch = engine->begin(); batch.put(bytes("a"), bytes("journal-a-value")); batch.put(bytes("b"), bytes("journal-b-value")); batch.commit();
     }
     engine->close(); engine = AkkEngine::open(persistentOptions(dir));
     require(text(engine->get(bytes("a"))) == "journal-a-value" && text(engine->get(bytes("b"))) == "journal-b-value", "journal checkpoint lost data"); engine->close();
@@ -200,7 +200,7 @@ static void crashChild(const fs::path& dir, const std::string& point, int mode) 
 #else
     setenv("AKKARADB_TEST_CRASH_POINT", point.c_str(), 1);
 #endif
-    auto tx = engine->begin(); tx.put(bytes("a"), bytes("new-a-value")); tx.put(bytes("b"), bytes("new-b-value")); tx.remove(bytes("gone")); tx.end();
+    auto tx = engine->begin(); tx.put(bytes("a"), bytes("new-a-value")); tx.put(bytes("b"), bytes("new-b-value")); tx.remove(bytes("gone")); tx.commit();
     std::quick_exit(87);
 }
 static void testRecovery(const fs::path& executable, const fs::path& root) {
@@ -223,7 +223,7 @@ static void testRecovery(const fs::path& executable, const fs::path& root) {
                     size_t count = 0; for (const auto& entry : engine->history(bytes("a"))) { (void)entry; ++count; }
                     require(count == (committed ? 2u : 1u), "history lost or duplicated a revision during recovery");
                 }
-                auto tx = engine->begin(); tx.put(bytes("after"), bytes("different-blob-contents")); tx.end();
+                auto tx = engine->begin(); tx.put(bytes("after"), bytes("different-blob-contents")); tx.commit();
                 require(text(engine->get(bytes("after"))) == "different-blob-contents", "aborted Blob id was reused"); engine->close();
             }
         }

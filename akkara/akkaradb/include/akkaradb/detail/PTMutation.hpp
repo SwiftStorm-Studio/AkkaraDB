@@ -15,6 +15,8 @@
  * A replacement reuses the RowId and maintains the indexes and rules configured on this handle.
  */
 void put(const Entity& entity) {
+    detail::TableTransactionContext::MutationScope mutation{engine_};
+    trackTableMutation();
     if (distributedIndexed_) { mutateDistributedRow(entity.*PrimaryKeyPtr, &entity); return; }
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     const bool grouped = canGroupRowInsert();
@@ -36,7 +38,7 @@ void put(const Entity& entity) {
 
     if (!indexes_.empty() || !prefixIndexes_.empty() || !updateFieldHooks_.empty()) {
         std::span<const uint8_t> oldBytes;
-        if (engine_->getIntoArena(pkKeyBuffer_, *tempArena_, oldBytes)) {
+        if (readTableBytes(pkKeyBuffer_, *tempArena_, oldBytes)) {
             oldEntity = binpack::BinPack::decode<Entity>(oldBytes);
             attachRefBindings(*oldEntity);
             sealImmutableFields(*oldEntity);
@@ -74,7 +76,7 @@ void put(const Entity& entity) {
             if (!change.newKey.empty()) { tx.put(change.newKey, {}); }
         }
         tx.put(pkKeyCopy, valueBuffer_);
-        tx.end();
+        tx.commit();
         sealImmutableFields(workingEntity);
         return;
     }
@@ -115,7 +117,7 @@ void put(const Entity& entity) {
     resetTempBuffers();
     makePkKey(pk, pkKeyBuffer_);
     std::span<const uint8_t> bytes;
-    if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, bytes)) { return false; }
+    if (!readTableBytes(pkKeyBuffer_, *tempArena_, bytes)) { return false; }
     const bool decoded = binpack::BinPack::decodeInto<Entity>(bytes, out);
     if (decoded) {
         attachRefBindings(out);
@@ -129,7 +131,7 @@ void put(const Entity& entity) {
     resetTempBuffers();
     makePkToRowIdKey(pk, pkKeyBuffer_);
     std::span<const uint8_t> bytes;
-    if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, bytes)) { return std::nullopt; }
+    if (!readTableBytes(pkKeyBuffer_, *tempArena_, bytes)) { return std::nullopt; }
     return decodeRowId(bytes);
 }
 
@@ -138,7 +140,7 @@ void put(const Entity& entity) {
     resetTempBuffers();
     makeRowIdToPkKey(rowId, pkKeyBuffer_);
     std::span<const uint8_t> bytes;
-    if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, bytes)) { return std::nullopt; }
+    if (!readTableBytes(pkKeyBuffer_, *tempArena_, bytes)) { return std::nullopt; }
     return decodePrimaryKeyBytes(bytes);
 }
 
@@ -158,6 +160,8 @@ void put(const Entity& entity) {
 
 /** Remove a row by primary key and apply the configured index and foreign-key actions. */
 void remove(const PK& pk) {
+    detail::TableTransactionContext::MutationScope mutation{engine_};
+    trackTableMutation();
     if (distributedIndexed_) { mutateDistributedRow(pk, nullptr); return; }
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     const bool grouped = canGroupIndexDelete();
@@ -176,7 +180,7 @@ void remove(const PK& pk) {
     std::optional<Entity> oldEntity;
     if (!indexes_.empty() || !prefixIndexes_.empty() || !cascadeDeletes_.empty() || !restrictDeletes_.empty() || !setNullDeletes_.empty()) {
         std::span<const uint8_t> oldBytes;
-        if (engine_->getIntoArena(pkKeyCopy, *tempArena_, oldBytes)) { oldEntity = binpack::BinPack::decode<Entity>(oldBytes); }
+        if (readTableBytes(pkKeyCopy, *tempArena_, oldBytes)) { oldEntity = binpack::BinPack::decode<Entity>(oldBytes); }
     }
 
     if (oldEntity) { runRestrictDeletes(*oldEntity); }
@@ -195,7 +199,7 @@ void remove(const PK& pk) {
             makeRowIdToPkKey(*stableRowId, pkKeyBuffer_);
             tx.remove(pkKeyBuffer_);
         }
-        tx.end();
+        tx.commit();
         return;
     }
     if (oldEntity && !indexes_.empty()) { removeIndexEntries(*oldEntity, pkKeyCopy); }
@@ -208,6 +212,7 @@ void remove(const PK& pk) {
 [[nodiscard]] bool exists(const PK& pk) const {
     resetTempBuffers();
     makePkKey(pk, pkKeyBuffer_);
+    if (auto* tx = tableTransaction()) { return tx->exists(pkKeyBuffer_); }
     return engine_->exists(pkKeyBuffer_);
 }
 
@@ -216,6 +221,7 @@ void remove(const PK& pk) {
  * Synchronize externally if competing writers can modify the same row between the read and put.
  */
 void upsert(const PK& pk, std::function<void(Entity &)> update) {
+    detail::TableTransactionContext::MutationScope mutation{engine_};
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     Entity entity = get(pk).value_or(Entity{});
     entity.*PrimaryKeyPtr = pk;
@@ -228,6 +234,8 @@ void upsert(const PK& pk, std::function<void(Entity &)> update) {
  * The move preserves the existing RowId. Passing the same key uses ordinary put semantics.
  */
 void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
+    detail::TableTransactionContext::MutationScope mutation{engine_};
+    trackTableMutation();
     const query::detail::QueryReadContext::Scope liveRefs{query::detail::QueryReadContext::Scope::Suspend{}};
     const PK& newPk = entity.*PrimaryKeyPtr;
     if (oldPk == newPk) {
@@ -292,7 +300,7 @@ void updatePrimaryKey(const PK& oldPk, const Entity& entity) {
         tx.put(pkKeyBuffer_, valueBuffer_);
         makeRowIdToPkKey(*stableRowId, pkKeyBuffer_);
         tx.put(pkKeyBuffer_, std::span<const uint8_t>{scanStartBuffer_}.subspan(pkPrefix_.size()));
-        tx.end();
+        tx.commit();
         sealImmutableFields(workingEntity);
         return;
     }

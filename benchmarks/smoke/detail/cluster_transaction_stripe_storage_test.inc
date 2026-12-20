@@ -34,7 +34,7 @@ void testTransactionStorageLimits(bool partitioned, bool secure, bool blobs) {
     tx.put(boundaryKey, boundaryValue);
     tx.put(fullKey, {});
     tx.put(bytesOf("after-rejection"), bytesOf("committed"));
-    tx.end();
+    tx.commit();
     AKK_CLUSTER_CHECK(fixture.engines[0]->transactionOutcome(id).status == ClusterTransactionStatus::COMMITTED);
     fixture.close(); fixture.open();
     auto proof = fixture.begin();

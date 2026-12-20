@@ -41,7 +41,7 @@ class ScanRange {
         ScanRange(const PackedTable* table, std::span<const uint8_t> startKey, std::span<const uint8_t> endKey)
             : table_{table},
               scanArena_{std::make_unique<core::BufferArena>()},
-              rows_{table_->engine_->scan(*scanArena_, startKey, endKey)},
+              rows_{table_->scanTable(*scanArena_, startKey, endKey)},
               it_{rows_.begin()} { advance(); }
 
         void advance() {

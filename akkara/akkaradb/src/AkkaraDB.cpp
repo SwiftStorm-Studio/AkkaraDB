@@ -15,6 +15,11 @@
 #include <utility>
 
 namespace akkaradb {
+    detail::TableTransactionContext*& detail::TableTransactionContext::current() noexcept {
+        static thread_local TableTransactionContext* context = nullptr;
+        return context;
+    }
+
     namespace {
         [[nodiscard]] engine::sst::SSTWriter::Codec toSstCodec(engine::Codec codec) noexcept {
             switch (codec) {

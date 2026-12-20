@@ -145,7 +145,7 @@ namespace akkaradb::engine::server::tcp {
                     case ApiOp::TX_COMMIT: case ApiOp::TX_ROLLBACK: case ApiOp::TX_ACTIVE: {
                         if (!frame.key.empty()) { return invalid(); }
                         auto session = ApiEngineAccess::transactions(engine_).acquire(frame.value);
-                        if (op == ApiOp::TX_COMMIT) { session->end(); }
+                        if (op == ApiOp::TX_COMMIT) { session->commit(); }
                         if (op == ApiOp::TX_ROLLBACK) { session->rollback(); }
                         if (op == ApiOp::TX_ACTIVE) {
                             encodeBoolPayload(true, outputBuffer);

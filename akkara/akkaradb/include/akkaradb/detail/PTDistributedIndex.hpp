@@ -33,6 +33,7 @@ static constexpr std::array<uint8_t, 1> distributedIndexVersion{1};
 }
 
 void initializeDistributedIndex() {
+    detail::TableTransactionContext::requireNoTransaction();
     const auto marker = distributedIndexMarker();
     if (distributedIndexReady(engine_->get(marker))) { return; }
     auto tx = engine_->begin({engine::TransactionIsolation::SERIALIZABLE});
@@ -45,10 +46,11 @@ void initializeDistributedIndex() {
     }
     rows = {};
     tx.put(marker, distributedIndexVersion);
-    tx.end();
+    tx.commit();
 }
 
 void importDistributedIndex(const PackedTable& source) {
+    detail::TableTransactionContext::requireNoTransaction();
     auto tx = engine_->begin({engine::TransactionIsolation::SERIALIZABLE});
     const auto marker = distributedIndexMarker();
     core::BufferArena targetArena, sourceArena;
@@ -70,7 +72,7 @@ void importDistributedIndex(const PackedTable& source) {
     }
     rows = {};
     tx.put(marker, distributedIndexVersion);
-    tx.end();
+    tx.commit();
 }
 
 [[nodiscard]] std::span<const uint8_t> indexPrimarySuffix(std::span<const uint8_t> key, size_t prefixSize) const {
@@ -98,9 +100,10 @@ void requireDistributedMutationSchema() const {
 void mutateDistributedRow(const PK& pk, const Entity* replacement, const PK* movedFrom = nullptr) {
     requireDistributedMutationSchema();
     resetTempBuffers();
+    if (auto* tx = tableTransaction()) { (void)stageDistributedRow(*tx, pk, replacement, movedFrom); return; }
     auto tx = engine_->begin({engine::TransactionIsolation::SERIALIZABLE});
     if (!stageDistributedRow(tx, pk, replacement, movedFrom)) { return; }
-    tx.end();
+    tx.commit();
 }
 
 bool stageDistributedRow(engine::AkkEngine::Transaction& tx, const PK& pk, const Entity* replacement, const PK* movedFrom) {

@@ -45,9 +45,9 @@ class Index {
                     : table_{table},
                       searchPrefixSize_{searchPrefixSize},
                       scanArena_{std::make_unique<core::BufferArena>()},
-                      read_{table_->distributedIndexed_ ? table_->requireDistributedIndexRead() : nullptr},
+                      read_{table_->distributedIndexed_ && !table_->tableTransaction() ? table_->requireDistributedIndexRead() : nullptr},
                       rows_{read_ ? read_->scan(*scanArena_, startKey, endKey) :
-                          table_->engine_->scan(*scanArena_, startKey, endKey)},
+                          table_->scanTable(*scanArena_, startKey, endKey)},
                       it_{rows_.begin()} { advance(); }
 
                 void advance() {

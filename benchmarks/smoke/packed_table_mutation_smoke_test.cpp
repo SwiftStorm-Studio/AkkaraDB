@@ -446,11 +446,68 @@ namespace {
         AKK_TEST_CHECK(nodes.get(1)->code == 20);
         AKK_TEST_CHECK(nodes.get(2)->parent == 20);
     }
+    void testTableTransaction() {
+        auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
+        auto parents = db->table<&Parent::id>("transaction_parents");
+        auto children = db->table<&Child::id>("transaction_children");
+        (void)parents.index<&Parent::code>();
+        parents.put({1, 10});
+        const auto rowId = parents.rowIdOf(1);
+        {
+            auto tx = db->begin();
+            parents.put({1, 20});
+            parents.put({2, 30});
+            children.put({1, 20, 42, "child"});
+            AKK_TEST_CHECK(parents.get(1)->code == 20);
+            AKK_TEST_CHECK(parents.findBy<&Parent::code>(20).has_value());
+            AKK_TEST_CHECK(parents.count() == 2);
+            AKK_TEST_CHECK(parents.rowIdOf(1) == rowId);
+        }
+        AKK_TEST_CHECK(parents.get(1)->code == 10);
+        AKK_TEST_CHECK(!parents.exists(2) && !children.exists(1));
+        AKK_TEST_CHECK(!parents.findBy<&Parent::code>(20));
+        {
+            auto tx = db->begin();
+            parents.updatePrimaryKey(1, {3, 40});
+            children.put({1, 40, 42, "child"});
+            tx.commit();
+        }
+        AKK_TEST_CHECK(!parents.exists(1) && parents.get(3)->code == 40);
+        AKK_TEST_CHECK(parents.rowIdOf(3) == rowId && children.exists(1));
+        {
+            auto tx = db->begin();
+            parents.remove(3);
+            AKK_TEST_CHECK(!parents.exists(3));
+            tx.rollback();
+        }
+        AKK_TEST_CHECK(parents.exists(3));
+        {
+            auto tx = db->begin();
+            bool nestedRejected = false;
+            try { auto nested = db->begin(); }
+            catch (const std::logic_error&) { nestedRejected = true; }
+            AKK_TEST_CHECK(nestedRejected);
+            parents.put({4, 50});
+            bool mutationRejected = false;
+            try { parents.updatePrimaryKey(999, {5, 60}); }
+            catch (const std::runtime_error&) { mutationRejected = true; }
+            AKK_TEST_CHECK(mutationRejected);
+            bool commitRejected = false;
+            try { tx.commit(); }
+            catch (const std::logic_error&) { commitRejected = true; }
+            AKK_TEST_CHECK(commitRejected);
+        }
+        AKK_TEST_CHECK(!parents.exists(4));
+        parents.put({4, 50});
+        AKK_TEST_CHECK(parents.rowIdOf(4) != rowId);
+    }
+
 }
 
 int main(int argc, char** argv) {
     akkaradb::test::installMsvcTestErrorHandlers();
     if (argc == 4 && std::string_view{argv[1]} == "--crash-insert") { crashDuringInsert(argv[2], argv[3]); }
+    testTableTransaction();
     testParallelInserts();
     testAtomicInsertRecovery(fs::absolute(argv[0]));
     testAtomicInsertWithBlob();

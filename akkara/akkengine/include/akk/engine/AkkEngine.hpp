@@ -396,7 +396,7 @@ namespace akkaradb::engine {
                         std::span<const uint8_t> startKey = {}, std::span<const uint8_t> endKey = {});
                     [[nodiscard]] size_t count(std::span<const uint8_t> startKey = {}, std::span<const uint8_t> endKey = {});
                     // Conflicts abort the transaction. Storage errors can have an unknown outcome.
-                    void end();
+                    void commit();
                     void rollback() noexcept;
                     [[nodiscard]] bool active() const noexcept;
                     [[nodiscard]] std::optional<cluster::ClusterTransactionId> clusterId() const noexcept;

@@ -38,9 +38,9 @@ template <auto FieldPtr>
     if (!detail::incrementLexicographicBytes(scanEndBuffer_.data(), scanEndBuffer_.size())) { scanEndBuffer_.clear(); }
 
     core::BufferArena scanArena;
-    auto read = distributedIndexed_ ? requireDistributedIndexRead() : nullptr;
+    auto read = distributedIndexed_ && !tableTransaction() ? requireDistributedIndexRead() : nullptr;
     auto rows = read ? read->scan(scanArena, scanStartBuffer_, scanEndBuffer_) :
-        engine_->scan(scanArena, scanStartBuffer_, scanEndBuffer_);
+        scanTable(scanArena, scanStartBuffer_, scanEndBuffer_);
     for (auto it = rows.begin(); !(it == rows.end()); ++it) {
         const auto& raw = *it;
         const auto key = raw.key;
@@ -57,5 +57,5 @@ template <auto FieldPtr>
 [[nodiscard]] size_t count() const {
     resetTempBuffers();
     makePrefixStartEnd(pkPrefix_, scanStartBuffer_, scanEndBuffer_);
-    return engine_->count(scanStartBuffer_, scanEndBuffer_);
+    return countTable(scanStartBuffer_, scanEndBuffer_);
 }

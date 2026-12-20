@@ -743,19 +743,19 @@ namespace {
         const TransactionOptions transactionOptions{config.isolation};
         benchmark("tx.empty", [&](size_t) {
             auto tx = engine->begin(transactionOptions);
-            tx.end();
+            tx.commit();
             return uint64_t{1};
         });
         benchmark("tx.get", [&](size_t i) {
             auto tx = engine->begin(transactionOptions);
             auto value = tx.get(keyAt(i));
-            tx.end();
+            tx.commit();
             return value;
         });
         benchmark("tx.scan", [&](size_t i) {
             auto tx = engine->begin(transactionOptions);
             const auto result = scanAt(tx, i);
-            tx.end();
+            tx.commit();
             return result;
         });
         const auto update = makeValue(config.valueBytes, static_cast<uint64_t>(depth));
@@ -774,7 +774,7 @@ namespace {
         benchmark("tx.put", [&](size_t i) {
             auto tx = engine->begin(transactionOptions);
             tx.put(keyAt(i), lastValue);
-            tx.end();
+            tx.commit();
             return uint64_t{1};
         });
         verifyWritten(lastValue);
@@ -782,7 +782,7 @@ namespace {
             auto tx = engine->begin(transactionOptions);
             auto value = tx.get(keyAt(i));
             tx.put(keyAt(i), update);
-            tx.end();
+            tx.commit();
             return value;
         });
         // Verify the writes covered by each pass, including N < key count, outside all timing intervals.

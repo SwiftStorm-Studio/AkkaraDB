@@ -345,7 +345,7 @@ size_t AkkEngine::Transaction::count(std::span<const uint8_t> start, std::span<c
     return count;
 }
 
-void AkkEngine::Transaction::end() {
+void AkkEngine::Transaction::commit() {
     if (!impl_) { throw std::logic_error("AkkEngine: moved transaction"); }
     auto& state = *impl_; state.check();
     if (state.distributedId) {

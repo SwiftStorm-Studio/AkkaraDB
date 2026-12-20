@@ -95,7 +95,7 @@ void testRaftTransactionApplyPolicy(bool secure) {
         auto tx = fixture.begin();
         AKK_CLUSTER_CHECK(waitUntil([&] { return fixture.engines[2]->stats().cluster.peerPolicyMismatchRejectsTotal > 0; }));
         const std::vector<uint8_t> value(4096, 0x62);
-        tx.put(bytesOf("policy"), value); tx.end();
+        tx.put(bytesOf("policy"), value); tx.commit();
         AKK_CLUSTER_CHECK(fixture.engines[2]->stats().cluster.lastLogIndex == 0);
         AKK_CLUSTER_CHECK(engineGet(*fixture.engines[0], "policy") == std::optional{value});
         AKK_CLUSTER_CHECK(waitUntil([&] { return engineGet(*fixture.engines[1], "policy") == std::optional{value}; }));

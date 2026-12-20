@@ -1602,6 +1602,7 @@ class BasicQueryView {
             using Stored = std::variant<Entity, std::vector<uint8_t>>;
 
             static void visit(const BasicQueryView& input, auto&& yield) {
+                detail::TableTransactionContext::requireNoTransaction();
                 for (auto it = input.begin(); it != input.end(); ++it) {
                     const query::detail::QueryReadContext::Scope refs{it.state_->refReads};
                     if (!yield(*it.state_->row)) { break; }
@@ -2027,10 +2028,11 @@ template <auto FieldPtr, auto ElementMember = nullptr>
 }
 
 /** Create an unfiltered, lazy view of this table. */
-[[nodiscard]] QueryView query() const { return QueryView{this}; }
+[[nodiscard]] QueryView query() const { detail::TableTransactionContext::requireNoTransaction(); return QueryView{this}; }
 
 /** Create a lazy view with an initial native C++ predicate. */
 template <typename Predicate>
 [[nodiscard]] auto query(Predicate&& predicate) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return BasicQueryView<std::tuple<>>{this}.where(std::forward<Predicate>(predicate));
 }

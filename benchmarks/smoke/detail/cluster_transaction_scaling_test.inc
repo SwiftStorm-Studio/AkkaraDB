@@ -97,7 +97,7 @@ void testClusterTransactionPrepareScaling() {
     const std::string largeKey(16 * 1024, 'k');
     tx.put(bytesOf(largeKey), large);
     factory.hooks->seal->enable(0);
-    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.end(); });
+    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.commit(); });
     const bool paused = factory.hooks->seal->await(std::chrono::seconds{90});
     std::optional<ClusterSnapshot> snapshot;
     std::exception_ptr failure;
@@ -166,7 +166,7 @@ void testClusterTransactionRecoveryFairness() {
             }
         }
         bool unknown = false;
-        try { tx.end(); } catch (const TransactionOutcomeUnknown&) { unknown = true; }
+        try { tx.commit(); } catch (const TransactionOutcomeUnknown&) { unknown = true; }
         AKK_CLUSTER_CHECK(unknown && !fixture.engines[0]->transactionOutcome(ids.back()).finished);
     }
     factory.hooks->healthy = *std::ranges::max_element(ids);
@@ -208,7 +208,7 @@ void testClusterTransactionPreparedSnapshot() {
     const std::vector<uint8_t> large(2 * 1024 * 1024 + 17, 0x63);
     tx.put(bytesOf("snapshot-prepared"), large);
     factory.hooks->seal->enable(0);
-    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.end(); });
+    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.commit(); });
     const bool paused = factory.hooks->seal->await(std::chrono::seconds{30});
     std::exception_ptr failure;
     try {

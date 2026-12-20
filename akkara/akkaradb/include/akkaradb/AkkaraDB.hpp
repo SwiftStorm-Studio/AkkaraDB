@@ -265,6 +265,11 @@ namespace akkaradb {
                 return out;
             }
 
+            /** Begin a thread-affine transaction for table operations on this database. */
+            [[nodiscard]] TableTransaction begin(engine::TransactionOptions options = {}) {
+                return TableTransaction{engine(), options};
+            }
+
             /** Create a schema builder bound to this database. */
             [[nodiscard]] Schema schema();
 

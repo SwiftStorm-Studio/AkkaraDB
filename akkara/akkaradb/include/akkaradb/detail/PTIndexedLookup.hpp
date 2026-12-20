@@ -42,7 +42,7 @@ template <auto FieldPtr, typename Value>
     if (!detail::incrementLexicographicBytes(endKey.data(), endKey.size())) { endKey.clear(); }
 
     core::BufferArena scanArena;
-    auto rows = engine_->scan(scanArena, startKey, endKey);
+    auto rows = scanTable(scanArena, startKey, endKey);
     return !(rows.begin() == rows.end());
 }
 
@@ -59,7 +59,7 @@ void collectPrimaryKeysByIndexedFieldValue(const Value& value, std::vector<PK>& 
     if (!detail::incrementLexicographicBytes(endKey.data(), endKey.size())) { endKey.clear(); }
 
     core::BufferArena scanArena;
-    auto rows = engine_->scan(scanArena, startKey, endKey);
+    auto rows = scanTable(scanArena, startKey, endKey);
     for (auto it = rows.begin(); !(it == rows.end()); ++it) {
         const auto& raw = *it;
         const auto key = raw.key;

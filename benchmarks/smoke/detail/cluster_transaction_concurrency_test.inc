@@ -55,7 +55,7 @@ void testClusterTransactionReservations() {
         disjoint.put(bytesOf("unrelated"), bytesOf("parallel")); disjoint.end();
         AKK_CLUSTER_CHECK(textOf(*engine->get(bytesOf("unrelated"))) == "parallel");
         engine->remove(bytesOf("unrelated"));
-        tx.put(bytesOf("reserved"), bytesOf("committed")); tx.end();
+        tx.put(bytesOf("reserved"), bytesOf("committed")); tx.commit();
         AKK_CLUSTER_CHECK(textOf(*engine->get(bytesOf("reserved"))) == "committed");
         engine->put(bytesOf("missing"), bytesOf("released")); engine->remove(bytesOf("missing"));
     }
@@ -82,7 +82,7 @@ void testClusterTransactionReservations() {
     AKK_CLUSTER_CHECK(textOf(*tx.get(bytesOf("reserved"))) == "committed");
     AKK_CLUSTER_CHECK(rejected("reserved"));
     engine->put(bytesOf("unrelated"), bytesOf("after-reopen"));
-    tx.end();
+    tx.commit();
     engine->close();
 }
 
@@ -117,9 +117,9 @@ void testClusterTransactionConcurrency(bool secure) {
     catch (const ClusterRoutingError& error) { ordinaryBlocked = error.code == ClusterRoutingCode::TRANSACTION_CONFLICT; }
     AKK_CLUSTER_CHECK(ordinaryBlocked && textOf(*first.get(bytesOf(keys[0]))) == "after-begin");
     first.put(bytesOf(keys[0]), bytesOf("first")); second.put(bytesOf(keys[1]), bytesOf("second"));
-    auto commitFirst = std::async(std::launch::async, [tx = std::move(first)]() mutable { tx.end(); });
-    auto commitSecond = std::async(std::launch::async, [tx = std::move(second)]() mutable { tx.end(); });
-    auto commitSame = std::async(std::launch::async, [tx = std::move(same)]() mutable { tx.end(); });
+    auto commitFirst = std::async(std::launch::async, [tx = std::move(first)]() mutable { tx.commit(); });
+    auto commitSecond = std::async(std::launch::async, [tx = std::move(second)]() mutable { tx.commit(); });
+    auto commitSame = std::async(std::launch::async, [tx = std::move(same)]() mutable { tx.commit(); });
     commitFirst.get(); commitSecond.get(); commitSame.get();
     AKK_CLUSTER_CHECK(textOf(*engine.get(bytesOf(samePartition))) == "same-partition");
     engine.remove(bytesOf(samePartition));
@@ -149,7 +149,7 @@ void testClusterTransactionConcurrency(bool secure) {
         bool rejected = false;
         try { left.put(bytesOf(keys[1]), bytesOf("skew")); } catch (const TransactionConflict&) { rejected = true; }
         AKK_CLUSTER_CHECK(rejected && !left.active());
-        right.put(bytesOf(keys[0]), bytesOf("serial")); right.end();
+        right.put(bytesOf(keys[0]), bytesOf("serial")); right.commit();
         AKK_CLUSTER_CHECK(textOf(*engine.get(bytesOf(keys[0]))) == "serial" && textOf(*engine.get(bytesOf(keys[1]))) == "released");
     }
     {
@@ -280,7 +280,7 @@ void testClusterTransactionConcurrentCapacity() {
     size_t caller = fixture.engines[0]->stats().cluster.leaderNodeId == 1 ? 1 : 0;
     auto prepared = fixture.engines[caller]->begin(); prepared.put(bytesOf("capacity"), std::vector<uint8_t>(400, 0x26));
     factory.gate->enable(0);
-    auto commit = std::async(std::launch::async, [tx = std::move(prepared)]() mutable { tx.end(); });
+    auto commit = std::async(std::launch::async, [tx = std::move(prepared)]() mutable { tx.commit(); });
     const bool paused = factory.gate->await();
     std::vector<ClusterTransactionFixture::Engine::Transaction> idle;
     bool capacityRejected = false; std::exception_ptr failure;
@@ -295,7 +295,7 @@ void testClusterTransactionConcurrentCapacity() {
     factory.gate->release(); commit.get();
     if (failure) { std::rethrow_exception(failure); }
     AKK_CLUSTER_CHECK(paused && capacityRejected && !idle.empty());
-    for (auto& tx : idle) { tx.end(); }
+    for (auto& tx : idle) { tx.commit(); }
     AKK_CLUSTER_CHECK(fixture.engines[0]->get(bytesOf("capacity")) == std::vector<uint8_t>(400, 0x26));
     fixture.close(); fixture.open();
     AKK_CLUSTER_CHECK(waitUntil([&] {

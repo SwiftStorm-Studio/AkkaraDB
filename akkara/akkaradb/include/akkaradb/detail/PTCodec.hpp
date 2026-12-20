@@ -95,7 +95,7 @@ static void encodePrimaryKeyBytes(const Key& pk, Out& out) {
         if (!snapshotValue) { throw std::runtime_error("PackedTable: distributed posting has no primary row"); }
         valueSpan = *snapshotValue;
     }
-    else if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, valueSpan)) { return false; }
+    else if (!readTableBytes(pkKeyBuffer_, *tempArena_, valueSpan)) { return false; }
     out = Entry{decodePrimaryKeyBytes(pkBytes), binpack::BinPack::decode<Entity>(valueSpan)};
     attachRefBindings(out.value);
     sealImmutableFields(out.value);
@@ -127,10 +127,14 @@ template <typename Integral>
 }
 
 void putHinted(std::span<const uint8_t> key, std::span<const uint8_t> value) {
+    if (auto* tx = tableTransaction()) { tx->put(key, value); return; }
     engine_->putHinted(key, value, computeKeyFp64(key), buildMiniKey(key));
 }
 
-void removeHinted(std::span<const uint8_t> key) { engine_->removeHinted(key, computeKeyFp64(key), buildMiniKey(key)); }
+void removeHinted(std::span<const uint8_t> key) {
+    if (auto* tx = tableTransaction()) { tx->remove(key); return; }
+    engine_->removeHinted(key, computeKeyFp64(key), buildMiniKey(key));
+}
 
 static void encodeRowIdValue(RowId rowId, ArenaByteBuffer& out) {
     out.clear();
@@ -200,10 +204,23 @@ void makeRowIdToPkKey(RowId rowId, Out& out) const {
 
 [[nodiscard]] RowId reserveRowIds(RowId count, bool grouped) {
     std::lock_guard lock{writers_->rowIdMutex};
+    if (auto* tx = tableTransaction()) {
+        writers_->transactionalRowIds = true;
+        const auto stored = tx->get(nextRowIdKey_);
+        const auto next = stored ? decodeRowId(*stored) : RowId{1};
+        if (next == 0 || count > std::numeric_limits<RowId>::max() - next) {
+            throw std::overflow_error("PackedTable: RowId exhausted");
+        }
+        const auto encoded = binpack::BinPack::encode(next + count);
+        tx->put(nextRowIdKey_, encoded);
+        return next;
+    }
     auto next = writers_->nextUnreserved;
-    if (next == 0) {
+    // A table transaction may have advanced the persisted counter.
+    if (next == 0 || writers_->transactionalRowIds) {
         std::span<const uint8_t> stored;
-        next = engine_->getIntoArena(nextRowIdKey_, *tempArena_, stored) ? decodeRowId(stored) : 1;
+        const auto persisted = engine_->getIntoArena(nextRowIdKey_, *tempArena_, stored) ? decodeRowId(stored) : RowId{1};
+        next = std::max(next, persisted);
     }
     if (next == 0 || count > std::numeric_limits<RowId>::max() - next) {
         throw std::overflow_error("PackedTable: RowId exhausted");
@@ -213,7 +230,7 @@ void makeRowIdToPkKey(RowId rowId, Out& out) const {
     if (grouped) {
         const engine::detail::BulkPutEntry entry{nextRowIdKey_, encoded};
         engine::detail::ProtocolBulkWriter::putAtomic(*engine_, std::span{&entry, 1});
-    } else { putHinted(nextRowIdKey_, encoded); }
+    } else { engine_->put(nextRowIdKey_, encoded); }
     writers_->nextUnreserved = next + count;
     return next;
 }
@@ -236,7 +253,7 @@ void makeRowIdToPkKey(RowId rowId, Out& out) const {
 }
 
 [[nodiscard]] bool canGroupRowInsert() const noexcept {
-    return atomicPutSupported_ && updateFieldHooks_.empty() && refFields_.empty() && foreignKeys_.empty() &&
+    return !detail::TableTransactionContext::current() && atomicPutSupported_ && updateFieldHooks_.empty() && refFields_.empty() && foreignKeys_.empty() &&
         restrictUpdates_.empty() && cascadeUpdates_.empty() && setNullUpdates_.empty();
 }
 
@@ -302,7 +319,7 @@ void writeRowIdMapping(const PK& pk, RowId rowId) {
 void ensureExistingRowIdMapping(const PK& pk, RowId rowId, std::span<const uint8_t> pkBytes) {
     const auto putIfDifferent = [&](std::span<const uint8_t> expected) {
         std::span<const uint8_t> stored;
-        if (!engine_->getIntoArena(pkKeyBuffer_, *tempArena_, stored) || !std::ranges::equal(stored, expected)) {
+        if (!readTableBytes(pkKeyBuffer_, *tempArena_, stored) || !std::ranges::equal(stored, expected)) {
             putHinted(pkKeyBuffer_, expected);
         }
     };
@@ -422,7 +439,7 @@ struct IndexChange {
                     for (const auto& value : newValues) {
                         ArenaByteBuffer key{tempArena_.get()};
                         makeIndexKey(index.prefix, value, pkKey, key);
-                        if (std::ranges::binary_search(oldValues, value) && engine_->exists(key)) { continue; }
+                        if (std::ranges::binary_search(oldValues, value) && tableKeyExists(key)) { continue; }
                         changes.push_back({{}, key});
                     }
                     continue;
@@ -435,7 +452,7 @@ struct IndexChange {
             ArenaByteBuffer newKey{tempArena_.get()};
             (this->*makeKey)(index.prefix, fieldBuffer_, pkKey, newKey);
             // A later index registration or interrupted write can leave this entry missing.
-            if (sameKey && engine_->exists(newKey)) { continue; }
+            if (sameKey && tableKeyExists(newKey)) { continue; }
 
             ArenaByteBuffer oldKey{tempArena_.get()};
             if (!sameKey) { (this->*makeKey)(index.prefix, oldField, pkKey, oldKey); }

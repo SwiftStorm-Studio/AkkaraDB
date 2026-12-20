@@ -201,7 +201,7 @@ void testGlobalQueryTransactionVisibility() {
     if (engine.revisionStreamId(bytesOf(first)) > engine.revisionStreamId(bytesOf(second))) { std::swap(first, second); }
     auto tx = fixture.begin(); tx.put(bytesOf(first), bytesOf("new")); tx.put(bytesOf(second), bytesOf("new"));
     clusterTransactionApplyGate->enable(static_cast<uint16_t>(engine.revisionStreamId(bytesOf(second)) - 1));
-    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.end(); });
+    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.commit(); });
     const bool paused = clusterTransactionApplyGate->await();
     bool rejected = false;
     if (paused) {

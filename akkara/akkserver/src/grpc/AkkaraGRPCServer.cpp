@@ -828,7 +828,7 @@ namespace akkaradb::grpcapi {
                         RequestScope scope{owner_};
                         try {
                             auto tx = api::ApiEngineAccess::transactions(owner_.engine_).acquire(bytes(request.transaction_id()));
-                            if (commit) { tx->end(); }
+                            if (commit) { tx->commit(); }
                             else { tx->rollback(); }
                             return ::grpc::Status::OK;
                         }

@@ -239,7 +239,7 @@ void testRetainedTransactionByteAdmission() {
     options.cluster.runtime.transactions.maxRetainedResultBytes = 600;
     writeNodeIdFile(dir / "node.id", 1); auto engine = AkkEngine::open(options);
     auto transaction = engine->begin(); const auto id = *transaction.clusterId();
-    transaction.put(bytesOf("quota"), bytesOf("retained")); transaction.end();
+    transaction.put(bytesOf("quota"), bytesOf("retained")); transaction.commit();
     bool rejected = false;
     try { auto other = engine->begin(); } catch (const akkaradb::engine::TransactionConflict&) { rejected = true; }
     AKK_CLUSTER_CHECK(rejected && engine->transactionOutcome(id).finished);
@@ -357,7 +357,7 @@ void testRetainedTransactionsBeyondOldLimit() {
     for (unsigned n = 0; n < 1050; ++n) {
         auto transaction = engine->begin(); ids.push_back(*transaction.clusterId());
         if (n == 0 || n == 1049) { transaction.put(bytesOf("retained"), bytesOf(std::to_string(n))); }
-        transaction.end();
+        transaction.commit();
         AKK_CLUSTER_CHECK(engine->transactionOutcome(ids.back()).finished);
         if (n % 250 == 249) { std::fprintf(stderr, "[retained transactions] %u\n", n + 1); }
     }

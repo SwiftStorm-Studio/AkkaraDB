@@ -151,12 +151,14 @@ public:
  */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto join(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return makeScanJoin<QueryJoinKind::inner>(right, std::forward<Predicate>(predicate));
 }
 
 /** Return matching pairs and each unmatched left row with an empty right optional. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto leftJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return makeScanJoin<QueryJoinKind::leftOuter>(right, std::forward<Predicate>(predicate));
 }
 
@@ -164,6 +166,7 @@ template <auto RightKey, typename Predicate>
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto rightJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
     size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return makeScanJoin<QueryJoinKind::rightOuter>(right, std::forward<Predicate>(predicate), unmatchedKeyBudget);
 }
 
@@ -171,18 +174,21 @@ template <auto RightKey, typename Predicate>
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto fullJoin(const PackedTable<RightKey>& right, Predicate&& predicate,
     size_t unmatchedKeyBudget = defaultQueryKeyBufferBudget) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return makeScanJoin<QueryJoinKind::fullOuter>(right, std::forward<Predicate>(predicate), unmatchedKeyBudget);
 }
 
 /** Emit each left row for which at least one right row satisfies the predicate. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto semiJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return makeScanJoin<QueryJoinKind::semi>(right, std::forward<Predicate>(predicate));
 }
 
 /** Emit each left row for which no right row satisfies the predicate. */
 template <auto RightKey, typename Predicate>
 [[nodiscard]] auto antiJoin(const PackedTable<RightKey>& right, Predicate&& predicate) const {
+    detail::TableTransactionContext::requireNoTransaction();
     return makeScanJoin<QueryJoinKind::anti>(right, std::forward<Predicate>(predicate));
 }
 
@@ -349,7 +355,8 @@ template <auto LeftField, auto RightField, size_t RawIndex = query::detail::unli
             std::move(probe));
     }
     else {
-        return makeScanJoin<QueryJoinKind::inner>(right,
+        detail::TableTransactionContext::requireNoTransaction();
+    return makeScanJoin<QueryJoinKind::inner>(right,
             makeJoinMatcher<LeftField, RightField, Right>(std::forward<Predicate>(predicate)));
     }
 }

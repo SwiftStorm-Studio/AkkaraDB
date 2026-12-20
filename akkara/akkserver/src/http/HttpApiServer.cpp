@@ -745,7 +745,7 @@ namespace akkaradb::engine::server {
             auto transaction = request.transactionId ? detail::ApiEngineAccess::transactions(engine_).acquire(*request.transactionId)
                                                      : detail::ApiTransactions::Lease{};
             if (transactionControl) {
-                if (commit) { transaction->end(); }
+                if (commit) { transaction->commit(); }
                 else if (abort) { transaction->rollback(); }
                 if (active) {
                     encodeBool(true, valueBuffer);

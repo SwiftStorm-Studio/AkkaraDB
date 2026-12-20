@@ -137,7 +137,7 @@ void testClusterTransactionVisibility() {
     auto tx = fixture.begin();
     tx.put(bytesOf(first), bytesOf("new-first")); tx.put(bytesOf(second), bytesOf("new-second"));
     clusterTransactionApplyGate->enable(static_cast<uint16_t>(engine.revisionStreamId(bytesOf(second)) - 1));
-    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.end(); });
+    auto commit = std::async(std::launch::async, [tx = std::move(tx)]() mutable { tx.commit(); });
     const bool paused = clusterTransactionApplyGate->await();
     bool rejected = false, scalarHistoryRejected = false, revisionHistoryRejected = false, historyRejected = false;
     if (paused) {
@@ -169,7 +169,7 @@ void testClusterTransactionCapacity() {
     auto& engine = *fixture.engines[0]; const std::vector<uint8_t> value(400, 0x27);
     bool rejected = false;
     for (unsigned i = 0; i < 24; ++i) {
-        try { auto tx = i == 0 ? fixture.begin() : engine.begin(); tx.put(bytesOf("capacity"), value); tx.end(); }
+        try { auto tx = i == 0 ? fixture.begin() : engine.begin(); tx.put(bytesOf("capacity"), value); tx.commit(); }
         catch (const akkaradb::engine::TransactionConflict&) { rejected = true; break; }
     }
     AKK_CLUSTER_CHECK(rejected);
@@ -211,7 +211,7 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
     tx.put(bytesOf("txn-own"), bytesOf("staged"));
     AKK_CLUSTER_CHECK(!engine.exists(bytesOf("txn-own")) && isValue(tx.get(bytesOf("txn-own")), "staged"));
     AKK_CLUSTER_CHECK(tx.count() == 3);
-    tx.end(); const auto outcome = engine.transactionOutcome(*id);
+    tx.commit(); const auto outcome = engine.transactionOutcome(*id);
     AKK_CLUSTER_CHECK(outcome.status == ClusterTransactionStatus::COMMITTED && outcome.finished);
     AKK_CLUSTER_CHECK(isValue(engineGet(engine, left), "9"));
     AKK_CLUSTER_CHECK(isValue(engineGet(engine, right), "21"));
@@ -226,7 +226,7 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
     snapshot.remove(bytesOf("txn-own"));
     const std::vector<uint8_t> large(2 * 1024 * 1024 + 19, 0x69);
     snapshot.put(bytesOf(right), large); AKK_CLUSTER_CHECK(snapshot.get(bytesOf(right)) == large && snapshot.count() == 2);
-    snapshot.end(); AKK_CLUSTER_CHECK(engine.get(bytesOf(right)) == large);
+    snapshot.commit(); AKK_CLUSTER_CHECK(engine.get(bytesOf(right)) == large);
     fixture.close(); fixture.open();
     auto reopened = fixture.begin();
     AKK_CLUSTER_CHECK(isValue(reopened.get(bytesOf(left)), "9"));
@@ -291,7 +291,7 @@ int runClusterTransactionCrashWriter(const char* point, const std::filesystem::p
     const auto [left, right] = clusterTransactionKeys(fixture.config, "crash-");
     tx.put(bytesOf(left), bytesOf("committed")); tx.put(bytesOf(right), bytesOf("committed"));
     setStorageCrashPoint(point);
-    tx.end(); return 99;
+    tx.commit(); return 99;
 }
 void testClusterTransactionRecovery(const std::filesystem::path& executable) {
     for (const char* point : {"cluster_transaction.after_prepare_chunk", "cluster_transaction.after_prepare_metadata", "cluster_transaction.after_prepare_checkpoint",
@@ -316,7 +316,7 @@ void testClusterTransactionRecovery(const std::filesystem::path& executable) {
         auto tx = fixture.begin();
         AKK_CLUSTER_CHECK(tx.exists(bytesOf(left)) == committed && tx.exists(bytesOf(right)) == committed);
         if (committed) { AKK_CLUSTER_CHECK(textOf(*tx.get(bytesOf(left))) == "committed" && textOf(*tx.get(bytesOf(right))) == "committed"); }
-        tx.end();
+        tx.commit();
     }
 }
 
@@ -328,7 +328,7 @@ void testClusterTransactionSnapshots() {
     auto tx = fixture.begin();
     const std::vector<uint8_t> large(2 * 1024 * 1024 + 7, 0x35);
     tx.put(bytesOf("snapshot-large"), large); tx.put(bytesOf("snapshot-other"), bytesOf("both"));
-    tx.end();
+    tx.commit();
     akkaradb::engine::AkkEngine* current[]{fixture.engines[0].get(), fixture.engines[1].get()};
     AKK_CLUSTER_CHECK(waitUntil([&] { auto* leader = findEngineLeader(current); return leader && leader->stats().cluster.snapshotIndex > 0; }, 10s));
     fixture.options[2].paths.dataDir = fixture.dir / "replacement";
@@ -385,7 +385,7 @@ void testClusterTransactionRecoveryDiagnostics() {
     tx.put(bytesOf(first), bytesOf("one")); tx.put(bytesOf(second), bytesOf("two"));
     failRelease->store(true);
     bool unknown = false;
-    try { tx.end(); } catch (const akkaradb::engine::TransactionOutcomeUnknown&) { unknown = true; }
+    try { tx.commit(); } catch (const akkaradb::engine::TransactionOutcomeUnknown&) { unknown = true; }
     bool observed = waitUntil([&] {
         for (const auto& engine : fixture.engines) {
             const auto stats = engine->stats().cluster;

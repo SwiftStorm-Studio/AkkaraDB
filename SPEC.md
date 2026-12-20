@@ -549,14 +549,14 @@ auto value = tx.get(key);
 tx.put(otherKey, newValue);
 tx.remove(deletedKey);
 // Also: tx.exists, tx.getBatch, tx.scan(arena,start,end), tx.count(start,end)
-tx.end(); // atomically commit, or throw
+tx.commit(); // atomically commit, or throw
 ```
 
 `begin({TransactionIsolation::SNAPSHOT_ISOLATION})` selects Snapshot Isolation.
 Both modes read a fixed begin snapshot and their own staged changes. Repeated
 staging for one key coalesces into its final value/tombstone. Regular Engine
 writes commit independently and do not join a session. `rollback()` or session
-destruction without `end()` discards staging.
+destruction without `commit()` discards staging.
 
 Both modes validate write keys against changes since begin (first committer
 wins), including ordinary writes, internal bulk writes and history rollbacks.
@@ -645,7 +645,7 @@ partial transaction.
 
 ### 7.3 Native Cluster Transactions (Opt-in Raft 2PC)
 
-MIRROR Raft and PARTITIONED Raft support the same `begin()`/`end()` C++ API when
+MIRROR Raft and PARTITIONED Raft support the same `begin()`/`commit()` C++ API when
 every member enables `cluster.runtime.transactions.mode =
 ClusterTransactionMode::TWO_PHASE_COMMIT`. The default is `DISABLED`. Enable
 `OWNER_LINEARIZABLE` reads, WAL and WAL/SST recovery; retain `transactionDir`
@@ -4525,6 +4525,28 @@ Assigning a different value to a sealed `Immutable<T>` throws, including when
 the source is another `Immutable<T>`. Assigning the same value leaves it sealed.
 Decoding into an existing entity can replace its fields with the persisted row.
 
+### High-level table transactions
+
+`AkkaraDB::begin(options)` starts a thread-affine transaction.
+Ordinary operations on tables belonging to that database on the same thread
+participate until `commit()` commits or `rollback()` aborts. Destruction without
+`commit()` rolls back. A failed table mutation aborts the scope even if its
+exception is caught. Nested scopes and operations on another database are
+rejected. Isolation and commit errors follow the underlying engine transaction
+contract, including potentially unknown distributed commit outcomes.
+
+```cpp
+auto tx = db->begin();
+accounts.put(updatedAccount);
+ledger.put(entry);
+tx.commit();
+```
+
+Consume and destroy table cursors before ending the transaction. Raw engine
+calls bypass the table scope. Query pipelines and distributed index creation or
+rebuild are unavailable within the scope. Distributed index tables must be
+initialized before beginning it. Other threads do not inherit the scope.
+
 ### 17.6 RowId and References
 
 `RowId` is currently `uint64_t`. It is allocated on first insert and remains
@@ -6275,7 +6297,7 @@ reservation cannot revive an expired transaction after receipt cleanup.
 - `APPLIED` visibility can expose later sequences while earlier writers remain
   incomplete.
 - Thread-local sequence ranges can create holes in the snapshot upper bound.
-- External bulk protocols are not transactional; Native C++ callers use `begin()`/`end()` (Cluster requires opt-in Raft 2PC).
+- External bulk protocols are not transactional; Native C++ callers use `begin()`/`commit()` (Cluster requires opt-in Raft 2PC).
 - Typed table compound writes, secondary-index maintenance, and foreign-key
   actions are not transactional.
 - Blob GC is disabled with VersionLog because historical versions may reference

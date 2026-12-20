@@ -237,7 +237,7 @@ void testTransactionDecisionTermFence(bool staleAbort) {
         factory.gate->armed = true;
     }
     auto pending = std::async(std::launch::async, [&] {
-        try { if (staleAbort) { tx.rollback(); } else { tx.end(); } return true; }
+        try { if (staleAbort) { tx.rollback(); } else { tx.commit(); } return true; }
         catch (const TransactionOutcomeUnknown&) { return false; }
     });
     struct Release { std::shared_ptr<TransactionTermGate> gate; ~Release() { gate->release(); } } release{factory.gate};

@@ -19,6 +19,7 @@
 #include "detail/query/QueryPipeline.hpp"
 #include "detail/query/DistributedQuery.hpp"
 #include "detail/query/QueryReadContext.hpp"
+#include "detail/TableTransaction.hpp"
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akk/engine/detail/QueryIndexReader.hpp"
@@ -64,6 +65,7 @@ namespace akkaradb {
             std::array<std::mutex, stripeCount> stripes;
             std::mutex rowIdMutex;
             RowId nextUnreserved = 0;
+            bool transactionalRowIds = false;
             struct IndexCoverage {
                 const std::array<uint8_t, 8> prefix;
                 IndexCoverage* const next;
@@ -473,6 +475,7 @@ namespace akkaradb {
     template <typename Module>
     [[nodiscard]] auto distributedQuery(const typename Module::Capture& capture, query::DistributedOptions options = {}) const {
         static_assert(!requires { typename Module::Right; }, "Use distributedJoin for a two-table module");
+        detail::TableTransactionContext::requireNoTransaction();
         return modulePipeline<Module>(capture, options, std::nullopt);
     }
 
@@ -481,6 +484,7 @@ namespace akkaradb {
     [[nodiscard]] auto distributedJoin(const PackedTable<RightKey>& right, const typename Module::Capture& capture,
         query::DistributedOptions options = {}) const {
         static_assert(std::same_as<typename Module::Right, typename PackedTable<RightKey>::Entity>);
+        detail::TableTransactionContext::requireNoTransaction();
         if (engine_ != right.engine_) { throw std::invalid_argument("Cluster query: join tables require the same engine"); }
         return modulePipeline<Module>(capture, options, right.pkPrefix_);
     }
@@ -512,6 +516,48 @@ namespace akkaradb {
         });
     }
 
+
+    void trackTableMutation() const {
+        if (auto* context = detail::TableTransactionContext::active(engine_)) {
+            if (context->failed) { throw std::logic_error("AkkaraDB transaction is aborted"); }
+            context->track(writers_);
+        }
+    }
+
+    [[nodiscard]] auto* tableTransaction() const {
+        auto* context = detail::TableTransactionContext::active(engine_);
+        if (context && context->failed) { throw std::logic_error("AkkaraDB transaction is aborted"); }
+        return context ? context->transaction : nullptr;
+    }
+
+    [[nodiscard]] bool readTableBytes(std::span<const uint8_t> key, core::BufferArena& arena,
+        std::span<const uint8_t>& out) const {
+        if (auto* tx = tableTransaction()) {
+            auto value = tx->get(key);
+            if (!value) { return false; }
+            auto* memory = reinterpret_cast<uint8_t*>(arena.allocate(value->size(), 1));
+            if (!value->empty()) { std::memcpy(memory, value->data(), value->size()); }
+            out = {memory, value->size()};
+            return true;
+        }
+        return engine_->getIntoArena(key, arena, out);
+    }
+
+    [[nodiscard]] auto scanTable(core::BufferArena& arena, std::span<const uint8_t> start,
+        std::span<const uint8_t> end) const {
+        if (auto* tx = tableTransaction()) { return tx->scan(arena, start, end); }
+        return engine_->scan(arena, start, end);
+    }
+
+    [[nodiscard]] bool tableKeyExists(std::span<const uint8_t> key) const {
+        if (auto* tx = tableTransaction()) { return tx->exists(key); }
+        return engine_->exists(key);
+    }
+
+    [[nodiscard]] size_t countTable(std::span<const uint8_t> start, std::span<const uint8_t> end) const {
+        if (auto* tx = tableTransaction()) { return tx->count(start, end); }
+        return engine_->count(start, end);
+    }
 
     engine::AkkEngine* engine_ = nullptr;
     std::string tableName_;

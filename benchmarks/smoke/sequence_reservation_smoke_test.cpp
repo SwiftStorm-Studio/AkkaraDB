@@ -292,7 +292,7 @@ namespace {
             gate.waitUntilEntered();
             committer = std::async(std::launch::async, [tx = std::move(transaction), &commitStarting]() mutable {
                 commitStarting.set_value();
-                tx.end();
+                tx.commit();
             });
             require(started.wait_for(3s) == std::future_status::ready, "transaction worker did not start");
             require(committer.wait_for(100ms) == std::future_status::timeout,
