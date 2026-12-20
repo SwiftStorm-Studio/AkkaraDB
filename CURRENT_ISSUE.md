@@ -12,13 +12,13 @@ P0 — TLS / Authentication
 
 P1 — Socket
 
-* [ ]	TCP connect timeoutの追加
-  * POSIX: poll() の無期限待機を廃止
-  * Windows: select() の無期限待機を廃止
-  * EINTRや複数アドレスへの接続試行も考慮
-* [ ]	recv() == 0 をconnection resetではなく正常EOFとして扱う
-* [ ]	Winsock errorから std::errc へのマッピング改善
-  * 現在は一部のみ変換済み
+* [x]	TCP connect timeoutの追加
+  * POSIXの poll() と Windowsの select() に期限を設定
+  * EINTR時も期限を維持し、複数アドレスで接続予算を分配
+  * 既定値は5秒。同期DNS解決時間は対象外
+* [x]	recv() == 0 をconnection resetではなく正常EOFとして扱う
+* [x]	Winsock errorから std::errc へのマッピング改善
+  * 接続と送受信の主要なエラーを変換し、未知のエラーはsystem_categoryで保持
 
 P2 — Crypto / Handshake
 

@@ -71,7 +71,8 @@ namespace akkaradb {
                 return *this;
             }
 
-            Immutable& operator=(Immutable&& other) noexcept {
+            // NOLINTNEXTLINE(performance-noexcept-move-constructor)
+            Immutable& operator=(Immutable&& other) {
                 if (this == &other) { return *this; }
                 if (sealed_) {
                     if (!(value_ == other.value_)) { throw std::runtime_error("AkkaraDB Immutable: persisted field cannot be modified"); }

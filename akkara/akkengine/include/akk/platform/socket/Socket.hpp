@@ -44,7 +44,7 @@ namespace akkaradb::platform {
             Socket& operator=(const Socket&) = delete;
 
             /**
-             * @brief Create a TCP connection and leave the socket in non-blocking mode.
+             * @brief Create a TCP connection with the default 5-second timeout.
              *
              * @param host Hostname or IP address.
              * @param port TCP port.
@@ -53,6 +53,20 @@ namespace akkaradb::platform {
              * @throws std::runtime_error on failure.
              */
             static Socket connect(const char* host, uint16_t port);
+
+            /**
+             * @brief Connect with a total TCP connection timeout across all resolved addresses.
+             *
+             * Name resolution is synchronous and is outside the timeout. The connected
+             * socket remains non-blocking.
+             *
+             * @param host Hostname or IP address.
+             * @param port TCP port.
+             * @param timeoutMs Positive connection timeout in milliseconds.
+             * @throws std::invalid_argument if the host is null or the timeout is zero.
+             * @throws std::system_error on socket or connection failure, including timed_out.
+             */
+            static Socket connect(const char* host, uint16_t port, uint32_t timeoutMs);
 
             /**
              * @brief Check whether the socket is valid.
@@ -80,7 +94,8 @@ namespace akkaradb::platform {
              * @param data Output buffer.
              * @param size Maximum number of bytes to receive.
              * @param outRecv Number of bytes received on success.
-             * @return std::error_code{} on success, operationWouldBlock if the socket would block.
+             * @return An empty error code on success, or operation_would_block if the socket would block.
+             *         With a nonzero size, success and outRecv == 0 indicate orderly peer EOF.
              */
             std::error_code recvSome(void* data, std::size_t size, std::size_t& outRecv) noexcept;
 

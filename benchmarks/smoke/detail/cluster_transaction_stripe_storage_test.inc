@@ -41,7 +41,7 @@ void testTransactionStorageLimits(bool partitioned, bool secure, bool blobs) {
     AKK_CLUSTER_CHECK(proof.get(boundaryKey) == std::optional{boundaryValue});
     AKK_CLUSTER_CHECK(proof.get(fullKey) == std::optional{std::vector<uint8_t>{}});
     AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("after-rejection"))) == "committed");
-    proof.remove(boundaryKey); proof.end();
+    proof.remove(boundaryKey); proof.commit();
     fixture.close(); fixture.open();
     auto removed = fixture.begin(); AKK_CLUSTER_CHECK(!removed.get(boundaryKey)); removed.rollback();
 }
@@ -91,7 +91,7 @@ void testTransactionSealStorageLimits() {
         tx.rollback();
         AKK_CLUSTER_CHECK(fixture.engines[0]->transactionOutcome(id).status == ClusterTransactionStatus::ABORTED);
     }
-    auto healthy = fixture.begin(); healthy.put(bytesOf("after-bad-seal"), bytesOf("healthy")); healthy.end();
+    auto healthy = fixture.begin(); healthy.put(bytesOf("after-bad-seal"), bytesOf("healthy")); healthy.commit();
     fixture.close(); fixture.open();
     auto proof = fixture.begin(); AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("after-bad-seal"))) == "healthy"); proof.rollback();
 }

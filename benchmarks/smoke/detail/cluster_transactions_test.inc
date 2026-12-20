@@ -159,7 +159,7 @@ void testClusterTransactionVisibility() {
     AKK_CLUSTER_CHECK(committedHistoryPosition != std::default_sentinel && textOf(committedHistoryPosition->value) == "new-first");
     auto proof = fixture.begin();
     AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf(first))) == "new-first" && textOf(*proof.get(bytesOf(second))) == "new-second");
-    proof.end();
+    proof.commit();
 }
 
 void testClusterTransactionCapacity() {
@@ -231,7 +231,7 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
     auto reopened = fixture.begin();
     AKK_CLUSTER_CHECK(isValue(reopened.get(bytesOf(left)), "9"));
     AKK_CLUSTER_CHECK(reopened.get(bytesOf(right)) == large && reopened.count() == 2);
-    reopened.end();
+    reopened.commit();
     {
         auto repeated = fixture.begin(TransactionIsolation::SNAPSHOT_ISOLATION);
         const std::string start(480, 'y'), end(480, 'z');
@@ -350,8 +350,8 @@ void testClusterTransactionSnapshots() {
     AKK_CLUSTER_CHECK(reserved);
     fixture.engines[2]->put(bytesOf("snapshot-unrelated"), bytesOf("allowed"));
     AKK_CLUSTER_CHECK(frozen.get(bytesOf("snapshot-large")) == large && textOf(*frozen.get(bytesOf("snapshot-other"))) == "both");
-    frozen.put(bytesOf("snapshot-other"), bytesOf("leader-changed")); frozen.end();
-    auto proof = fixture.begin(); AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("snapshot-other"))) == "leader-changed"); proof.end();
+    frozen.put(bytesOf("snapshot-other"), bytesOf("leader-changed")); frozen.commit();
+    auto proof = fixture.begin(); AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("snapshot-other"))) == "leader-changed"); proof.commit();
 }
 
 std::shared_ptr<std::atomic<bool>> recoveryReleaseFailure;

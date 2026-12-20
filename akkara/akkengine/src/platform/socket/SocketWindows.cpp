@@ -12,13 +12,14 @@
 
 #if defined(_WIN32)
 
+#include "akk/platform/socket/detail/SocketPlatform.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
 #include <algorithm>
 #include <climits>
-#include <cstdio>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -83,57 +84,20 @@ namespace akkaradb::platform {
         }
 
         /**
-         * @brief Waits until a non-blocking connect completes.
-         *
-         * @param s Socket descriptor.
-         * @return 0 on success, otherwise a Winsock error code.
-         */
-        [[nodiscard]] int waitConnectComplete(SOCKET s) noexcept {
-            for (;;) {
-                fd_set wfds;
-                fd_set efds;
-                FD_ZERO(&wfds);
-                FD_ZERO(&efds);
-                FD_SET(s, &wfds);
-                FD_SET(s, &efds);
-
-                const int rc = select(0, nullptr, &wfds, &efds, nullptr);
-                if (rc == SOCKET_ERROR) {
-                    const int err = WSAGetLastError();
-                    if (err == WSAEINTR) { continue; }
-                    return err;
-                }
-
-                int soError = 0;
-                int len = sizeof(soError);
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &len) != 0) { return WSAGetLastError(); }
-
-                return soError;
-            }
-        }
-
-        /**
-         * @brief Returns the portable would-block error code.
-         *
-         * @return operationWouldBlock.
-         */
-        [[nodiscard]] std::error_code wouldBlock() noexcept { return std::make_error_code(std::errc::operation_would_block); }
-
-        /**
          * @brief Builds a detailed connect failure.
          *
          * @param host Host name or address.
          * @param port Port number.
-         * @param err Winsock or resolver error code.
+         * @param err Socket error code.
          * @return Exception object.
          */
-        [[nodiscard]] std::system_error makeConnectError(const char* host, uint16_t port, int err) {
+        [[nodiscard]] std::system_error makeConnectError(const char* host, uint16_t port, std::error_code err) {
             std::string message = "Socket::connect(";
             message += (host != nullptr) ? host : "(null)";
             message += ':';
             message += std::to_string(port);
             message += ") failed";
-            return {err, std::system_category(), message};
+            return {err, message};
         }
     } // namespace
 
@@ -175,81 +139,73 @@ namespace akkaradb::platform {
      * @throws std::system_error on socket or connect failure.
      */
     Socket Socket::connect(const char* host, uint16_t port) {
-        if (host == nullptr) { throw std::invalid_argument("Socket::connect: host is null"); }
+        return connect(host, port, detail::defaultConnectTimeoutMs);
+    }
 
+    Socket Socket::connect(const char* host, uint16_t port, uint32_t timeoutMs) {
+        if (host == nullptr) { throw std::invalid_argument("Socket::connect: host is null"); }
+        if (timeoutMs == 0) { throw std::invalid_argument("Socket::connect: timeout must be positive"); }
         ensureWsa();
 
         addrinfo hints{};
         addrinfo* result = nullptr;
-
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_protocol = IPPROTO_TCP;
-        #if defined(AI_ADDRCONFIG)
+#if defined(AI_ADDRCONFIG)
         hints.ai_flags = AI_ADDRCONFIG;
-        #endif
-        char portStr[6];
-        const int portLen = std::snprintf(portStr, sizeof(portStr), "%u", static_cast<unsigned>(port));
-        if (portLen < 0 || portLen >= static_cast<int>(sizeof(portStr))) { throw std::invalid_argument("Socket::connect: invalid port"); }
-        const int gai = getaddrinfo(host, portStr, &hints, &result);
+#endif
 
+        const auto portStr = std::to_string(port);
+        const int gai = ::getaddrinfo(host, portStr.c_str(), &hints, &result);
         if (gai != 0) {
-            std::string message = "Socket::connect(";
-            message += host;
-            message += ':';
-            message += portStr;
-            message += ") getaddrinfo failed: ";
-            message += gai_strerrorA(gai);
-            throw std::runtime_error(message);
+            throw std::runtime_error("Socket::connect(" + std::string(host) + ":" + portStr +
+                                     ") getaddrinfo failed: " + ::gai_strerrorA(gai));
         }
+        const std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> addresses{result, ::freeaddrinfo};
+        size_t addressesLeft = 0;
+        for (auto* address = result; address; address = address->ai_next) { ++addressesLeft; }
 
-        NativeHandle connected = invalidHandle();
-        int lastError = 0;
-        for (auto* rp = result; rp != nullptr; rp = rp->ai_next) {
-            const SOCKET s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (s == INVALID_SOCKET) {
-                lastError = WSAGetLastError();
-                continue;
-            }
-
-            if (!setNonblocking(s, true)) {
-                lastError = WSAGetLastError();
-                closesocket(s);
-                continue;
-            }
-
-            const int rc = ::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
-            if (rc == 0) {
-                connected = fromSocket(s);
+        const auto deadline = detail::ConnectClock::now() + std::chrono::milliseconds{timeoutMs};
+        std::error_code lastError;
+        for (auto* address = result; address; address = address->ai_next, --addressesLeft) {
+            if (detail::ConnectClock::now() >= deadline) {
+                lastError = std::make_error_code(std::errc::timed_out);
                 break;
             }
-
-            const int err = WSAGetLastError();
-            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEALREADY) {
-                const int waitRc = waitConnectComplete(s);
-                if (waitRc == 0) {
-                    connected = fromSocket(s);
-                    break;
-                }
-
-                lastError = waitRc;
-                closesocket(s);
+            const auto attempt = detail::attemptDeadline(deadline, addressesLeft);
+            const SOCKET s = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+            if (s == INVALID_SOCKET) {
+                lastError = detail::socketError(::WSAGetLastError());
+                continue;
+            }
+            if (!setNonblocking(s, true)) {
+                lastError = detail::socketError(::WSAGetLastError());
+                ::closesocket(s);
                 continue;
             }
 
-            lastError = err;
-            closesocket(s);
+            const int rc = ::connect(s, address->ai_addr, static_cast<int>(address->ai_addrlen));
+            std::error_code error;
+            if (rc != 0) {
+                const int err = ::WSAGetLastError();
+                if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEALREADY) {
+                    error = detail::waitConnectComplete(s, attempt);
+                } else {
+                    error = detail::socketError(err);
+                }
+            }
+            if (!error) {
+                Socket socket;
+                socket.handle_ = fromSocket(s);
+                return socket;
+            }
+            lastError = error;
+            ::closesocket(s);
         }
 
-        freeaddrinfo(result);
-        if (connected == invalidHandle()) {
-            if (lastError != 0) { throw makeConnectError(host, port, lastError); }
-            throw std::runtime_error("Socket::connect failed");
-        }
-
-        Socket sock;
-        sock.handle_ = connected;
-        return sock;
+        if (lastError) { throw makeConnectError(host, port, lastError); }
+        throw std::runtime_error("Socket::connect failed");
     }
 
     /**
@@ -282,10 +238,7 @@ namespace akkaradb::platform {
 
             const int err = WSAGetLastError();
             if (err == WSAEINTR) { continue; }
-            if (err == WSAEWOULDBLOCK) { return wouldBlock(); }
-            if (err == WSAECONNRESET || err == WSAECONNABORTED || err == WSAENOTCONN) { return std::make_error_code(std::errc::connection_reset); }
-
-            return {err, std::system_category()};
+            return detail::socketError(err);
         }
     }
 
@@ -317,14 +270,11 @@ namespace akkaradb::platform {
                 return {};
             }
 
-            if (n == 0) { return std::make_error_code(std::errc::connection_reset); }
+            if (n == 0) { return {}; }
 
             const int err = WSAGetLastError();
             if (err == WSAEINTR) { continue; }
-            if (err == WSAEWOULDBLOCK) { return wouldBlock(); }
-            if (err == WSAECONNRESET || err == WSAECONNABORTED || err == WSAENOTCONN) { return std::make_error_code(std::errc::connection_reset); }
-
-            return {err, std::system_category()};
+            return detail::socketError(err);
         }
     }
 } // namespace akkaradb::platform

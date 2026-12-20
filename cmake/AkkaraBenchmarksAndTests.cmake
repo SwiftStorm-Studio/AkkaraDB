@@ -130,6 +130,7 @@ endif ()
 set(AKKARADB_COMMON_TEST_TARGETS
         akkaradb_transaction_smoke_test|benchmarks/smoke/transaction_smoke_test.cpp
         akkaradb_arena_smoke_test|benchmarks/smoke/arena_smoke_test.cpp
+        akkaradb_socket_smoke_test|benchmarks/smoke/socket_smoke_test.cpp
         akkaradb_memtable_throughput_benchmark|benchmarks/throughput/memtable_throughput_benchmark.cpp
         akkaradb_memtable_scaling_benchmark|benchmarks/throughput/memtable_scaling_benchmark.cpp
         akkaradb_akkengine_bptree_put_benchmark|benchmarks/throughput/akkengine_bptree_put_benchmark.cpp
@@ -227,6 +228,11 @@ foreach (AKKARADB_TARGET_SPEC IN LISTS AKKARADB_COMMON_TEST_TARGETS)
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
 endforeach ()
+
+target_include_directories(akkaradb_socket_smoke_test PRIVATE ${AKKENGINE_PRIVATE_INCLUDE_DIR})
+if (WIN32)
+    target_link_libraries(akkaradb_socket_smoke_test PRIVATE ws2_32)
+endif ()
 
 if (TARGET akkaradb_aot_query_rewritten_smoke_test)
     target_compile_definitions(akkaradb_aot_query_rewritten_smoke_test PRIVATE AKKARADB_EXPECT_AOT_REWRITE)
@@ -376,6 +382,7 @@ set(AKKARADB_SMOKE_TEST_TARGETS
         akkaradb_latency_measurement_smoke_test
         akkaradb_transaction_smoke_test
         akkaradb_arena_smoke_test
+        akkaradb_socket_smoke_test
         akkaradb_bptree_mutable_concurrency_stress_test
         akkaradb_cluster_observability_test
         akkaradb_cluster_smoke_test
@@ -452,6 +459,7 @@ if (AKKARADB_BUILD_TESTS)
             endforeach ()
         endif ()
     endforeach ()
+    set_tests_properties(akkaradb_socket_smoke_test PROPERTIES TIMEOUT 30)
     if (TARGET akkaradb_aot_query_rewritten_benchmark)
         add_dependencies(akkaradb_tests akkaradb_aot_query_rewritten_benchmark)
     endif ()

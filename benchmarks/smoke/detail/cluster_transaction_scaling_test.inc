@@ -200,7 +200,7 @@ void testClusterTransactionPreparedSnapshot() {
     factory.hooks->seal->pauseTimeout = std::chrono::seconds{60};
     ClusterTransactionFixture fixture{makeTempDir("cluster-prepared-snapshot"), false, false, 300000, true};
     fixture.engines[2]->close(); fixture.engines[2].reset();
-    auto initial = fixture.begin(); initial.end();
+    auto initial = fixture.begin(); initial.commit();
     const auto leaderId = fixture.engines[0]->stats().cluster.leaderNodeId;
     AKK_CLUSTER_CHECK(leaderId && leaderId <= 2);
     const auto caller = leaderId == 1 ? 1 : 0;
@@ -279,7 +279,7 @@ void testClusterTransactionExpiredReservationFence() {
     uint64_t expiry;
     { std::lock_guard lock{factory.hooks->mutex}; expiry = factory.hooks->expiries.at(id); }
     std::this_thread::sleep_for(std::chrono::milliseconds{11000});
-    auto fresh = fixture.begin(); fresh.put(bytesOf("fenced"), bytesOf("fresh")); fresh.end();
+    auto fresh = fixture.begin(); fresh.put(bytesOf("fenced"), bytesOf("fresh")); fresh.commit();
     IClusterRuntime* runtime;
     { std::lock_guard lock{factory.hooks->mutex}; runtime = factory.hooks->runtimes.at(fixture.engines[0]->stats().cluster.leaderNodeId); }
     const auto command = akkaradb::engine::cluster::detail::encodeTransactionMessage({
@@ -289,5 +289,5 @@ void testClusterTransactionExpiredReservationFence() {
     });
     proposal.completion.get();
     // A resurrected stale participant would consume the only admission slot.
-    auto proof = fixture.begin(); AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("fenced"))) == "fresh"); proof.end();
+    auto proof = fixture.begin(); AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("fenced"))) == "fresh"); proof.commit();
 }

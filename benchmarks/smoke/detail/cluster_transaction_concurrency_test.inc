@@ -52,7 +52,7 @@ void testClusterTransactionReservations() {
         engine->put(bytesOf("unrelated"), bytesOf("allowed"));
         engine->remove(bytesOf("unrelated"));
         auto disjoint = engine->begin();
-        disjoint.put(bytesOf("unrelated"), bytesOf("parallel")); disjoint.end();
+        disjoint.put(bytesOf("unrelated"), bytesOf("parallel")); disjoint.commit();
         AKK_CLUSTER_CHECK(textOf(*engine->get(bytesOf("unrelated"))) == "parallel");
         engine->remove(bytesOf("unrelated"));
         tx.put(bytesOf("reserved"), bytesOf("committed")); tx.commit();
@@ -64,7 +64,7 @@ void testClusterTransactionReservations() {
         AKK_CLUSTER_CHECK(tx.count(bytesOf("range/"), bytesOf("range0")) == 0);
         AKK_CLUSTER_CHECK(rejected("range/new"));
         auto disjoint = engine->begin();
-        disjoint.put(bytesOf("range0"), bytesOf("boundary")); disjoint.end();
+        disjoint.put(bytesOf("range0"), bytesOf("boundary")); disjoint.commit();
         auto overlapping = engine->begin(); bool rangeConflict = false;
         try { overlapping.put(bytesOf("range/new"), bytesOf("invalid")); }
         catch (const TransactionConflict&) { rangeConflict = true; }
@@ -126,7 +126,7 @@ void testClusterTransactionConcurrency(bool secure) {
     AKK_CLUSTER_CHECK(textOf(*engine.get(bytesOf(keys[0]))) == "first" && textOf(*engine.get(bytesOf(keys[1]))) == "second");
     {
         // Sparse participant indices must not index an array sized to the enlisted count.
-        auto sparse = fixture.begin(); sparse.put(bytesOf(keys.back()), bytesOf("sparse")); sparse.end();
+        auto sparse = fixture.begin(); sparse.put(bytesOf(keys.back()), bytesOf("sparse")); sparse.commit();
         AKK_CLUSTER_CHECK(textOf(*engine.get(bytesOf(keys.back()))) == "sparse");
     }
     {
@@ -140,7 +140,7 @@ void testClusterTransactionConcurrency(bool secure) {
         const auto outcome = engine.transactionOutcome(contenderId);
         AKK_CLUSTER_CHECK(outcome.status == ClusterTransactionStatus::ABORTED && outcome.finished);
         // The failed cross-enlistment releases the contender's earlier reservation.
-        owner.put(bytesOf(keys[1]), bytesOf("released")); owner.end();
+        owner.put(bytesOf(keys[1]), bytesOf("released")); owner.commit();
     }
     {
         // Read-dependent cross-partition writes cannot both commit (write skew).
@@ -181,12 +181,12 @@ void testClusterTransactionConcurrency(bool secure) {
         auto other = fixture.begin(); bool rejected = false;
         try { (void)other.get(bytesOf(keys.back())); } catch (const TransactionConflict&) { rejected = true; }
         AKK_CLUSTER_CHECK(rejected && !other.active());
-        scanner.end();
+        scanner.commit();
     }
     fixture.close(); fixture.open();
     auto recovered = fixture.begin();
     AKK_CLUSTER_CHECK(recovered.count() == keys.size() && textOf(*recovered.get(bytesOf(keys.back()))) == "sparse");
-    recovered.end();
+    recovered.commit();
 }
 
 void testClusterTransactionUnusedPartitionFailure() {
@@ -227,7 +227,7 @@ void testClusterTransactionUnusedPartitionFailure() {
             }
             auto healthy = engine.begin();
             healthy.put(bytesOf(keys[0]), bytesOf("independent")); healthyId = healthy.clusterId();
-            healthy.end(); return true;
+            healthy.commit(); return true;
         } catch (const TransactionOutcomeUnknown& error) {
             healthyId = error.transactionId(); return false;
         } catch (const TransactionConflict&) { return false; }
@@ -240,7 +240,7 @@ void testClusterTransactionUnusedPartitionFailure() {
     }, std::chrono::seconds{20}));
     auto proof = fixture.engines[caller]->begin();
     AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf(keys[0]))) == "independent" && textOf(*proof.get(bytesOf(affected))) == "before");
-    proof.end();
+    proof.commit();
 }
 
 std::shared_ptr<ClusterTransactionApplyGate> transactionPrepareForwardGate;
@@ -276,7 +276,7 @@ void testClusterTransactionConcurrentCapacity() {
     std::fprintf(stderr, "[transactions] MIRROR prepare capacity survives concurrent coordinator records\n");
     TransactionPrepareForwardGateScope factory;
     ClusterTransactionFixture fixture{makeTempDir("cluster-transaction-concurrent-capacity"), false, false, 300000, false, 1024};
-    auto initial = fixture.begin(); initial.end();
+    auto initial = fixture.begin(); initial.commit();
     size_t caller = fixture.engines[0]->stats().cluster.leaderNodeId == 1 ? 1 : 0;
     auto prepared = fixture.engines[caller]->begin(); prepared.put(bytesOf("capacity"), std::vector<uint8_t>(400, 0x26));
     factory.gate->enable(0);

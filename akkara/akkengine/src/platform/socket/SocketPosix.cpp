@@ -12,15 +12,13 @@
 
 #if !defined(_WIN32)
 
-#include <arpa/inet.h>
+#include "akk/platform/socket/detail/SocketPlatform.hpp"
 #include <cerrno>
-#include <cstdio>
 #include <fcntl.h>
+#include <memory>
 #include <netdb.h>
-#include <poll.h>
 #include <stdexcept>
 #include <string>
-#include <string.h>
 #include <system_error>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -83,32 +81,6 @@ namespace akkaradb::platform {
         }
 
         /**
-         * @brief Waits until a non-blocking connect completes.
-         *
-         * @param fd Connected socket candidate.
-         * @return 0 on success, otherwise an errno-compatible error value.
-         */
-        [[nodiscard]] static int waitConnectComplete(int fd) noexcept {
-            for (;;) {
-                struct pollfd pfd{};
-                pfd.fd = fd;
-                pfd.events = POLLOUT;
-
-                const int rc = ::poll(&pfd, 1, -1);
-                if (rc < 0) {
-                    if (errno == EINTR) { continue; }
-                    return errno;
-                }
-
-                int soError = 0;
-                socklen_t len = static_cast<socklen_t>(sizeof(soError));
-                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) < 0) { return errno; }
-
-                return soError;
-            }
-        }
-
-        /**
          * @brief Returns a POSIX would-block error code.
          *
          * @return operationWouldBlock.
@@ -122,28 +94,16 @@ namespace akkaradb::platform {
          */
         [[nodiscard]] static int sendFlags() noexcept {
 #if defined(MSG_NOSIGNAL)
-return MSG_NOSIGNAL;
+            return MSG_NOSIGNAL;
 #else
-return 0;
+            return 0;
 #endif
-}
+        }
 
-/**
-* @brief Formats a connect failure as an exception.
-*
-* @param host Host name or address string.
-* @param port Port number.
-* @param err Error code.
-* @return Exception object.
-*/
-[[nodiscard]] static std::system_error makeConnectError(const char* host, uint16_t port, int err) {
-    std::string message = "Socket::connect(";
-    message += (host != nullptr) ? host : "(null)";
-    message += ':';
-    message += std::to_string(port);
-    message += ") failed";
-    return std::system_error(err, std::generic_category(), message);
-}} // namespace
+        [[nodiscard]] static std::system_error makeConnectError(const char* host, uint16_t port, std::error_code err) {
+            return {err, "Socket::connect(" + std::string(host) + ":" + std::to_string(port) + ") failed"};
+        }
+    } // namespace
 
 /**
 * @brief Constructs an invalid socket.
@@ -207,81 +167,77 @@ void Socket::close() noexcept {
 * @throws std::system_error on socket or connect failure.
 */
 Socket Socket::connect(const char* host, uint16_t port) {
+    return connect(host, port, detail::defaultConnectTimeoutMs);
+}
+
+Socket Socket::connect(const char* host, uint16_t port, uint32_t timeoutMs) {
     if (host == nullptr) { throw std::invalid_argument("Socket::connect: host is null"); }
+    if (timeoutMs == 0) { throw std::invalid_argument("Socket::connect: timeout must be positive"); }
 
-    struct addrinfo hints{};
-    struct addrinfo* result = nullptr;
-
+    addrinfo hints{};
+    addrinfo* result = nullptr;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 #if defined(AI_ADDRCONFIG)
-hints.ai_flags= AI_ADDRCONFIG;
+    hints.ai_flags = AI_ADDRCONFIG;
 #endif
 
-char portStr[6]; const int portLen = std::snprintf(portStr, sizeof(portStr), "%u", static_cast<unsigned>(port));if (portLen<0 || portLen >= static_cast<int>(
-    sizeof(portStr))) { throw std::invalid_argument("Socket::connect: invalid port"); } const int gai = ::getaddrinfo(host, portStr, &hints, &result);if (gai
-!= 0) {
-            std::string message = "Socket::connect(";
-            message += host;
-            message += ':';
-            message += portStr;
-            message += ") getaddrinfo failed: ";
-            message += ::gai_strerror(gai);
-            throw std::runtime_error(message);
+    const auto portStr = std::to_string(port);
+    const int gai = ::getaddrinfo(host, portStr.c_str(), &hints, &result);
+    if (gai != 0) {
+        throw std::runtime_error("Socket::connect(" + std::string(host) + ":" + portStr +
+                                 ") getaddrinfo failed: " + ::gai_strerror(gai));
+    }
+    const std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> addresses{result, ::freeaddrinfo};
+    size_t addressesLeft = 0;
+    for (auto* address = result; address; address = address->ai_next) { ++addressesLeft; }
+
+    const auto deadline = detail::ConnectClock::now() + std::chrono::milliseconds{timeoutMs};
+    std::error_code lastError;
+    for (auto* address = result; address; address = address->ai_next, --addressesLeft) {
+        if (detail::ConnectClock::now() >= deadline) {
+            lastError = std::make_error_code(std::errc::timed_out);
+            break;
         }
-
-NativeHandle connected = invalidHandle(); int lastError = 0;for (struct addrinfo* rp = result; rp!= nullptr; rp= rp->ai_next) {
-            const int fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (fd < 0) {
-                lastError = errno;
-                continue;
-            }
-
-            if (!setCloseOnExec(fd)) {
-                lastError = errno;
-                ::close(fd);
-                continue;
-            }
-
-            if (!setNonblocking(fd, true)) {
-                lastError = errno;
-                ::close(fd);
-                continue;
-            }
-
+        const auto attempt = detail::attemptDeadline(deadline, addressesLeft);
+        const int fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            lastError = detail::socketError(errno);
+            continue;
+        }
+        if (!setCloseOnExec(fd) || !setNonblocking(fd, true)) {
+            lastError = detail::socketError(errno);
+            ::close(fd);
+            continue;
+        }
 #if defined(SO_NOSIGPIPE)
-{
-                int one = 1;
-                (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, static_cast<socklen_t>(sizeof(one)));
-            }
+        int one = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, static_cast<socklen_t>(sizeof(one)));
 #endif
 
-const int rc = ::connect(fd, rp->ai_addr, rp->ai_addrlen);if (rc== 0) {
-                connected = fromFd(fd);
-                break;
+        const int rc = ::connect(fd, address->ai_addr, address->ai_addrlen);
+        std::error_code error;
+        if (rc != 0) {
+            const int err = errno;
+            if (err == EINPROGRESS || err == EALREADY || err == EWOULDBLOCK || err == EINTR) {
+                error = detail::waitConnectComplete(fd, attempt);
+            } else {
+                error = detail::socketError(err);
             }
-
-            if (errno== EINPROGRESS || errno== EALREADY || errno== EWOULDBLOCK) {
-                const int waitRc = waitConnectComplete(fd);
-                if (waitRc == 0) {
-                    connected = fromFd(fd);
-                    break;
-                }
-
-                lastError = waitRc;
-                ::close(fd);
-                continue;
-            }
-
-lastError= errno; ::close (fd);}
-
-::freeaddrinfo (result);if (connected== invalidHandle()) {
-            if (lastError != 0) { throw makeConnectError(host, port, lastError); }
-            throw std::runtime_error("Socket::connect failed");
         }
+        if (!error) {
+            Socket socket;
+            socket.handle_ = fromFd(fd);
+            return socket;
+        }
+        lastError = error;
+        ::close(fd);
+    }
 
-Socket sock; sock.handle_= connected;return sock;}
+    if (lastError) { throw makeConnectError(host, port, lastError); }
+    throw std::runtime_error("Socket::connect failed");
+}
 
 /**
 * @brief Sends bytes on the socket.
@@ -346,7 +302,7 @@ std::error_code Socket::recvSome(void* data, std::size_t size, std::size_t& outR
             return {};
         }
 
-        if (n == 0) { return std::make_error_code(std::errc::connection_reset); }
+        if (n == 0) { return {}; }
 
         if (errno == EINTR) { continue; }
 

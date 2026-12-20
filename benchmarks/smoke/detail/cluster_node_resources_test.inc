@@ -82,7 +82,7 @@ void testClusterNodePartitionResources(bool secure) {
     auto transaction = fixture.begin();
     for (const auto& key : keys) { transaction.put(bytesOf(key), bytesOf("shared")); }
     transaction.commit();
-    auto proof = fixture.begin(); AKK_CLUSTER_CHECK(proof.count() == keys.size()); proof.end();
+    auto proof = fixture.begin(); AKK_CLUSTER_CHECK(proof.count() == keys.size()); proof.commit();
     auto budget = observedNodeBudgets.at(1).first;
     auto memory = budget->forwardReceive->reserve(4096);
     auto transfer = budget->transferMemory->reserve(1024);
