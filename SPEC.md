@@ -3228,6 +3228,18 @@ data, and transport fallback are disabled. The TLS handshake requires a pinned
 peer key. The replication or Raft Hello then binds that key to the claimed
 cluster node id before the peer is admitted.
 
+All traffic keys of a `SECURE` connection are derived by the standard TLS 1.3
+key schedule (HKDF per RFC 5869; RFC 8446 section 2.2). The transport has no
+application-level KDF: `TLS_AES_256_GCM_SHA384` yields HKDF-SHA384 with
+independent keys per communication direction, every key bound to the handshake
+transcript. Mutual authentication completes at the TLS Finished exchange
+(RFC 8446 section 4.4.4): each peer verifies the other's Finished over the
+complete transcript hash before any application frame is exchanged, so a
+tampered, truncated or otherwise incomplete handshake never admits a peer.
+The negotiated protocol version, cipher suite, key establishment group,
+certificate type and ALPN are re-checked per session; the connection fails
+closed on any mismatch.
+
 - persistent identity seed can be loaded or created,
 - peers can be pinned by node id and public key,
 - clients can require an expected primary node id.

@@ -68,10 +68,21 @@ namespace akkaradb::engine::cluster {
 
     /**
      * TransportMode - Network transport used by replication links.
+     *
+     * PLAIN provides neither confidentiality nor peer authentication: node ids
+     * and ACKs are trusted only within trusted networks/processes.  SECURE
+     * negotiates TLS 1.3 with mutual ML-DSA-87 raw public keys and the
+     * standard HKDF-based key schedule, so every traffic key is derived by
+     * the TLS library rather than by an application-level KDF.  A SECURE peer
+     * transitions from unauthenticated to mutually authenticated when the TLS
+     * handshake completes (both Finished messages verified over the handshake
+     * transcript), and the application-layer Hello then binds the
+     * authenticated remote key to the claimed cluster node id before the peer
+     * is admitted.  Connections that fail either step are rejected.
      */
     enum class TransportMode : uint8_t {
         PLAIN = 0, ///< Intentionally unauthenticated; node ids and ACKs are trusted only in trusted networks/processes.
-        SECURE = 1,
+        SECURE = 1, ///< TLS 1.3 mutual authentication; see the enum documentation above.
     };
 
     /**

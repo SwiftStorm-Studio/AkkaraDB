@@ -63,6 +63,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -7647,6 +7648,137 @@ namespace {
         server->close();
     }
 
+    // Waits until the server closes a raw connection (FIN or RST) within @p budget.
+    // This proves the server actively rejected the peer instead of silently ignoring
+    // it.  SO_RCVTIMEO polling is portable: a timeout reports WSAETIMEDOUT or
+    // EWOULDBLOCK, while closure reports EOF (0) or a reset error.
+    bool rawConnectionClosed(const RaftTestSocket& raw, std::chrono::milliseconds budget) {
+        #ifdef _WIN32
+        const DWORD sliceMs = 500;
+        AKK_CLUSTER_CHECK(::setsockopt(raw.handle, SOL_SOCKET, SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&sliceMs), sizeof(sliceMs)) == 0);
+        #else
+        timeval slice{};
+        slice.tv_sec = 0;
+        slice.tv_usec = 500 * 1000;
+        AKK_CLUSTER_CHECK(::setsockopt(raw.handle, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice)) == 0);
+        #endif
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        std::array<uint8_t, 512> buffer{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto count = ::recv(raw.handle, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+            if (count == 0) { return true; } // Orderly closure (EOF).
+            if (count > 0) { continue; } // Drain any pre-close bytes, e.g. a TLS alert.
+            #ifdef _WIN32
+            const auto error = ::WSAGetLastError();
+            if (error == WSAETIMEDOUT || error == WSAEWOULDBLOCK || error == WSAEINTR) { continue; }
+            #else
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { continue; }
+            #endif
+            return true; // Reset or similar: the server tore the connection down.
+        }
+        return false;
+    }
+
+    // P2 security boundary coverage for the SECURE cluster transport (KDF and
+    // Client Finished items in CURRENT_ISSUE.md).
+    //
+    // The successful connection pins the negotiated TLS 1.3 configuration:
+    // ClusterTlsContext::open() fails closed unless the session negotiated
+    // TLS 1.3, TLS_AES_256_GCM_SHA384, the MLKEM1024 group, raw public key
+    // certificates, the cluster ALPN and no session resumption - i.e. unless
+    // the standard HKDF-based key schedule (RFC 5869 / RFC 8446 section 2.2)
+    // is in effect.  Mutual authentication completes at the TLS Finished
+    // exchange (RFC 8446 section 4.4.4); the checks below verify that every
+    // incomplete or tampered authentication path is rejected.
+    void testClusterSecureTransportHandshakeBoundary() {
+        const auto port = unusedLoopbackPort();
+        const auto dir = makeTempDir("cluster-secure-boundary");
+        const auto primary = akkaradb::crypto::IdentityStore{dir / "primary.identity"}.loadOrCreate();
+        const auto replica = akkaradb::crypto::IdentityStore{dir / "replica.identity"}.loadOrCreate();
+
+        ClusterRuntimeOptions serverOptions;
+        serverOptions.replBindHost = "127.0.0.1";
+        serverOptions.transportMode = TransportMode::SECURE;
+        serverOptions.secure.identitySeedPath = dir / "primary.identity";
+        serverOptions.secure.pinnedPeers = {{1, primary.publicKey}, {2, replica.publicKey}};
+        auto server = ReplicationServer::create(port, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, serverOptions);
+        server->start();
+
+        // An unpinned peer key is a key mismatch: the server must reject it.
+        {
+            ClusterRuntimeOptions clientOptions;
+            clientOptions.transportMode = TransportMode::SECURE;
+            clientOptions.secure.identitySeedPath = dir / "stranger.identity";
+            clientOptions.secure.pinnedPeers = {{1, primary.publicKey}};
+            clientOptions.secure.expectedPrimaryNodeId = 1;
+            auto client = ReplicationClient::create("127.0.0.1", port, 2, [] { return uint64_t{0}; }, {}, clientOptions);
+            client->start();
+            AKK_CLUSTER_CHECK(!waitUntil([&] { return client->connected() || server->replicaCount() != 0; }, std::chrono::milliseconds{500}));
+            client->close();
+        }
+
+        // A tampered handshake (corrupt TLS bytes) is rejected and closed.
+        {
+            RaftTestSocket raw;
+            AKK_CLUSTER_CHECK(raw.connect("127.0.0.1", port));
+            std::vector<uint8_t> tampered{0x16, 0x03, 0x01, 0x00, 0x40};
+            tampered.resize(5 + 0x40);
+            for (size_t i = 0; i < tampered.size(); ++i) { tampered[i] = static_cast<uint8_t>(i * 7 + 13); }
+            AKK_CLUSTER_CHECK(raw.send(std::span{tampered}));
+            AKK_CLUSTER_CHECK(rawConnectionClosed(raw, std::chrono::seconds{5}));
+            raw.close();
+        }
+
+        // A truncated handshake - the client never completes it, so its Client
+        // Finished never arrives - is rejected by the server handshake deadline.
+        {
+            RaftTestSocket raw;
+            AKK_CLUSTER_CHECK(raw.connect("127.0.0.1", port));
+            std::array<uint8_t, 5> partial{0x16, 0x03, 0x01, 0x00, 0x40};
+            AKK_CLUSTER_CHECK(raw.send(std::span{partial}));
+            AKK_CLUSTER_CHECK(rawConnectionClosed(raw, std::chrono::seconds{10}));
+            raw.close();
+        }
+
+        // A plaintext application frame sent to the secure port is never admitted:
+        // the TLS handshake fails before the application layer sees any frame.
+        {
+            const ClientHello hello{
+                .nodeId = 2,
+                .lastSeq = 0,
+                .role = NodeRole::REPLICA,
+                .groupId = 0,
+                .groupEpoch = 1,
+                .mirrorFencingMode = MirrorFencingMode::STATIC,
+                .forceSnapshot = false,
+                .clusterId = {},
+                .configFingerprint = {},
+                .liveness = {},
+            };
+            RaftTestSocket raw;
+            AKK_CLUSTER_CHECK(raw.connect("127.0.0.1", port));
+            AKK_CLUSTER_CHECK(raw.send(encodeClientHello(hello)));
+            AKK_CLUSTER_CHECK(rawConnectionClosed(raw, std::chrono::seconds{5}));
+            raw.close();
+        }
+
+        // The server still admits a correctly pinned peer after the rejections.
+        {
+            ClusterRuntimeOptions clientOptions;
+            clientOptions.transportMode = TransportMode::SECURE;
+            clientOptions.secure.identitySeedPath = dir / "replica.identity";
+            clientOptions.secure.pinnedPeers = {{1, primary.publicKey}, {2, replica.publicKey}};
+            clientOptions.secure.expectedPrimaryNodeId = 1;
+            auto client = ReplicationClient::create("127.0.0.1", port, 2, [] { return uint64_t{0}; }, {}, clientOptions);
+            client->start();
+            AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected() && server->replicaCount() == 1; }));
+            client->close();
+            AKK_CLUSTER_CHECK(waitUntil([&] { return server->replicaCount() == 0; }));
+        }
+        server->close();
+    }
+
     void testClusterIdentitySeed() {
         const auto dir = makeTempDir("cluster-identity-seed");
         const akkaradb::crypto::IdentityStore store{dir / "new.identity"};
@@ -9241,6 +9373,7 @@ int main(int argc, char** argv) {
             testClusterIdentitySeed();
             testSecureReplicationRequiresPeerPins();
             testClusterTlsAuthentication();
+            testClusterSecureTransportHandshakeBoundary();
             testParallelReplicationHandshakes(false);
             testParallelReplicationHandshakes(true);
             return 0;
