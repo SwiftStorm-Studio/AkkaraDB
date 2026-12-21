@@ -1427,7 +1427,7 @@ namespace {
             },
             RaidOptions{.preset = RaidPreset::RAID5, .dataShards = 2},
             AckPolicy{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             testClusterId(9192),
         };
     }
@@ -1446,6 +1446,19 @@ namespace {
         options.cluster.runtime.stripeReadCoordinatorMode = StripeReadCoordinatorMode::LOCAL_COORDINATOR;
         writeNodeIdFile(options.paths.dataDir / "node.id", id);
         return options;
+    }
+
+    void waitForRaid5Ready(akkaradb::engine::AkkEngine& first, akkaradb::engine::AkkEngine& second,
+                           akkaradb::engine::AkkEngine& third) {
+        // An elected metadata leader and established shard connections are
+        // required before the first write can safely publish its metadata.
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            const auto a = first.stats().cluster;
+            const auto leader = a.stripeMetadataLeaderNodeId;
+            return leader != 0 && second.stats().cluster.stripeMetadataLeaderNodeId == leader &&
+                third.stats().cluster.stripeMetadataLeaderNodeId == leader && a.peers.size() == 2 &&
+                std::ranges::all_of(a.peers, [](const auto& peer) { return peer.connected; });
+        }, std::chrono::seconds{30}));
     }
 
     void testRaid5PresetDegradedWriteAndRead() {
@@ -1479,10 +1492,8 @@ namespace {
         auto n1 = akkaradb::engine::AkkEngine::open(raid5StorageOptions(dir, 1));
         auto n2 = akkaradb::engine::AkkEngine::open(raid5StorageOptions(dir, 2));
         auto n3 = akkaradb::engine::AkkEngine::open(raid5StorageOptions(dir, 3));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("raid5-full")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForRaid5Ready(*n1, *n2, *n3);
+        n1->put(bytesOf(key), bytesOf("raid5-full"));
 
         n3->close();
         n3.reset();
@@ -1491,12 +1502,11 @@ namespace {
             const auto peer = std::ranges::find(
                 stats.cluster.peers, uint64_t{3}, &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId
             );
-            return peer != stats.cluster.peers.end() && !peer->connected;
-        }));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("raid5-one-node-down")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+            const auto leader = stats.cluster.stripeMetadataLeaderNodeId;
+            return peer != stats.cluster.peers.end() && !peer->connected && leader != 0 && leader != 3 &&
+                n2->stats().cluster.stripeMetadataLeaderNodeId == leader;
+        }, std::chrono::seconds{30}));
+        n1->put(bytesOf(key), bytesOf("raid5-one-node-down"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try {
                 const auto value = engineGet(*n2, key);
@@ -1522,10 +1532,8 @@ namespace {
         auto n3 = engine::AkkEngine::open(optionsFor(3));
         const auto config = raid5StorageConfig();
         const std::string key = keyOwnedBy(config, 1, "stripe-rollback");
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("stripe-old")); return true; }
-            catch (...) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForRaid5Ready(*n1, *n2, *n3);
+        n1->put(bytesOf(key), bytesOf("stripe-old"));
         const auto checkpoint = n2->createClusterCheckpoint();
         n1->put(bytesOf(key), bytesOf("stripe-new"));
         const auto rollback = n3->rollbackTo(checkpoint);
