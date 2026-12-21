@@ -154,7 +154,7 @@ void testRaftSlowForwardResponseDeadline(bool secure) {
     }
     RaftInboundFaultProxy proxy{30411};
     std::atomic<unsigned> executions{0};
-    auto serverOptions = options; serverOptions.replBindHost = "127.0.0.2";
+    auto serverOptions = options; serverOptions.replBindHost = faultProxyBackendHost;
     serverOptions.secure.identitySeedPath = dir / "identity-1";
     auto server = makeRuntime(dir / "n1", config, 1, serverOptions, secure, [&](const ForwardRequest& request) {
         ++executions;

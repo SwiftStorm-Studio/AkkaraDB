@@ -187,18 +187,27 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
     const size_t metadataSize = 78 + 9 * (dataShards + parityShards) * copies;
     const std::vector<uint8_t> intentOverflow(UINT16_MAX - 18 - 13 - metadataSize + 1, 0x69);
     reject([&] { engines[0]->put(intentOverflow, {}); });
-    for (auto& engine : engines) { AKK_CLUSTER_CHECK(engine->get(key) == std::optional{boundary}); }
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        try {
+            for (auto& engine : engines) { if (engine->get(key) != std::optional{boundary}) { return false; } }
+            return true;
+        } catch (const std::runtime_error&) { return false; }
+    }, std::chrono::seconds{30}));
     const std::vector<uint8_t> intentBoundary(UINT16_MAX - 18 - 13 - 2 * metadataSize, 0x62);
     engines[0]->put(intentBoundary, {}); engines[0]->put(intentBoundary, {});
     close(); open();
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { return engines[0]->get(key) == std::optional{boundary}; } catch (...) { return false; }
     }, std::chrono::seconds{20}));
-    for (auto& engine : engines) {
-        AKK_CLUSTER_CHECK(engine->get(key) == std::optional{boundary});
-        AKK_CLUSTER_CHECK(engine->get(intentBoundary) == std::optional{std::vector<uint8_t>{}});
-        AKK_CLUSTER_CHECK(!engine->get(intentOverflow));
-    }
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        try {
+            for (auto& engine : engines) {
+                if (engine->get(key) != std::optional{boundary} ||
+                    engine->get(intentBoundary) != std::optional{std::vector<uint8_t>{}} || engine->get(intentOverflow)) { return false; }
+            }
+            return true;
+        } catch (const std::runtime_error&) { return false; }
+    }, std::chrono::seconds{30}));
     engines[0]->remove(key); engines[0]->put(bytesOf("after-rejection"), bytesOf("healthy"));
     close(); open();
     AKK_CLUSTER_CHECK(waitUntil([&] {

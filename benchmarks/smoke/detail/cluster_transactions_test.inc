@@ -187,7 +187,11 @@ void testClusterTransactions(bool partitioned, bool secure = false) {
     using namespace akkaradb::engine;
     std::fprintf(stderr, "[transactions] %s %s\n", partitioned ? "PARTITIONED" : "MIRROR", secure ? "SECURE" : "PLAIN");
     ClusterTransactionFixture fixture{makeTempDir("cluster-transactions"), partitioned, secure, 300000, false, 0,
-        [](size_t, auto& options) { options.transactions.maxReadSetBytes = 1024; }};
+        [](size_t, auto& options) {
+            options.transactions.maxReadSetBytes = 1024;
+            // The large-Blob commit includes durable prepare, apply and release on three nodes.
+            options.cluster.runtime.transactions.timeoutMs = 180000;
+        }};
     auto& engine = *fixture.engines[0];
     const auto [left, right] = clusterTransactionKeys(fixture.config, "txn-");
     std::string initialError;

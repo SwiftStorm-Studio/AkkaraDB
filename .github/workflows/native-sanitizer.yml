@@ -13,13 +13,13 @@ jobs:
   native-sanitizers:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: native-sanitizers-linux
     steps:
       - uses: actions/checkout@v4
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/sccache-disk-cache
+        with:
+          namespace: sanitizers-${{ runner.os }}-${{ runner.arch }}-clang22
       - name: Install sanitizer toolchain
         run: |
           sudo apt-get update
@@ -42,6 +42,22 @@ jobs:
             akkaradb_aot_query_smoke_test akkaradb_transaction_smoke_test \
             akkaradb_packed_table_mutation_smoke_test akkaradb_immutable_smoke_test \
             akkaradb_cluster_smoke_test
+      - name: Report and stop sccache
+        id: finalize-cache
+        continue-on-error: true
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server > /dev/null
+
+      - name: Save compiler cache
+        if: ${{ steps.compiler-cache.outputs.cache-hit != 'true' && steps.compiler-cache.outputs.cache-key != '' && steps.finalize-cache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/akkaradb-sccache
+          key: ${{ steps.compiler-cache.outputs.cache-key }}
+
       - name: Run sanitized tests
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1

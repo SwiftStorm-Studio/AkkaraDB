@@ -277,7 +277,7 @@ namespace {
                         } else if (operation == "getInto") {
                             if (fixture.engine->getInto(lo, output)) { found = 1; checksum = output.front(); }
                         } else if (operation == "put") { fixture.engine->put(lo, fixture.value); found = 1; }
-                        else if (operation == "tx") { fixture.engine->begin().end(); found = 1; }
+                        else if (operation == "tx") { fixture.engine->begin().commit(); found = 1; }
                         else if (operation == "flush") { fixture.engine->forceFlush(); found = KeyCount; }
                         else { throw std::invalid_argument("unknown operation"); }
                         if (sample) {

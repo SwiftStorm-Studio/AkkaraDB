@@ -14,7 +14,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SCCACHE_GHA_ENABLED: "true"
   LONG_TESTS_REGEX: '^akkaradb_(cluster_transaction_storage_test|cluster_transactions_test|cluster_retained_requests_test|cluster_retained_transactions_test|cluster_queries_test|cluster_partition_raft_test|cluster_transaction_concurrency_test|cluster_transaction_concurrency_secure_test|cluster_transaction_unused_partition_test|cluster_transaction_concurrent_capacity_test|cluster_transaction_recovery_test)$'
 
 jobs:
@@ -30,7 +29,6 @@ jobs:
 
     env:
       BUILD_TYPE: ${{ matrix.build_type }}
-      SCCACHE_GHA_VERSION: native-${{ matrix.os }}-${{ matrix.build_type }}
 
     steps:
       - uses: actions/checkout@v4
@@ -48,8 +46,11 @@ jobs:
         shell: bash
         run: python -m pip install "cmake==4.1.3" "ninja==1.13.0"
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/sccache-disk-cache
+        with:
+          namespace: native-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.build_type }}
 
       - name: Prepare vcpkg binary cache
         if: runner.os == 'Windows'
@@ -157,6 +158,22 @@ jobs:
             akkaradb_tests akkaradb_tls_config_smoke_test akkaradb_jni \
             akkaradb_api_http akkaradb_api_tcp akkaradb_api_grpc
 
+      - name: Report and stop sccache
+        id: finalize-cache
+        continue-on-error: true
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server > /dev/null
+
+      - name: Save compiler cache
+        if: ${{ steps.compiler-cache.outputs.cache-hit != 'true' && steps.compiler-cache.outputs.cache-key != '' && steps.finalize-cache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/akkaradb-sccache
+          key: ${{ steps.compiler-cache.outputs.cache-key }}
+
       - name: Run standard native tests
         shell: bash
         run: |
@@ -187,7 +204,6 @@ jobs:
         build_type: [Debug, Release]
     env:
       BUILD_TYPE: ${{ matrix.build_type }}
-      SCCACHE_GHA_VERSION: native-${{ matrix.os }}-${{ matrix.build_type }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -197,8 +213,11 @@ jobs:
         shell: bash
         run: python -m pip install "cmake==4.1.3" "ninja==1.13.0"
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/sccache-disk-cache
+        with:
+          namespace: native-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.build_type }}
 
       - name: Prepare vcpkg binary cache
         if: runner.os == 'Windows'
@@ -274,7 +293,7 @@ jobs:
           set -euo pipefail
           # System static OpenSSL can pull a non-PIC libz.a into Linux shared builds.
           args=(
-            -S . -B build/native-long -G Ninja
+            -S . -B build/native-ci -G Ninja
             "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
             "-DCMAKE_C_COMPILER=$CI_CC"
             "-DCMAKE_CXX_COMPILER=$CI_CXX"
@@ -298,21 +317,30 @@ jobs:
 
       - name: Build cluster tests
         shell: bash
-        run: cmake --build build/native-long --parallel 8 --target akkaradb_cluster_smoke_test
+        run: cmake --build build/native-ci --parallel 8 --target akkaradb_cluster_smoke_test
+      # The standard job publishes the shared cache. Long tests only restore it.
+      - name: Report and stop sccache
+        id: finalize-cache
+        continue-on-error: true
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server > /dev/null
+
       - name: Run long native tests
         shell: bash
         run: |
           set -euo pipefail
-          ctest --test-dir build/native-long --no-tests=error --parallel 8 \
-            -R "$LONG_TESTS_REGEX" --output-on-failure --output-junit "$PWD/build/native-long/ctest-results.xml"
+          ctest --test-dir build/native-ci --no-tests=error --parallel 8 \
+            -R "$LONG_TESTS_REGEX" --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
       - name: Upload long test results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: native-long-ctest-${{ matrix.os }}-${{ matrix.build_type }}
           path: |
-            build/native-long/ctest-results.xml
-            build/native-long/Testing/Temporary/LastTest.log
-            build/native-long/Testing/Temporary/LastTestsFailed.log
+            build/native-ci/ctest-results.xml
+            build/native-ci/Testing/Temporary/LastTest.log
+            build/native-ci/Testing/Temporary/LastTestsFailed.log
           if-no-files-found: ignore
           retention-days: 7

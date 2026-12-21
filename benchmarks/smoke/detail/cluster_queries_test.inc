@@ -67,12 +67,25 @@ void testNativeClusterQueries(ReplicationMode mode, bool raft, bool secure, bool
         ClusterRouter router{cfg};
         return *nodes[router.writeTargets(bytesOf(key)).front().nodeId - 1];
     };
+    const auto putFor = [&](const std::string& key, const std::string& value) {
+        if (mode != ReplicationMode::STRIPE) { writerFor(key).put(bytesOf(key), bytesOf(value)); return; }
+        // A newly opened shard connection can still be establishing. Retry only
+        // failures known to occur before metadata publication.
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            try { writerFor(key).put(bytesOf(key), bytesOf(value)); return true; }
+            catch (const StripeMetadataUnavailable&) { return false; }
+            catch (const std::runtime_error& error) {
+                if (std::string_view{error.what()}.starts_with("AkkaraEngine: insufficient durable STRIPE placements")) { return false; }
+                throw;
+            }
+        }, std::chrono::seconds{30}));
+    };
     const auto key1 = mode == ReplicationMode::MIRROR ? std::string{"b"} : keyOwnedBy(cfg, 1, "b");
     const auto key2 = mode == ReplicationMode::MIRROR ? std::string{"aa"} : keyOwnedBy(cfg, 2, "aa");
     const auto key3 = mode == ReplicationMode::MIRROR ? std::string{"z"} : keyOwnedBy(cfg, 1, "z");
     std::map<std::string, std::string> expected{{key1, "first"}, {key2, "second"}, {key3, ""}};
     expected.emplace(std::string{"c\0\xff", 3}, "binary-key");
-    for (const auto& [key, value] : expected) { writerFor(key).put(bytesOf(key), bytesOf(value)); }
+    for (const auto& [key, value] : expected) { putFor(key, value); }
     std::fprintf(stderr, "[cluster queries] initial ranges\n");
     const auto scanRows = [&](Engine& engine, std::span<const uint8_t> start = {}, std::span<const uint8_t> end = {}) {
         akkaradb::core::BufferArena arena;
@@ -115,7 +128,7 @@ void testNativeClusterQueries(ReplicationMode mode, bool raft, bool secure, bool
     {
         akkaradb::core::BufferArena arena;
         auto snapshot = n3->scan(arena);
-        writerFor(key1).put(bytesOf(key1), bytesOf("after-open"));
+        putFor(key1, "after-open");
         std::map<std::string, std::string> saved;
         for (const auto& record : snapshot) { saved.emplace(textOf(record.key), textOf(record.value)); }
         AKK_CLUSTER_CHECK(saved == expected);
@@ -124,13 +137,13 @@ void testNativeClusterQueries(ReplicationMode mode, bool raft, bool secure, bool
     // 16-bit size limit, but a complete range may still exceed the frame cap.
     std::string large(raft ? 5 * 1024 * 1024 + 91 : 60 * 1024, 'L'); large[large.size() / 2] = '\0';
     std::fprintf(stderr, "[cluster queries] large values\n");
-    writerFor(key1).put(bytesOf(key1), bytesOf(large));
+    putFor(key1, large);
     writerFor(key2).remove(bytesOf(key2));
     expected[key1] = large; expected.erase(key2);
     if (!raft && !secure) {
         for (unsigned i = 0; i < 70; ++i) {
             const auto key = "query-bulk-" + std::to_string(i);
-            writerFor(key).put(bytesOf(key), bytesOf(large)); expected.emplace(key, large);
+            putFor(key, large); expected.emplace(key, large);
         }
     }
     AKK_CLUSTER_CHECK(n3->count() == expected.size());
@@ -212,7 +225,6 @@ void testNativeQueryLimitsAndLifetime() {
     options.cluster.runtime.transportMode = TransportMode::PLAIN;
     options.cluster.runtime.queryMaxSpoolBytes = 256;
     options.cluster.runtime.queryMaxOpenCursors = 1;
-    options.cluster.runtime.queryCursorIdleTimeoutMs = 100;
     writeNodeIdFile(dir / "node.id", 1);
     auto engine = Engine::open(options);
     Engine* nodes[]{engine.get()};
@@ -223,14 +235,6 @@ void testNativeQueryLimitsAndLifetime() {
         bool rejected = false;
         try { akkaradb::core::BufferArena other; (void)engine->scan(other); } catch (const std::runtime_error&) { rejected = true; }
         AKK_CLUSTER_CHECK(rejected && engine->count() == 1);
-    }
-    {
-        akkaradb::core::BufferArena arena;
-        auto expired = engine->scan(arena);
-        std::this_thread::sleep_for(std::chrono::milliseconds{150});
-        bool rejected = false;
-        try { (void)expired.begin(); } catch (const std::runtime_error&) { rejected = true; }
-        AKK_CLUSTER_CHECK(rejected);
     }
     engine->put(bytesOf("key"), bytesOf(std::string(400, 'x')));
     bool rejected = false;
@@ -249,6 +253,20 @@ void testNativeQueryLimitsAndLifetime() {
         AKK_CLUSTER_CHECK(closing.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
         closing.get();
     }
+    // Expiry is tested on a separate session so normal operations are not
+    // subject to the deliberately short idle deadline.
+    options.cluster.runtime.queryCursorIdleTimeoutMs = 100;
+    engine = Engine::open(options);
+    AKK_CLUSTER_CHECK(waitUntil([&] { return engine->stats().cluster.role == static_cast<uint32_t>(NodeRole::PRIMARY); }, std::chrono::seconds{20}));
+    {
+        akkaradb::core::BufferArena arena;
+        auto expired = engine->scan(arena);
+        std::this_thread::sleep_for(std::chrono::milliseconds{150});
+        bool rejected = false;
+        try { (void)expired.begin(); } catch (const std::runtime_error&) { rejected = true; }
+        AKK_CLUSTER_CHECK(rejected);
+    }
+    engine->close();
 }
 
 void runNativeClusterQueryTests() {

@@ -571,7 +571,7 @@ void testMirrorLocalAcceptanceLoss() {
         opt.components.clusterEnabled = true;
         opt.cluster.config = config;
         opt.cluster.runtime.transportMode = TransportMode::PLAIN;
-        opt.cluster.runtime.replBindHost = "127.0.0.2";
+        opt.cluster.runtime.replBindHost = faultProxyBackendHost;
         opt.cluster.runtime.routingMode = ClusterRoutingMode::FORWARD;
         opt.cluster.runtime.readMode = ClusterReadMode::OWNER_LINEARIZABLE;
         opt.cluster.runtime.raftHeartbeatIntervalMs = 30;
@@ -653,14 +653,13 @@ void testMirrorOnlineRetainsHistory() {
         return engines[0]->stats().cluster.snapshotIndex != 0 && engines[1]->stats().cluster.snapshotIndex != 0;
     }, 10s));
     const auto owner = static_cast<size_t>(before.back().sourceNodeId - 1);
+    // Start reconfiguration before the joining holder is available. Heartbeats
+    // must preserve its catch-up state while it starts.
+    auto migration = std::async(std::launch::async, [&] { engines[owner]->reconfigureCluster(configFor(false, true)); });
+    AKK_CLUSTER_CHECK(migration.wait_for(250ms) == std::future_status::timeout);
     open(2);
-    std::string migrationError;
-    const bool migrated = waitUntil([&] {
-        try { engines[owner]->reconfigureCluster(configFor(false, true)); return true; }
-        catch (const std::exception& e) { migrationError = e.what(); return false; }
-    }, 20s);
-    if (!migrated) { std::fprintf(stderr, "[mirror migration] %s\n", migrationError.c_str()); }
-    AKK_CLUSTER_CHECK(migrated);
+    AKK_CLUSTER_CHECK(migration.wait_for(45s) == std::future_status::ready);
+    migration.get();
     const auto after = akk_test::collectHistory(engines[2]->history(key));
     AKK_CLUSTER_CHECK(after.size() == before.size());
     for (size_t i = 0; i < before.size(); ++i) {

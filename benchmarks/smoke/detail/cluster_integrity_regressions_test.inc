@@ -164,13 +164,21 @@ void testStripeAuthorityHistoryReclamation(bool secure, unsigned historyPlacemen
     auto pinned = historyPlacement == 0 ? engines[0]->scan(arena) : akkaradb::core::ArenaGenerator<AkkEngine::ScanRecordView>{};
     engines[0]->put(bytesOf(key), bytesOf("new-value"));
     if (historyPlacement == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{600});
-        for (size_t i = 0; i < 3; ++i) { AKK_CLUSTER_CHECK(stripeInternalCounts(*engines[i]).first == 2); }
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            for (size_t i = 0; i < 3; ++i) { if (stripeInternalCounts(*engines[i]).first != 2) { return false; } }
+            return true;
+        }, std::chrono::seconds{30}));
         auto position = pinned.begin();
         AKK_CLUSTER_CHECK(position != std::default_sentinel && textOf(position->value) == "old-value");
         pinned = {};
     }
-    const bool collected = waitUntil([&] { return stripeInternalCounts(*engines[0]).second == 0; }, std::chrono::seconds{15});
+    const bool collected = waitUntil([&] {
+        if (stripeInternalCounts(*engines[0]).second != 0) { return false; }
+        for (size_t i = 0; i < 3; ++i) {
+            if (stripeInternalCounts(*engines[i]).first != (historyPlacement ? 2 : 1)) { return false; }
+        }
+        return true;
+    }, std::chrono::seconds{30});
     if (!collected) { for (size_t i = 0; i < engines.size(); ++i) {
         const auto state = integrityWriteGate->runtimes[i]->stripeMetadataRaftStats();
         const auto counts = stripeInternalCounts(*engines[i]);

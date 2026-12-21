@@ -12,7 +12,7 @@
         constexpr uint16_t port = 24990;
         ClusterRuntimeOptions options;
         options.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
-        options.replBindHost = "127.0.0.2";
+        options.replBindHost = faultProxyBackendHost;
         options.replicationLiveness = {.heartbeatIntervalMs = 100, .peerTimeoutMs = 600};
         if (secure) {
             for (uint64_t id : {1, 2}) {
@@ -123,7 +123,7 @@
         constexpr uint16_t port = 24995;
         ClusterRuntimeOptions options;
         options.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
-        options.replBindHost = "127.0.0.2";
+        options.replBindHost = faultProxyBackendHost;
         options.replicationLiveness = {.heartbeatIntervalMs = 100, .peerTimeoutMs = 4000};
         options.transfer.thresholdBytes = 4096; options.transfer.chunkBytes = 8192;
         options.transfer.spoolDirectory = dir / "spools";
@@ -169,7 +169,7 @@
         options.clusterGroupId = 9551; options.clusterGroupEpoch = 1;
         options.replicationLiveness = {.heartbeatIntervalMs = 100, .peerTimeoutMs = 600};
         options.replicationClusterId = config.clusterId(); options.replicationConfigFingerprint = config.replicationFingerprint();
-        auto peerOptions = options; peerOptions.replBindHost = "127.0.0.2";
+        auto peerOptions = options; peerOptions.replBindHost = faultProxyBackendHost;
         auto peer = ReplicationServer::create(24992, 2, [] { return uint64_t{0}; }, {}, {}, 1, {1}, peerOptions);
         peer->start();
         RaftInboundFaultProxy proxy{24992}; proxy.setBlocked(false);

@@ -190,7 +190,7 @@ namespace {
         InterruptWait() {
             struct sigaction action{};
             action.sa_handler = onAlarm;
-            ::sigemptyset(&action.sa_mask);
+            sigemptyset(&action.sa_mask);
             require(::sigaction(SIGALRM, &action, &previous_) == 0, "sigaction failed");
             itimerval timer{};
             timer.it_value.tv_usec = 5000;

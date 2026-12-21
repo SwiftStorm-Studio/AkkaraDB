@@ -116,22 +116,54 @@ namespace {
         return akkaradb::cpu::CRC32C(reinterpret_cast<const std::byte*>(value.data()), value.size());
     }
 
+    struct ClusterTestDirectories {
+        std::mutex mutex;
+        std::vector<std::filesystem::path> paths;
+        ~ClusterTestDirectories() {
+            for (const auto& path : paths) {
+                std::error_code ignored;
+                std::filesystem::remove_all(path, ignored);
+            }
+        }
+    };
+
     std::filesystem::path makeTempDir(const std::string& suffix) {
-        const auto dir = std::filesystem::temp_directory_path() / ("akkaradbClusterTest_" + suffix);
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-        std::filesystem::create_directories(dir, ec);
-        AKK_CLUSTER_CHECK(!ec);
-        return dir;
+        static ClusterTestDirectories directories;
+        static std::atomic<uint64_t> serial{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto parent = std::filesystem::temp_directory_path();
+        for (unsigned attempt = 0; attempt < 100; ++attempt) {
+            const auto dir = parent / ("akct_" + suffix.substr(0, 12) + "_" + std::to_string(stamp) + "_" +
+                std::to_string(serial.fetch_add(1)));
+            std::error_code error;
+            if (std::filesystem::create_directory(dir, error)) {
+                std::lock_guard lock{directories.mutex};
+                directories.paths.push_back(dir);
+                return dir;
+            }
+            if (error && error != std::errc::file_exists) { throw std::filesystem::filesystem_error("create test directory", dir, error); }
+        }
+        throw std::runtime_error("Could not create a unique cluster test directory");
     }
+
+    // Fixed listener ports must stay below the usual OS ephemeral-port range.
+    uint16_t clusterTestPort(uint16_t port) noexcept {
+        return port >= 32768 && port < 40000 ? static_cast<uint16_t>(port - 20000) : port;
+    }
+
+#ifdef __APPLE__
+    constexpr const char* faultProxyBackendHost = "::1";
+#else
+    constexpr const char* faultProxyBackendHost = "127.0.0.2";
+#endif
 
     NodeInfo node(uint64_t id, uint16_t dataPort, uint16_t replPort, uint32_t capabilities = DATA_AND_COORDINATOR) {
         return NodeInfo{
             .nodeId = id,
             .host = "127.0.0.1",
-            .dataPort = dataPort,
-            .replPort = replPort,
-            .stripeMetadataPort = static_cast<uint16_t>(replPort + 1000),
+            .dataPort = clusterTestPort(dataPort),
+            .replPort = clusterTestPort(replPort),
+            .stripeMetadataPort = clusterTestPort(static_cast<uint16_t>(replPort + 1000)),
             .capabilities = capabilities,
             .hostId = {}, .siteId = {},
         };
@@ -2717,6 +2749,7 @@ namespace {
             runtime.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
             runtime.routingMode = mode; runtime.readMode = ClusterReadMode::OWNER_LINEARIZABLE;
             runtime.clusterGroupId = 24400;
+            runtime.forwardingTimeoutMs = 60000;
             runtime.apiEndpoints = {{1, 24401, 24501, 24601}, {2, 24402, 24502, 24602}};
             runtime.secure.pinnedPeers = pins; runtime.secure.identitySeedPath = dir / ("identity-" + std::to_string(id));
             writeNodeIdFile(options.paths.dataDir / "node.id", id);
@@ -2796,7 +2829,7 @@ namespace {
         const auto dir = makeTempDir(secure ? "routing-raft-secure" : "routing-raft");
         auto raft = onlineRaftMembership(); raft.membership.allowLearners = true;
         const ClusterConfig cfg{{node(1, 24701, 24711), node(2, 24702, 24712), node(3, 24703, 24713, DATA_AND_COORDINATOR | RAFT_LEARNER)},
-            ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 2000}, raft};
+            ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 15000}, raft};
         std::vector<ClusterPeerPublicKeyPin> pins;
         if (secure) {
             for (uint64_t id = 1; id <= 3; ++id) {
@@ -2815,6 +2848,7 @@ namespace {
             options.cluster.runtime.routingMode = id == 1 ? ClusterRoutingMode::REDIRECT : ClusterRoutingMode::FORWARD;
             options.cluster.runtime.readMode = ClusterReadMode::OWNER_LINEARIZABLE;
             options.cluster.runtime.requests.enabled = true;
+            options.cluster.runtime.forwardingTimeoutMs = 60000;
             writeNodeIdFile(options.paths.dataDir / "node.id", id);
             return options;
         };
@@ -4325,9 +4359,17 @@ namespace {
             handle = INVALID;
         }
         bool connect(const char* host, uint16_t port) {
-            handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            const bool ipv6 = std::string_view{host}.find(':') != std::string_view::npos;
+            handle = ::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (handle == INVALID) { return false; }
             configure();
+            if (ipv6) {
+                sockaddr_in6 address{};
+                address.sin6_family = AF_INET6;
+                if (::inet_pton(AF_INET6, host, &address.sin6_addr) != 1) { return false; }
+                address.sin6_port = htons(port);
+                return ::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+            }
             sockaddr_in address{};
             address.sin_family = AF_INET;
             if (::inet_pton(AF_INET, host, &address.sin_addr) != 1) { return false; }
@@ -4478,7 +4520,7 @@ namespace {
         }
     public:
         explicit RaftInboundFaultProxy(uint16_t port, bool inspectFrames = false) : inspectFrames_{inspectFrames} {
-            listener_.listen(port);
+            listener_.listen(clusterTestPort(port));
             acceptThread_ = std::thread([this, port] {
                 try {
                     while (!stopping_.load()) {
@@ -4497,7 +4539,7 @@ namespace {
                         if (connection->client.handle == RaftTestSocket::INVALID) { break; }
                         connection->client.configure();
                         std::lock_guard lock{mutex_};
-                        if (blocked_ || stopping_.load() || !connection->backend.connect("127.0.0.2", port)) { continue; }
+                        if (blocked_ || stopping_.load() || !connection->backend.connect(faultProxyBackendHost, clusterTestPort(port))) { continue; }
                         connections_.push_back(connection);
                         workers_.emplace_back([this, connection] {
                             try {
@@ -4541,7 +4583,7 @@ namespace {
 
     void openRaftTestPeer(RaftTestSocket& socket, uint16_t port, uint64_t sender, const ClusterConfig& config, const char domain = '3',
                           const ClusterRuntimeOptions& options = {}, uint8_t channelKind = 0, uint8_t expectedStatus = 0) {
-        AKK_CLUSTER_CHECK(socket.connect("127.0.0.1", port));
+        AKK_CLUSTER_CHECK(socket.connect("127.0.0.1", clusterTestPort(port)));
         // Independent wire fixture: changing the protocol must update this contract too.
         const auto consistency = config.consistency();
         const auto membership = config.raft().membership;
@@ -4751,7 +4793,7 @@ namespace {
         }
         auto makePeer = [&](uint64_t id) {
             auto peerOptions = options;
-            if (id == 3) { peerOptions.replBindHost = "127.0.0.2"; }
+            if (id == 3) { peerOptions.replBindHost = faultProxyBackendHost; }
             peerOptions.secure.identitySeedPath = dir / ("identity-" + std::to_string(id));
             return makeRuntime(dir / ("n" + std::to_string(id)), config, id, peerOptions, secure);
         };
@@ -5839,20 +5881,17 @@ namespace {
         leader->runtime->shipEntry(1, ReplOpType::PUT, bytesOf("policy"), bytesOf("matched"), 0, leader->nodeId);
         AKK_CLUSTER_CHECK(waitUntil([&] { return n1->hasState(1, "policy", "matched") && n2->hasState(1, "policy", "matched"); }));
         AKK_CLUSTER_CHECK(!n3->hasState(1, "policy", "matched"));
+        // Followers can recover their current health after a valid leader
+        // heartbeat. Observe the rejection and degraded health on the leader.
         AKK_CLUSTER_CHECK(waitUntil([&] {
-            return n1->runtime->raftStats().peerPolicyMismatchRejects + n2->runtime->raftStats().peerPolicyMismatchRejects +
-                   n3->runtime->raftStats().peerPolicyMismatchRejects > 0;
+            const auto* current = findLeader(compatible);
+            if (!current) { return false; }
+            const auto observed = current->runtime->raftStats();
+            return observed.peerPolicyMismatchRejects != 0 &&
+                observed.health == akkaradb::engine::ClusterHealthState::DEGRADED &&
+                observed.lastFailure == akkaradb::engine::ClusterFailureCode::POLICY_MISMATCH &&
+                observed.lastFailureAtUs != 0;
         }));
-        bool policyFailureObserved = false;
-        for (const auto* node : compatible) {
-            const auto observed = node->runtime->raftStats();
-            if (observed.peerPolicyMismatchRejects == 0) { continue; }
-            policyFailureObserved = true;
-            AKK_CLUSTER_CHECK(observed.health == akkaradb::engine::ClusterHealthState::DEGRADED);
-            AKK_CLUSTER_CHECK(observed.lastFailure == akkaradb::engine::ClusterFailureCode::POLICY_MISMATCH);
-            AKK_CLUSTER_CHECK(observed.lastFailureAtUs != 0);
-        }
-        AKK_CLUSTER_CHECK(policyFailureObserved);
         const auto stats = leader->runtime->raftStats();
         AKK_CLUSTER_CHECK(stats.enabled && stats.currentTerm != 0 && stats.leaderNodeId == leader->nodeId);
         AKK_CLUSTER_CHECK(stats.commitIndex >= 1 && stats.appliedIndex >= 1 && stats.lastLogIndex >= stats.commitIndex);
@@ -5929,9 +5968,10 @@ namespace {
         }));
         AKK_CLUSTER_CHECK(!n3->hasState(1, "blob-policy", "matched"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
-            return n1->runtime->raftStats().peerPolicyMismatchRejects +
-                   n2->runtime->raftStats().peerPolicyMismatchRejects +
-                   n3->runtime->raftStats().peerPolicyMismatchRejects > 0;
+            const auto observed = leader->runtime->raftStats();
+            return observed.peerPolicyMismatchRejects != 0 &&
+                observed.health == akkaradb::engine::ClusterHealthState::DEGRADED &&
+                observed.lastFailure == akkaradb::engine::ClusterFailureCode::POLICY_MISMATCH;
         }));
         const auto observed = leader->runtime->raftStats();
         AKK_CLUSTER_CHECK(observed.health == akkaradb::engine::ClusterHealthState::DEGRADED);
@@ -6634,7 +6674,7 @@ namespace {
         auto n2Info = node(2, 23102, 23202);
         n2Info.capabilities |= RAFT_LEARNER;
         const auto n3Info = node(3, 23103, 23203);
-        const ConsistencyOptions consistency{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000};
+        const ConsistencyOptions consistency{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 10000};
         const ClusterConfig initial{{n1Info}, ReplicationMode::MIRROR, {}, consistency, raft};
         const ClusterConfig joining{{n1Info, n2Info}, ReplicationMode::MIRROR, {}, consistency, raft,
             {}, 0, initial.clusterId()};

@@ -10,6 +10,9 @@
 // jni/AkkaraJni.cpp
 #include "akk/engine/detail/ProtocolBulkWriter.hpp"
 #include "akkaradb/AkkaraDB.hpp"
+#include "akkaradb/JvmQueryModule.hpp"
+#include "akk/core/utils/DynamicLibrary.hpp"
+#include <map>
 
 #include <jni.h>
 
@@ -57,9 +60,11 @@ namespace {
     #include "detail/JavaObjects.inc"
     #include "detail/StatsObjects.inc"
     #include "detail/OptionsPayload.inc"
+    #include "detail/JvmQueryModules.inc"
 }
 
 extern "C" {
+    #include "detail/NativeExportsQueryModules.inc"
     #include "detail/NativeExportsTransactions.inc"
     #include "detail/NativeExportsTable.inc"
     #include "detail/NativeExportsEngine.inc"

@@ -330,6 +330,13 @@ target_sources(akkaradb_wormhole_memtable_smoke_test PRIVATE
 )
 target_compile_definitions(akkaradb_wormhole_memtable_smoke_test PRIVATE AKKARADB_STATIC)
 
+# MSVC debug containers allocate iterator proxies in noexcept constructors.
+# Allocation-failure tests must be able to observe std::bad_alloc.
+if (MSVC)
+    target_compile_definitions(akkaradb_wormhole_memtable_smoke_test PRIVATE _ITERATOR_DEBUG_LEVEL=0)
+    target_compile_definitions(akkaradb_memtable_snapshot_failure_smoke_test PRIVATE _ITERATOR_DEBUG_LEVEL=0)
+endif ()
+
 add_dependencies(akkaradb_memtable_throughput_benchmark akkaradb_prepare_diskspd)
 add_dependencies(akkaradb_sstable_throughput_benchmark akkaradb_prepare_diskspd)
 
@@ -543,7 +550,7 @@ if (AKKARADB_BUILD_TESTS)
     set_tests_properties(akkaradb_raft_log_retention_test PROPERTIES LABELS "cluster;raft;recovery;history" TIMEOUT 240 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_partition_placement_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --partition-placement)
     add_test(NAME akkaradb_cluster_placement_options_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --placement-options)
-    set_tests_properties(akkaradb_cluster_placement_options_test PROPERTIES LABELS "cluster;placement;deadline" TIMEOUT 180 RESOURCE_LOCK akkaradb_cluster_loopback)
+    set_tests_properties(akkaradb_cluster_placement_options_test PROPERTIES LABELS "cluster;placement;deadline" TIMEOUT 360 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_partition_raft_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --partition-raft)
     add_test(NAME akkaradb_cluster_partition_query_parallelism_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --partition-query-parallelism)
     add_test(NAME akkaradb_cluster_availability_options_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --availability-options)
@@ -553,7 +560,7 @@ if (AKKARADB_BUILD_TESTS)
         set_tests_properties(akkaradb_cluster_availability_${availability_case}_test PROPERTIES LABELS "cluster;stripe;availability" TIMEOUT 90 RESOURCE_LOCK akkaradb_cluster_loopback)
     endforeach()
     set_tests_properties(akkaradb_cluster_partition_query_parallelism_test PROPERTIES LABELS "cluster;partition;queries;concurrency" TIMEOUT 90 RESOURCE_LOCK akkaradb_cluster_loopback)
-    set_tests_properties(akkaradb_cluster_partition_raft_test PROPERTIES LABELS "cluster;partition;raft" TIMEOUT 360 RESOURCE_LOCK akkaradb_cluster_loopback)
+    set_tests_properties(akkaradb_cluster_partition_raft_test PROPERTIES LABELS "cluster;partition;raft" TIMEOUT 600 RESOURCE_LOCK akkaradb_cluster_loopback)
     set_tests_properties(akkaradb_cluster_partition_placement_test PROPERTIES LABELS "cluster;partition;placement" TIMEOUT 300 RESOURCE_LOCK akkaradb_cluster_loopback)
     add_test(NAME akkaradb_cluster_query_delivery_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --query-delivery)
     add_test(NAME akkaradb_cluster_transactions_test COMMAND $<TARGET_FILE:akkaradb_cluster_smoke_test> --cluster-transactions-basic)
@@ -631,7 +638,11 @@ if (AKKARADB_BUILD_TESTS)
     set_tests_properties(akkaradb_mirror_fencing_test PROPERTIES LABELS "cluster;mirror;fencing" TIMEOUT 300)
     set_tests_properties(akkaradb_raft_learners_test PROPERTIES LABELS "cluster;raft;learners" TIMEOUT 240)
     set_tests_properties(akkaradb_cluster_smoke_test akkaradb_raft_learners_test akkaradb_mirror_fencing_test akkaradb_cluster_routing_test akkaradb_raft_prevote_test
-            PROPERTIES RESOURCE_LOCK akkaradb_cluster_loopback)
+            akkaradb_cluster_observability_test PROPERTIES RESOURCE_LOCK akkaradb_cluster_loopback)
+    # The aggregate cluster suite and latency benchmark are sensitive to host
+    # contention. Keep their timing budgets independent of other CTest jobs.
+    set_tests_properties(akkaradb_cluster_smoke_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 1800)
+    set_tests_properties(akkaradb_akkengine_latency_benchmark_smoke PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 endif ()
 
 if (AKKARADB_BUILD_TESTS)

@@ -23,7 +23,7 @@ namespace {
 
     struct Record {
         uint64_t id;
-        akkaradb::Immutable<std::string> value;
+        ImmutableString value;
     };
 
 
@@ -82,17 +82,17 @@ namespace {
     }
 
     void testNestedDecodeInto() {
-        using Value = akkaradb::Immutable<std::string>;
+        using Value = ImmutableString;
         struct Nested {
             std::optional<Value> optional;
             std::array<Value, 1> array;
             std::pair<Value, int32_t> pair;
             std::tuple<Value, int32_t> tuple;
         };
-        const auto encode = [](const char* text, int32_t number) {
+        const auto encode = [](const char* value, int32_t number) {
             return akkaradb::binpack::BinPack::encode(Nested{
-                std::optional<Value>{Value{text}}, {Value{text}},
-                std::pair<Value, int32_t>{Value{text}, number}, std::tuple<Value, int32_t>{Value{text}, number}
+                std::optional<Value>{Value{value}}, {Value{value}},
+                std::pair<Value, int32_t>{Value{value}, number}, std::tuple<Value, int32_t>{Value{value}, number}
             });
         };
         const auto first = encode("one", 1);
