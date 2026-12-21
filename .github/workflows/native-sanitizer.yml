@@ -1,0 +1,40 @@
+name: Native sanitizers
+
+on:
+  pull_request:
+  push:
+    branches: [SPECv5]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-sanitizers:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install sanitizer toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-22 g++-16 libclang-rt-22-dev ninja-build libssl-dev
+      - name: Configure ASan and UBSan
+        run: |
+          cmake --preset linux-sanitizers -G Ninja -B "$RUNNER_TEMP/akkara-sanitizers" \
+            -DCMAKE_C_COMPILER=clang-22 -DCMAKE_CXX_COMPILER=clang++-22 \
+            -DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16 \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DAKKARADB_WARNINGS_AS_ERRORS=OFF
+      - name: Build sanitized tests
+        run: |
+          cmake --build "$RUNNER_TEMP/akkara-sanitizers" --parallel 2 --target \
+            akkaradb_aot_query_smoke_test akkaradb_transaction_smoke_test \
+            akkaradb_packed_table_mutation_smoke_test akkaradb_immutable_smoke_test \
+            akkaradb_cluster_smoke_test
+      - name: Run sanitized tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/akkara-sanitizers" --no-tests=error --output-on-failure \
+            -R '^akkaradb_(aot_query_smoke_test|transaction_smoke_test|packed_table_mutation_smoke_test|immutable_smoke_test|cluster_transactions_test|cluster_transaction_concurrency_test|cluster_global_queries_test)$'
