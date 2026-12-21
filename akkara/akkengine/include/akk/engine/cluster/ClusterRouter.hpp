@@ -10,6 +10,7 @@
 // akkengine/include/akk/engine/cluster/ClusterRouter.hpp
 #pragma once
 
+#include "akk/core/memory/AtomicSharedPtr.hpp"
 #include "akk/engine/cluster/AkkClusterRuntimeExport.hpp"
 #include "akk/engine/cluster/ClusterConfig.hpp"
 
@@ -77,6 +78,6 @@ namespace akkaradb::engine::cluster {
             /** Returns PARTITIONED holders in descending score order, owner first. */
             [[nodiscard]] std::vector<NodeInfo> partitionTargets(std::span<const uint8_t> key) const;
 
-            std::atomic<std::shared_ptr<const ClusterConfig>> config_;
+            akkaradb::core::AtomicSharedPtr<const ClusterConfig> config_;
     };
 } // namespace akkaradb::engine::cluster

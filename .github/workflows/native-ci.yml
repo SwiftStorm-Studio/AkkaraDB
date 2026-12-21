@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   LONG_TESTS_REGEX: '^akkaradb_(cluster_transaction_storage_test|cluster_transactions_test|cluster_retained_requests_test|cluster_retained_transactions_test|cluster_queries_test|cluster_partition_raft_test|cluster_transaction_concurrency_test|cluster_transaction_concurrency_secure_test|cluster_transaction_unused_partition_test|cluster_transaction_concurrent_capacity_test|cluster_transaction_recovery_test)$'
 

@@ -12,7 +12,7 @@
 std::vector<std::shared_ptr<AkkEngine>> partitionEngines;
 mutable std::shared_mutex partitionEnginesMu;
 std::unique_ptr<cluster::detail::BoundedExecutor> partitionQueryExecutor;
-std::atomic<std::shared_ptr<const cluster::ClusterConfig>> livePlacement;
+akkaradb::core::AtomicSharedPtr<const cluster::ClusterConfig> livePlacement;
 std::timed_mutex clusterReconfigurationMu;
 std::timed_mutex partitionCreationMu;
 std::atomic<uint64_t> activePlacementGeneration{1};

@@ -8,6 +8,7 @@
  */
 
 // akkengine/src/engine/memtable/MemTable.cpp
+#include "akk/core/memory/AtomicSharedPtr.hpp"
 #include "akk/engine/memtable/MemTable.hpp"
 
 #include <algorithm>
@@ -403,7 +404,7 @@ namespace akkaradb::engine::memtable {
                 using PublishedTables = ReadState;
 
                 std::deque<Immutable> immutables;
-                std::atomic<std::shared_ptr<const PublishedTables>> published;
+                akkaradb::core::AtomicSharedPtr<const PublishedTables> published;
                 std::atomic<const PublishedTables*> pointReadSource{nullptr};
                 mutable RetirementMutex retirementMutex;
                 mutable std::shared_ptr<const PublishedTables> retired;

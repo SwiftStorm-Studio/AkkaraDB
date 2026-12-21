@@ -128,6 +128,7 @@ if (TARGET akkaradb_api AND TARGET akkaradb_api_tcp)
 endif ()
 
 set(AKKARADB_COMMON_TEST_TARGETS
+        akkaradb_atomic_shared_ptr_smoke_test|benchmarks/smoke/atomic_shared_ptr_smoke_test.cpp
         akkaradb_transaction_smoke_test|benchmarks/smoke/transaction_smoke_test.cpp
         akkaradb_arena_smoke_test|benchmarks/smoke/arena_smoke_test.cpp
         akkaradb_socket_smoke_test|benchmarks/smoke/socket_smoke_test.cpp
@@ -374,6 +375,7 @@ if (WIN32 AND BUILD_SHARED_LIBS)
 endif()
 
 set(AKKARADB_SMOKE_TEST_TARGETS
+        akkaradb_atomic_shared_ptr_smoke_test
         akkaradb_bptree_key_search_smoke_test
         akkaradb_bptree_insertion_failure_smoke_test
         akkaradb_art_memtable_regression_test
