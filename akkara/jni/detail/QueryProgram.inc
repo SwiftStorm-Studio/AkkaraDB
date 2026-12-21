@@ -38,9 +38,13 @@ struct RuntimeBytecodeQuery {
         }
         case 0x0B: {
             const auto count = in.u32();
-            std::vector<std::pair<Value, Value>> values;
+            std::vector<ValueEntry> values;
             values.reserve(count);
-            for (uint32_t i = 0; i < count; ++i) { values.emplace_back(parseLiteral(in), parseLiteral(in)); }
+            for (uint32_t i = 0; i < count; ++i) {
+                auto key = parseLiteral(in);
+                auto value = parseLiteral(in);
+                values.push_back({std::move(key), std::move(value)});
+            }
             return Value::mapValue(std::move(values));
         }
         default: throw std::runtime_error("Unknown AkkaraDB portable query literal tag");

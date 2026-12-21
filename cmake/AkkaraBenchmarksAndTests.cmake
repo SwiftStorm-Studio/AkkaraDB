@@ -113,7 +113,11 @@ if (TARGET akkaradb_api AND TARGET akkaradb_api_tcp)
     target_link_libraries(akkaradb_tcp_api_throughput_benchmark PRIVATE akkaradb akkaradb_api akkaradb_api_tcp)
     if (TARGET akkaradb_api_grpc AND DEFINED AKKARADB_GRPC_GENERATED_SOURCES AND DEFINED AKKARADB_GRPC_GENERATED_DIR)
         target_sources(akkaradb_api_server_smoke_test PRIVATE ${AKKARADB_GRPC_GENERATED_SOURCES})
-        target_include_directories(akkaradb_api_server_smoke_test PRIVATE ${AKKARADB_GRPC_GENERATED_DIR})
+        target_include_directories(akkaradb_api_server_smoke_test SYSTEM PRIVATE
+                ${AKKARADB_GRPC_GENERATED_DIR}
+                "$<TARGET_PROPERTY:${AKKARADB_GRPCPP_TARGET},INTERFACE_INCLUDE_DIRECTORIES>"
+                "$<TARGET_PROPERTY:${AKKARADB_PROTOBUF_TARGET},INTERFACE_INCLUDE_DIRECTORIES>"
+        )
         target_link_libraries(akkaradb_api_server_smoke_test PRIVATE akkaradb_api_grpc ${AKKARADB_GRPCPP_TARGET} ${AKKARADB_PROTOBUF_TARGET})
         target_compile_definitions(akkaradb_api_server_smoke_test PRIVATE AKKARADB_TEST_HAS_GRPC)
         add_dependencies(akkaradb_api_server_smoke_test akkaradb_grpc_codegen)

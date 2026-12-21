@@ -250,7 +250,7 @@ namespace akkaradb::engine::cluster {
     };
 
     /** Transient loss of the STRIPE metadata-Raft leader or quorum. */
-    class StripeMetadataUnavailable final : public std::runtime_error {
+    class AKDB_API StripeMetadataUnavailable final : public std::runtime_error {
         public:
             using std::runtime_error::runtime_error;
     };
