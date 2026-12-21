@@ -42,6 +42,9 @@
 #ifdef _WIN32
 #include <io.h>
 #else
+#if defined(__APPLE__)
+#include <fcntl.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -97,6 +100,8 @@ namespace akkaradb::engine::wal {
             if (f == nullptr) { return; }
             #ifdef _WIN32
             if (_commit(_fileno(f)) != 0) { throw std::runtime_error("WAL fdatasync failed"); }
+            #elif defined(__APPLE__)
+            if (::fcntl(::fileno(f), F_FULLFSYNC) != 0) { throw std::runtime_error("WAL sync failed"); }
             #else
             if (::fdatasync(fileno(f)) != 0) { throw std::runtime_error("WAL fdatasync failed"); }
             #endif

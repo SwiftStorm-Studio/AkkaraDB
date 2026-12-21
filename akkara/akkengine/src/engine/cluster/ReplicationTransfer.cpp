@@ -452,6 +452,8 @@ namespace akkaradb::engine::cluster::detail {
             }
 #ifdef _WIN32
             if (!::FlushFileBuffers(file_)) { throw std::runtime_error("replication: spool sync failed"); }
+#elif defined(__APPLE__)
+            if (::fsync(file_) != 0) { throw std::runtime_error("replication: spool sync failed"); }
 #else
             if (::fdatasync(file_) != 0) { throw std::runtime_error("replication: spool sync failed"); }
 #endif

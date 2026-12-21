@@ -292,6 +292,8 @@ namespace {
     static void fdatasyncChecked(FILE* f) {
         #ifdef _WIN32
         if (_commit(_fileno(f)) != 0) { throw std::system_error(errno, std::generic_category(), "VersionLog: fdatasync failed"); }
+        #elif defined(__APPLE__)
+        if (::fcntl(::fileno(f), F_FULLFSYNC) != 0) { throw std::system_error(errno, std::generic_category(), "VersionLog: sync failed"); }
         #else
         if (::fdatasync(::fileno(f)) != 0) { throw std::system_error(errno, std::generic_category(), "VersionLog: fdatasync failed"); }
         #endif
