@@ -20,6 +20,9 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <stdlib.h>
+#endif
 #if defined(__linux__)
 #include <sys/random.h>
 #endif

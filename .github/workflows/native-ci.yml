@@ -52,19 +52,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clang = (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source
-          if (-not $clang) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $vs = & $vswhere -latest -products '*' -property installationPath
-            $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
-          }
-          if (-not (Test-Path $clang)) { throw 'clang-cl.exe was not found' }
+          & "$env:GITHUB_WORKSPACE/.github/ci/setup-clang-windows.ps1"
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static-md --classic
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $root = $env:VCPKG_INSTALLATION_ROOT.Replace('\', '/')
-          $compiler = $clang.Replace('\', '/')
-          "CI_CC=$compiler" >> $env:GITHUB_ENV
-          "CI_CXX=$compiler" >> $env:GITHUB_ENV
           "CI_VCPKG_TOOLCHAIN=$root/scripts/buildsystems/vcpkg.cmake" >> $env:GITHUB_ENV
 
       - name: Set up Linux toolchain and OpenSSL
@@ -74,8 +65,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y clang-22 g++-16 libssl-dev
-          echo 'CI_CC=clang-22' >> "$GITHUB_ENV"
-          echo 'CI_CXX=clang++-22' >> "$GITHUB_ENV"
+          cc="$(command -v clang-22)"
+          cxx="$(command -v clang++-22)"
+          "$cxx" --version | grep -E 'clang version 22\.'
+          dirname "$(readlink -f "$cxx")" >> "$GITHUB_PATH"
+          echo "CI_CC=$cc" >> "$GITHUB_ENV"
+          echo "CI_CXX=$cxx" >> "$GITHUB_ENV"
           echo 'CXXFLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16' >> "$GITHUB_ENV"
 
       - name: Set up macOS toolchain and OpenSSL
@@ -85,6 +80,8 @@ jobs:
           set -euo pipefail
           brew install llvm@22 openssl@3
           llvm="$(brew --prefix llvm@22)"
+          "$llvm/bin/clang++" --version | grep -E 'clang version 22\.'
+          echo "$llvm/bin" >> "$GITHUB_PATH"
           echo "CI_CC=$llvm/bin/clang" >> "$GITHUB_ENV"
           echo "CI_CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
           echo "CI_OPENSSL_ROOT=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
@@ -177,19 +174,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clang = (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source
-          if (-not $clang) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $vs = & $vswhere -latest -products '*' -property installationPath
-            $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
-          }
-          if (-not (Test-Path $clang)) { throw 'clang-cl.exe was not found' }
+          & "$env:GITHUB_WORKSPACE/.github/ci/setup-clang-windows.ps1"
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static-md --classic
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $root = $env:VCPKG_INSTALLATION_ROOT.Replace('\', '/')
-          $compiler = $clang.Replace('\', '/')
-          "CI_CC=$compiler" >> $env:GITHUB_ENV
-          "CI_CXX=$compiler" >> $env:GITHUB_ENV
           "CI_VCPKG_TOOLCHAIN=$root/scripts/buildsystems/vcpkg.cmake" >> $env:GITHUB_ENV
 
       - name: Set up Linux toolchain and OpenSSL
@@ -199,8 +187,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y clang-22 g++-16 libssl-dev
-          echo 'CI_CC=clang-22' >> "$GITHUB_ENV"
-          echo 'CI_CXX=clang++-22' >> "$GITHUB_ENV"
+          cc="$(command -v clang-22)"
+          cxx="$(command -v clang++-22)"
+          "$cxx" --version | grep -E 'clang version 22\.'
+          dirname "$(readlink -f "$cxx")" >> "$GITHUB_PATH"
+          echo "CI_CC=$cc" >> "$GITHUB_ENV"
+          echo "CI_CXX=$cxx" >> "$GITHUB_ENV"
           echo 'CXXFLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16' >> "$GITHUB_ENV"
 
       - name: Set up macOS toolchain and OpenSSL
@@ -210,6 +202,8 @@ jobs:
           set -euo pipefail
           brew install llvm@22 openssl@3
           llvm="$(brew --prefix llvm@22)"
+          "$llvm/bin/clang++" --version | grep -E 'clang version 22\.'
+          echo "$llvm/bin" >> "$GITHUB_PATH"
           echo "CI_CC=$llvm/bin/clang" >> "$GITHUB_ENV"
           echo "CI_CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
           echo "CI_OPENSSL_ROOT=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"

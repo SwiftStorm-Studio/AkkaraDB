@@ -19,10 +19,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-22 g++-16 libclang-rt-22-dev ninja-build libssl-dev
+      - name: Select Clang 22
+        run: |
+          set -euo pipefail
+          clang++-22 --version | grep -E 'clang version 22\.'
+          dirname "$(readlink -f "$(command -v clang++-22)")" >> "$GITHUB_PATH"
       - name: Configure ASan and UBSan
         run: |
           cmake --preset linux-sanitizers -G Ninja -B "$RUNNER_TEMP/akkara-sanitizers" \
-            -DCMAKE_C_COMPILER=clang-22 -DCMAKE_CXX_COMPILER=clang++-22 \
+            -DCMAKE_C_COMPILER=/usr/bin/clang-22 -DCMAKE_CXX_COMPILER=/usr/bin/clang++-22 \
             -DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16 \
             -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DAKKARADB_WARNINGS_AS_ERRORS=OFF
       - name: Build sanitized tests
