@@ -344,7 +344,7 @@ add_custom_command(TARGET akkaradb_sstable_throughput_benchmark POST_BUILD
         COMMENT "Copying sstable throughput benchmark to dist/native/${AKKARADB_RELEASE_VERSION}"
 )
 
-target_link_libraries(akkaradb_cluster_smoke_test PRIVATE akkaradb_cluster)
+target_link_libraries(akkaradb_cluster_smoke_test PRIVATE akkaradb_cluster OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(akkaradb_cluster_smoke_test PRIVATE ${AKKENGINE_PRIVATE_INCLUDE_DIR})
 target_link_libraries(akkaradb_cluster_observability_test PRIVATE akkaradb_cluster)
 add_custom_target(akkaradb_cluster_soak

@@ -59,6 +59,11 @@
 #include "akk/cpu/CRC32C.hpp"
 #include "akk/crypto/Identity.hpp"
 #include "akk/crypto/Random.hpp"
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/err.h>
+#include <openssl/params.h>
+#include <openssl/ssl.h>
 
 #include <array>
 #include <atomic>
@@ -7680,6 +7685,8 @@ namespace {
         return false;
     }
 
+    #include "detail/cluster_tls_handshake_probe.inc"
+
     // P2 security boundary coverage for the SECURE cluster transport (KDF and
     // Client Finished items in CURRENT_ISSUE.md).
     //
@@ -7705,40 +7712,43 @@ namespace {
         auto server = ReplicationServer::create(port, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, serverOptions);
         server->start();
 
-        // An unpinned peer key is a key mismatch: the server must reject it.
-        {
-            ClusterRuntimeOptions clientOptions;
-            clientOptions.transportMode = TransportMode::SECURE;
-            clientOptions.secure.identitySeedPath = dir / "stranger.identity";
-            clientOptions.secure.pinnedPeers = {{1, primary.publicKey}};
-            clientOptions.secure.expectedPrimaryNodeId = 1;
-            auto client = ReplicationClient::create("127.0.0.1", port, 2, [] { return uint64_t{0}; }, {}, clientOptions);
-            client->start();
-            AKK_CLUSTER_CHECK(!waitUntil([&] { return client->connected() || server->replicaCount() != 0; }, std::chrono::milliseconds{500}));
-            client->close();
+        (void)akkaradb::crypto::IdentityStore{dir / "stranger.identity"}.loadOrCreate();
+
+        // Exercise the actual TLS 1.3 client flight. The probe verifies the
+        // server key and observes both Finished messages before editing it.
+        for (const auto mode : {TlsFlightMode::MISSING_FINISHED, TlsFlightMode::CORRUPT_FINISHED,
+                                TlsFlightMode::UNPINNED, TlsFlightMode::COMPLETE}) {
+            RaftTestSocket raw;
+            AKK_CLUSTER_CHECK(raw.connect("127.0.0.1", port));
+            TlsHandshakeProbe probe{raw, dir / (mode == TlsFlightMode::UNPINNED ? "stranger.identity" : "replica.identity"),
+                                    primary.publicKey};
+            probe.handshake(mode);
+            if (mode == TlsFlightMode::COMPLETE) {
+                const ClientHello hello{
+                    .nodeId = 2, .lastSeq = 0, .role = NodeRole::REPLICA,
+                    .groupId = 0, .groupEpoch = 0, .mirrorFencingMode = MirrorFencingMode::STATIC,
+                    .forceSnapshot = false, .clusterId = {}, .configFingerprint = {}, .liveness = {}
+                };
+                probe.write(encodeClientHello(hello));
+                AKK_CLUSTER_CHECK(waitUntil([&] { return server->replicaCount() == 1; }));
+                raw.close();
+                AKK_CLUSTER_CHECK(waitUntil([&] { return server->replicaCount() == 0; }));
+            } else {
+                if (mode != TlsFlightMode::MISSING_FINISHED) { probe.requireFatalAlert(); }
+                AKK_CLUSTER_CHECK(rawConnectionClosed(raw, std::chrono::seconds{10}));
+                AKK_CLUSTER_CHECK(server->replicaCount() == 0);
+            }
         }
 
-        // A tampered handshake (corrupt TLS bytes) is rejected and closed.
+        // An invalid handshake message in a well-formed TLS record is rejected.
         {
             RaftTestSocket raw;
             AKK_CLUSTER_CHECK(raw.connect("127.0.0.1", port));
-            std::vector<uint8_t> tampered{0x16, 0x03, 0x01, 0x00, 0x40};
-            tampered.resize(5 + 0x40);
-            for (size_t i = 0; i < tampered.size(); ++i) { tampered[i] = static_cast<uint8_t>(i * 7 + 13); }
-            AKK_CLUSTER_CHECK(raw.send(std::span{tampered}));
+            std::vector<uint8_t> malformed{0x16, 0x03, 0x01, 0x00, 0x40};
+            malformed.resize(5 + 0x40);
+            for (size_t i = 5; i < malformed.size(); ++i) { malformed[i] = static_cast<uint8_t>(i * 7 + 13); }
+            AKK_CLUSTER_CHECK(raw.send(std::span{malformed}));
             AKK_CLUSTER_CHECK(rawConnectionClosed(raw, std::chrono::seconds{5}));
-            raw.close();
-        }
-
-        // A truncated handshake - the client never completes it, so its Client
-        // Finished never arrives - is rejected by the server handshake deadline.
-        {
-            RaftTestSocket raw;
-            AKK_CLUSTER_CHECK(raw.connect("127.0.0.1", port));
-            std::array<uint8_t, 5> partial{0x16, 0x03, 0x01, 0x00, 0x40};
-            AKK_CLUSTER_CHECK(raw.send(std::span{partial}));
-            AKK_CLUSTER_CHECK(rawConnectionClosed(raw, std::chrono::seconds{10}));
-            raw.close();
         }
 
         // A plaintext application frame sent to the secure port is never admitted:

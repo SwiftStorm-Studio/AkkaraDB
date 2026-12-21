@@ -37,4 +37,4 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           ctest --test-dir "$RUNNER_TEMP/akkara-sanitizers" --no-tests=error --output-on-failure \
-            -R '^akkaradb_(aot_query_smoke_test|transaction_smoke_test|packed_table_mutation_smoke_test|immutable_smoke_test|cluster_transactions_test|cluster_transaction_concurrency_test|cluster_global_queries_test)$'
+            -R '^akkaradb_(aot_query_smoke_test|transaction_smoke_test|packed_table_mutation_smoke_test|immutable_smoke_test|cluster_transactions_test|cluster_transaction_concurrency_test|cluster_global_queries_test|cluster_tls_test)$'
