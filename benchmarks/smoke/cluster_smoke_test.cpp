@@ -76,6 +76,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -467,6 +468,27 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
         return predicate();
+    }
+
+    void waitForStripeReady(std::initializer_list<akkaradb::engine::AkkEngine*> nodes) {
+        // A leader can be observed before shard connections are usable. Publishing
+        // a write during that window can leave its outcome unknown.
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            std::vector<akkaradb::engine::EngineStats> states;
+            for (auto* node : nodes) { states.push_back(node->stats()); }
+            const auto leader = states.front().cluster.stripeMetadataLeaderNodeId;
+            if (leader == 0 || std::ranges::none_of(states, [leader](const auto& state) { return state.nodeId == leader; })) { return false; }
+            for (const auto& state : states) {
+                if (state.cluster.stripeMetadataLeaderNodeId != leader) { return false; }
+                for (const auto& other : states) {
+                    if (other.nodeId == state.nodeId) { continue; }
+                    const auto peer = std::ranges::find(state.cluster.peers, other.nodeId,
+                        &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId);
+                    if (peer == state.cluster.peers.end() || !peer->connected) { return false; }
+                }
+            }
+            return true;
+        }, std::chrono::seconds{30}));
     }
 
     struct RuntimeHarness {
@@ -1107,16 +1129,11 @@ namespace {
         auto n1 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 1));
         auto n2 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 2));
         auto n3 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 3));
-        std::string initialWriteFailure;
-        const bool initialWriteReady = waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("stable")); return true; }
-            catch (const std::runtime_error& error) { initialWriteFailure = error.what(); return false; }
-        });
-        if (!initialWriteReady) {
-            throw std::runtime_error("STRIPE concurrent-read setup write did not become ready: " + initialWriteFailure);
-        }
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
+        n1->put(bytesOf(key), bytesOf("stable"));
         n2->close();
         n2.reset();
+        waitForStripeReady({n1.get(), n3.get()});
         n1->put(bytesOf(key), bytesOf("degraded-write"));
         const auto previous = engineGet(*n1, key);
         AKK_CLUSTER_CHECK(previous && textOf(*previous) == "degraded-write");
@@ -1248,15 +1265,10 @@ namespace {
         auto n1 = akkaradb::engine::AkkEngine::open(raid0StorageOptions(dir, 1));
         auto n2 = akkaradb::engine::AkkEngine::open(raid0StorageOptions(dir, 2));
         auto n3 = akkaradb::engine::AkkEngine::open(raid0StorageOptions(dir, 3));
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
         const auto key = keyOwnedBy(config, 1, "raid0-key");
         const auto value = deterministicBytes(4099, 0xA11A'1D00'0000'0001ull);
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try {
-                n1->put(bytesOf(key), value);
-                return true;
-            }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{10000}));
+        n1->put(bytesOf(key), value);
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try {
                 const auto stored = engineGet(*n2, key);
@@ -1448,19 +1460,6 @@ namespace {
         return options;
     }
 
-    void waitForRaid5Ready(akkaradb::engine::AkkEngine& first, akkaradb::engine::AkkEngine& second,
-                           akkaradb::engine::AkkEngine& third) {
-        // An elected metadata leader and established shard connections are
-        // required before the first write can safely publish its metadata.
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            const auto a = first.stats().cluster;
-            const auto leader = a.stripeMetadataLeaderNodeId;
-            return leader != 0 && second.stats().cluster.stripeMetadataLeaderNodeId == leader &&
-                third.stats().cluster.stripeMetadataLeaderNodeId == leader && a.peers.size() == 2 &&
-                std::ranges::all_of(a.peers, [](const auto& peer) { return peer.connected; });
-        }, std::chrono::seconds{30}));
-    }
-
     void testRaid5PresetDegradedWriteAndRead() {
         const auto dir = makeTempDir("raid5-preset");
         const auto config = raid5StorageConfig();
@@ -1492,7 +1491,7 @@ namespace {
         auto n1 = akkaradb::engine::AkkEngine::open(raid5StorageOptions(dir, 1));
         auto n2 = akkaradb::engine::AkkEngine::open(raid5StorageOptions(dir, 2));
         auto n3 = akkaradb::engine::AkkEngine::open(raid5StorageOptions(dir, 3));
-        waitForRaid5Ready(*n1, *n2, *n3);
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
         n1->put(bytesOf(key), bytesOf("raid5-full"));
 
         n3->close();
@@ -1532,7 +1531,7 @@ namespace {
         auto n3 = engine::AkkEngine::open(optionsFor(3));
         const auto config = raid5StorageConfig();
         const std::string key = keyOwnedBy(config, 1, "stripe-rollback");
-        waitForRaid5Ready(*n1, *n2, *n3);
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
         n1->put(bytesOf(key), bytesOf("stripe-old"));
         const auto checkpoint = n2->createClusterCheckpoint();
         n1->put(bytesOf(key), bytesOf("stripe-new"));
@@ -1629,7 +1628,7 @@ namespace {
             },
             RaidOptions{.preset = RaidPreset::RAID10, .dataShards = 2},
             AckPolicy{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             testClusterId(9193),
         };
     }
@@ -1732,6 +1731,7 @@ namespace {
         auto n2 = akkaradb::engine::AkkEngine::open(raid10StorageOptions(dir, 2));
         auto n3 = akkaradb::engine::AkkEngine::open(raid10StorageOptions(dir, 3));
         auto n4 = akkaradb::engine::AkkEngine::open(raid10StorageOptions(dir, 4));
+        waitForStripeReady({n1.get(), n2.get(), n3.get(), n4.get()});
         uint64_t metadataLeader = 0;
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto a = n1->stats().cluster.stripeMetadataLeaderNodeId;
@@ -1760,10 +1760,7 @@ namespace {
         auto* owner = leaderInFirstPair ? n3.get() : n1.get();
         const uint64_t mirrorNodeId = leaderInFirstPair ? 4 : 2;
         AKK_CLUSTER_CHECK(owner->stats().nodeId != metadataLeader);
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { owner->put(bytesOf(key), bytesOf("raid10-full")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        owner->put(bytesOf(key), bytesOf("raid10-full"));
 
         if (mirrorNodeId == 2) { n2->close(); n2.reset(); }
         else { n4->close(); n4.reset(); }
@@ -1774,10 +1771,9 @@ namespace {
             );
             return peer != stats.cluster.peers.end() && !peer->connected;
         }));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { owner->put(bytesOf(key), bytesOf("raid10-one-mirror-down")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        if (mirrorNodeId == 2) { waitForStripeReady({n1.get(), n3.get(), n4.get()}); }
+        else { waitForStripeReady({n1.get(), n2.get(), n3.get()}); }
+        owner->put(bytesOf(key), bytesOf("raid10-one-mirror-down"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try {
                 const auto value = engineGet(*owner, key);
@@ -1821,7 +1817,7 @@ namespace {
             },
             RaidOptions{.preset = RaidPreset::RAID10, .dataShards = 2, .hotSpareNodeId = 5},
             AckPolicy{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             testClusterId(9194),
         };
     }
@@ -1856,11 +1852,8 @@ namespace {
         auto n3 = akkaradb::engine::AkkEngine::open(raid10HotSpareStorageOptions(dir, 3));
         auto n4 = akkaradb::engine::AkkEngine::open(raid10HotSpareStorageOptions(dir, 4));
         auto n5 = akkaradb::engine::AkkEngine::open(raid10HotSpareStorageOptions(dir, 5));
-
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(secondaryFailureKey), bytesOf("before-spare")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForStripeReady({n1.get(), n2.get(), n3.get(), n4.get(), n5.get()});
+        n1->put(bytesOf(secondaryFailureKey), bytesOf("before-spare"));
 
         n2->close();
         n2.reset();
@@ -1871,21 +1864,15 @@ namespace {
             );
             return peer != stats.cluster.peers.end() && !peer->connected;
         }));
-
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(secondaryFailureKey), bytesOf("rebuilt-on-spare")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForStripeReady({n1.get(), n3.get(), n4.get(), n5.get()});
+        n1->put(bytesOf(secondaryFailureKey), bytesOf("rebuilt-on-spare"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto totalRebuilt = n1->stats().stripeRebuild.succeeded + n3->stats().stripeRebuild.succeeded +
                 n4->stats().stripeRebuild.succeeded + n5->stats().stripeRebuild.succeeded;
             return totalRebuilt >= 1 && stripeInternalCounts(*n5).first >= 1;
         }, std::chrono::milliseconds{20000}));
 
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n5->put(bytesOf(ownerFailureKey), bytesOf("owner-on-spare")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        n5->put(bytesOf(ownerFailureKey), bytesOf("owner-on-spare"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try {
                 const auto value = engineGet(*n3, ownerFailureKey);
@@ -1895,10 +1882,8 @@ namespace {
         }, std::chrono::milliseconds{15000}));
 
         n2 = akkaradb::engine::AkkEngine::open(raid10HotSpareStorageOptions(dir, 2));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n2->put(bytesOf(ownerFailureKey), bytesOf("no-automatic-failback")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForStripeReady({n1.get(), n2.get(), n3.get(), n4.get(), n5.get()});
+        n2->put(bytesOf(ownerFailureKey), bytesOf("no-automatic-failback"));
 
         n2->close();
         n2.reset();
@@ -1966,12 +1951,8 @@ namespace {
         auto owner = akkaradb::engine::AkkEngine::open(stripeFailoverStorageOptions(dir, 1));
         auto shard = akkaradb::engine::AkkEngine::open(stripeFailoverStorageOptions(dir, 2));
         auto failover = akkaradb::engine::AkkEngine::open(stripeFailoverStorageOptions(dir, 3));
-
-        std::string firstWriteError;
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { owner->put(bytesOf(key), bytesOf("owner-generation")); return true; }
-            catch (const std::runtime_error& error) { firstWriteError = error.what(); return false; }
-        }, std::chrono::milliseconds{10000}) || (std::fprintf(stderr, "stripe failover initial write: %s\n", firstWriteError.c_str()), false));
+        waitForStripeReady({owner.get(), shard.get(), failover.get()});
+        owner->put(bytesOf(key), bytesOf("owner-generation"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try {
                 const auto value = engineGet(*shard, key);
@@ -1981,6 +1962,7 @@ namespace {
         }, std::chrono::milliseconds{10000}));
         owner->close();
         owner.reset();
+        waitForStripeReady({shard.get(), failover.get()});
 
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try { failover->put(bytesOf(key), bytesOf("failover-generation")); return true; }
@@ -1990,6 +1972,7 @@ namespace {
         AKK_CLUSTER_CHECK(duringFailure && textOf(*duringFailure) == "failover-generation");
 
         owner = akkaradb::engine::AkkEngine::open(stripeFailoverStorageOptions(dir, 1));
+        waitForStripeReady({owner.get(), shard.get(), failover.get()});
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto stats = owner->stats();
             const auto peer = std::ranges::find(stats.cluster.peers, uint64_t{3}, &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId);
@@ -3215,7 +3198,7 @@ namespace {
             },
             ReplicationMode::STRIPE,
             appliedAck,
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 750},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             {},
             stripeOptions,
         };
@@ -3240,6 +3223,8 @@ namespace {
         auto n2 = akkaradb::engine::AkkEngine::open(makeOptions(2, StripeReadCoordinatorMode::LOCAL_COORDINATOR));
         auto n3 = akkaradb::engine::AkkEngine::open(makeOptions(3));
 
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
+
         const std::string owner1Key = keyOwnedBy(cfg, 1, "stripe-owner1");
         const std::string value = "stripe-owner-value";
 
@@ -3251,19 +3236,7 @@ namespace {
             nonOwnerRejected = true;
         }
         AKK_CLUSTER_CHECK(nonOwnerRejected);
-
-        AKK_CLUSTER_CHECK(waitUntil(
-            [&] {
-                try {
-                    n1->put(bytesOf(owner1Key), bytesOf(value));
-                    return true;
-                }
-                catch (const std::runtime_error&) {
-                    return false;
-                }
-            },
-            std::chrono::milliseconds{8000}
-        ));
+        n1->put(bytesOf(owner1Key), bytesOf(value));
 
         AKK_CLUSTER_CHECK(waitUntil(
             [&] {
@@ -3311,7 +3284,7 @@ namespace {
             },
             ReplicationMode::STRIPE,
             appliedAck,
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             {},
             stripeOptions,
         };
@@ -3349,10 +3322,8 @@ namespace {
         auto n2 = akkaradb::engine::AkkEngine::open(makeOptions(2, StripeReadCoordinatorMode::LOCAL_COORDINATOR));
         auto n3 = akkaradb::engine::AkkEngine::open(makeOptions(3, StripeReadCoordinatorMode::LOCAL_COORDINATOR));
         const auto key = keyOwnedBy(cfg, 1, "degraded-write-rebuild");
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("fully-redundant")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }));
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
+        n1->put(bytesOf(key), bytesOf("fully-redundant"));
         AKK_CLUSTER_CHECK(hasStripeMetadataMagic(*n1, "AKSM1"));
 
         n3->close();
@@ -3362,6 +3333,7 @@ namespace {
             const auto peer = std::ranges::find(stats.cluster.peers, uint64_t{3}, &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId);
             return peer != stats.cluster.peers.end() && !peer->connected;
         }));
+        waitForStripeReady({n1.get(), n2.get()});
         n1->put(bytesOf(key), bytesOf("committed-degraded"));
         // The asynchronous rebuild runs on the metadata leader, which can differ from the key owner.
         AKK_CLUSTER_CHECK(waitUntil([&] {
@@ -3420,7 +3392,7 @@ namespace {
             },
             ReplicationMode::STRIPE,
             AckPolicy{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             {},
             StripeOptions{.dataShards = 1, .parityShards = 1},
         };
@@ -3456,14 +3428,13 @@ namespace {
         auto owner = akkaradb::engine::AkkEngine::open(makeOptions(1));
         auto shard = akkaradb::engine::AkkEngine::open(makeOptions(2));
         auto failover = akkaradb::engine::AkkEngine::open(makeOptions(3));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { owner->put(bytesOf(key), bytesOf("full-generation")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }));
+        waitForStripeReady({owner.get(), shard.get(), failover.get()});
+        owner->put(bytesOf(key), bytesOf("full-generation"));
         AKK_CLUSTER_CHECK(waitUntil([&] { return hasStripeMetadataMagic(*failover, "AKSM1"); }));
 
         shard->close();
         shard.reset();
+        waitForStripeReady({owner.get(), failover.get()});
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto stats = owner->stats();
             const auto peer = std::ranges::find(stats.cluster.peers, uint64_t{2}, &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId);
@@ -3514,7 +3485,7 @@ namespace {
             },
             ReplicationMode::STRIPE,
             AckPolicy{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             {},
             StripeOptions{.dataShards = 1, .parityShards = 1},
         };
@@ -3543,10 +3514,8 @@ namespace {
         auto n1 = akkaradb::engine::AkkEngine::open(makeOptions(1));
         auto n2 = akkaradb::engine::AkkEngine::open(makeOptions(2));
         auto n3 = akkaradb::engine::AkkEngine::open(makeOptions(3));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("before-leader-loss")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }));
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
+        n1->put(bytesOf(key), bytesOf("before-leader-loss"));
 
         uint64_t oldLeader = 0;
         uint64_t oldTerm = 0;
@@ -3648,7 +3617,7 @@ namespace {
             },
             RaidOptions{.preset = RaidPreset::RAID6, .dataShards = 2},
             AckPolicy{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 250},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000},
             testClusterId(9015),
         };
         AKK_CLUSTER_CHECK(cfg.mode() == ReplicationMode::STRIPE);
@@ -3700,19 +3669,15 @@ namespace {
         auto n3 = akkaradb::engine::AkkEngine::open(makeOptions(3));
         auto n4 = akkaradb::engine::AkkEngine::open(makeOptions(4));
         auto n5 = akkaradb::engine::AkkEngine::open(makeOptions(5));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("all-voters")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForStripeReady({n1.get(), n2.get(), n3.get(), n4.get(), n5.get()});
+        n1->put(bytesOf(key), bytesOf("all-voters"));
 
         n4->close();
         n4.reset();
         n3->close();
         n3.reset();
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("two-voters-down")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }, std::chrono::milliseconds{15000}));
+        waitForStripeReady({n1.get(), n2.get(), n5.get()});
+        n1->put(bytesOf(key), bytesOf("two-voters-down"));
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try {
                 const auto value = engineGet(*n1, key);
@@ -7116,15 +7081,12 @@ namespace {
         auto n1 = akkaradb::engine::AkkEngine::open(repairOptions(1));
         auto n2 = akkaradb::engine::AkkEngine::open(repairOptions(2));
         auto n3 = akkaradb::engine::AkkEngine::open(repairOptions(3));
-        std::string lastWriteFailure;
-        const bool writeReady = waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("repair-value")); return true; }
-            catch (const std::runtime_error& error) { lastWriteFailure = error.what(); return false; }
-        });
-        if (!writeReady) { throw std::runtime_error("STRIPE read-repair setup write did not become ready: " + lastWriteFailure); }
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
+        n1->put(bytesOf(key), bytesOf("repair-value"));
         AKK_CLUSTER_CHECK(n1->stats().stripeReadRepair.attempts == 0);
         n2->close();
         n2.reset();
+        waitForStripeReady({n1.get(), n3.get()});
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto stats = n1->stats();
             const auto peer = std::ranges::find(stats.cluster.peers, uint64_t{2}, &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId);
@@ -7156,6 +7118,7 @@ namespace {
         for (const auto& shardKey : shardKeys) { offline->remove(shardKey); }
         offline->close();
         n2 = akkaradb::engine::AkkEngine::open(repairOptions(2));
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto repaired = engineGet(*n1, key);
             return repaired && textOf(*repaired) == "repair-value" && n1->stats().stripeReadRepair.succeeded >= 1;
@@ -9601,6 +9564,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-history-snapshot") { testRaftRetainedHistorySnapshot(argv[0]); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--mirror-history-snapshot") { testMirrorOnlineRetainsHistory(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--mirror-local-acceptance-loss") { testMirrorLocalAcceptanceLoss(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--partition-history-snapshot") { testPartitionRaftLiveCopies(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-snapshot-stream") {
             std::fprintf(stderr, "[cluster] testBlobReadPinDefersGcDeletion\n");

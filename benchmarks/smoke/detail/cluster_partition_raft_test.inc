@@ -579,12 +579,29 @@ void testMirrorLocalAcceptanceLoss() {
         engines[i] = AkkEngine::open(opt);
     }
     const std::string keptKey = "quorum-visible", lostKey = "local-only";
+    size_t leader = engines.size();
     AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[0]->put(bytesOf(keptKey), bytesOf("kept")); return akk_test::collectHistory(engines[0]->history(bytesOf(keptKey))).size() != 0; }
-        catch (...) { return false; }
-    }, 15s));
-    const auto before = akk_test::collectHistory(engines[0]->history(bytesOf(keptKey)));
-    const auto leader = static_cast<size_t>(before.back().sourceNodeId - 1);
+        const auto id = engines[0]->stats().cluster.leaderNodeId;
+        if (id == 0 || id > engines.size()) { return false; }
+        for (const auto& engine : engines) { if (engine->stats().cluster.leaderNodeId != id) { return false; } }
+        leader = static_cast<size_t>(id - 1);
+        return true;
+    }, 30s));
+    engines[leader]->put(bytesOf(keptKey), bytesOf("kept"));
+    // LOCAL acknowledgement can precede quorum commit. Let the retained
+    // mutation reach every replica before rejecting subsequent mutations.
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        const auto authority = engines[leader]->stats().cluster;
+        const auto index = authority.lastLogIndex;
+        if (authority.leaderNodeId != leader + 1 || index == 0 || authority.commitIndex < index) { return false; }
+        for (const auto& engine : engines) {
+            const auto state = engine->stats().cluster;
+            if (state.leaderNodeId != leader + 1 || state.commitIndex < index || state.appliedIndex < index) { return false; }
+        }
+        return true;
+    }, 30s));
+    const auto before = akk_test::collectHistory(engines[leader]->history(bytesOf(keptKey)));
+    AKK_CLUSTER_CHECK(!before.empty());
     for (auto& proxy : proxies) { proxy->rejectMutations(true); }
     // Peer heartbeats and fencing still succeed, but neither follower can
     // persist this mutation. Local acknowledgement must precede quorum commit.
