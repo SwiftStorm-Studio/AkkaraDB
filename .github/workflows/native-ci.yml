@@ -96,6 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # System static OpenSSL can pull a non-PIC libz.a into Linux shared builds.
           args=(
             -S . -B build/native-ci -G Ninja
             "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
@@ -110,10 +111,10 @@ jobs:
             -DAKKARADB_BUILD_API_GRPC=ON
             -DAKKARADB_ENABLE_WINDOWS_PGO=OFF
             -DAKKARADB_FETCH_OPENSSL=OFF
-            -DOPENSSL_USE_STATIC_LIBS=ON
+            -DOPENSSL_USE_STATIC_LIBS=OFF
           )
           if [[ -n "${CI_VCPKG_TOOLCHAIN:-}" ]]; then
-            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md)
+            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DOPENSSL_USE_STATIC_LIBS=ON)
           fi
           if [[ -n "${CI_OPENSSL_ROOT:-}" ]]; then
             args+=("-DOPENSSL_ROOT_DIR=$CI_OPENSSL_ROOT")
@@ -220,6 +221,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # System static OpenSSL can pull a non-PIC libz.a into Linux shared builds.
           args=(
             -S . -B build/native-long -G Ninja
             "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
@@ -231,10 +233,10 @@ jobs:
             -DAKKARADB_BUILD_API_SERVERS=OFF
             -DAKKARADB_ENABLE_WINDOWS_PGO=OFF
             -DAKKARADB_FETCH_OPENSSL=OFF
-            -DOPENSSL_USE_STATIC_LIBS=ON
+            -DOPENSSL_USE_STATIC_LIBS=OFF
           )
           if [[ -n "${CI_VCPKG_TOOLCHAIN:-}" ]]; then
-            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md)
+            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DOPENSSL_USE_STATIC_LIBS=ON)
           fi
           if [[ -n "${CI_OPENSSL_ROOT:-}" ]]; then
             args+=("-DOPENSSL_ROOT_DIR=$CI_OPENSSL_ROOT")
