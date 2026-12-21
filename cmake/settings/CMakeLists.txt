@@ -3,10 +3,13 @@ option(AKKARADB_BUILD_SHARED_LIBS "Build AkkaraDB shared libraries (.so/.dll)" O
 set(BUILD_SHARED_LIBS ${AKKARADB_BUILD_SHARED_LIBS} CACHE BOOL "Build shared libraries (.so/.dll)" FORCE)
 if (BUILD_SHARED_LIBS)
     set(AKKARADB_LIBRARY_KIND SHARED)
-    set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "Build position-independent code for shared AkkaraDB artifacts" FORCE)
 else ()
     set(AKKARADB_LIBRARY_KIND STATIC)
 endif ()
+
+# The cluster runtime is always a shared library and links the static engine
+# when AKKARADB_BUILD_SHARED_LIBS is OFF. Its dependencies need PIC as well.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "Build position-independent code for shared AkkaraDB artifacts" FORCE)
 
 option(AKKARADB_BUILD_TESTS "Build unit tests" OFF)
 option(AKKARADB_BUILD_JNI "Build JNI bridge for JVM integration" ON)

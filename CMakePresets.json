@@ -99,7 +99,7 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_COMPILER": "clang",
         "CMAKE_CXX_COMPILER": "clang++",
-        "AKKARADB_BUILD_SHARED_LIBS": "OFF",
+        "AKKARADB_BUILD_SHARED_LIBS": "ON",
         "AKKARADB_BUILD_TESTS": "ON",
         "AKKARADB_BUILD_JNI": "OFF",
         "AKKARADB_BUILD_API_SERVERS": "OFF",
