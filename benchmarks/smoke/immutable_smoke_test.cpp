@@ -19,9 +19,11 @@
 #include <utility>
 
 namespace {
+    using ImmutableString = akkaradb::Immutable<std::string>;
+
     struct Record {
         uint64_t id;
-        akkaradb::Immutable<std::string> value;
+        ImmutableString value;
     };
 
 
@@ -51,8 +53,8 @@ namespace {
     void testGetIntoReusesEntity() {
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Record::id>("immutable_read_into");
-        table.put(Record{1, "first"});
-        table.put(Record{2, "second"});
+        table.put(Record{1, ImmutableString{"first"}});
+        table.put(Record{2, ImmutableString{"second"}});
         Record out{};
         AKK_TEST_CHECK(table.getInto(1, out));
         AKK_TEST_CHECK(out.value.get() == "first" && out.value.sealed());
@@ -72,23 +74,29 @@ namespace {
         };
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Row::id>("immutable_nested_put");
-        table.put({1, Payload{"fixed", 1}});
-        table.put({1, Payload{"fixed", 2}});
-        requireRejected([&] { table.put({1, Payload{"changed", 3}}); });
+        table.put({1, Payload{ImmutableString{"fixed"}, 1}});
+        table.put({1, Payload{ImmutableString{"fixed"}, 2}});
+        requireRejected([&] { table.put({1, Payload{ImmutableString{"changed"}, 3}}); });
         const auto row = table.get(1);
         AKK_TEST_CHECK(row && row->payload && row->payload->fixed.get() == "fixed" && row->payload->ordinary == 2);
     }
 
     void testNestedDecodeInto() {
-        using Value = akkaradb::Immutable<std::string>;
+        using Value = ImmutableString;
         struct Nested {
             std::optional<Value> optional;
             std::array<Value, 1> array;
             std::pair<Value, int32_t> pair;
             std::tuple<Value, int32_t> tuple;
         };
-        const auto first = akkaradb::binpack::BinPack::encode(Nested{"one", {"one"}, {"one", 1}, {"one", 1}});
-        const auto second = akkaradb::binpack::BinPack::encode(Nested{"two", {"two"}, {"two", 2}, {"two", 2}});
+        const auto encode = [](const char* value, int32_t number) {
+            return akkaradb::binpack::BinPack::encode(Nested{
+                std::optional<Value>{Value{value}}, {Value{value}},
+                std::pair<Value, int32_t>{Value{value}, number}, std::tuple<Value, int32_t>{Value{value}, number}
+            });
+        };
+        const auto first = encode("one", 1);
+        const auto second = encode("two", 2);
         Nested out{};
         AKK_TEST_CHECK(akkaradb::binpack::BinPack::decodeInto(std::span<const uint8_t>{first}, out));
         AKK_TEST_CHECK(akkaradb::binpack::BinPack::decodeInto(std::span<const uint8_t>{second}, out));

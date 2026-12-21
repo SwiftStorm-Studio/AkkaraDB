@@ -98,9 +98,11 @@ uint64_t requireDistributedLeader() {
     return clusterRuntime->transactionReadBarrier();
 }
 cluster::ForwardResponse receiveDistributedCoordinator(DistributedMessage message) {
-    requireDistributedLeader();
     cluster::ForwardResponse response; response.success = true;
-    if (message.action == DistributedAction::STATUS) { response.value = encodeDistributedRecord(localDistributedRecord(message.id)); return response; }
+    if (message.action == DistributedAction::STATUS) {
+        requireDistributedLeader();
+        response.value = encodeDistributedRecord(localDistributedRecord(message.id)); return response;
+    }
     auto actor = cluster::detail::ReconfigurationDeadline::lock(distributedCoordinatorMu);
     // MIRROR stores coordinator and participant records in the same state image.
     // Admission must include the participant's outstanding prepare reservation.
@@ -226,7 +228,9 @@ cluster::ForwardResponse receiveDistributedParticipant(const DistributedMessage&
         response.value = {static_cast<uint8_t>((participant.id == message.id ? 1 : 0) | (participant.id == message.id && participant.sealed ? 2 : 0) |
             (participant.id == message.id && participant.applied ? 4 : 0) | (completed ? 8 : 0))}; return response;
     }
-    const auto decision = authority.distributedRecord(message.id);
+    // MIRROR shares the coordinator's state machine. The barrier above already
+    // established its applied state while holding the shared proposal admission.
+    const auto decision = &authority == this ? localDistributedRecord(message.id) : authority.distributedRecord(message.id);
     const auto reject = [] { throw TransactionConflict("Cluster transaction: reservation or decision changed; retry transaction"); };
     if (decision.status == DistributedStatus::UNKNOWN || !std::ranges::contains(decision.participants, message.participant)) { reject(); }
     if (message.action == DistributedAction::RELEASE) {

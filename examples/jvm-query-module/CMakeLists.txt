@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.24)
+project(AkkaraJvmQueryExamples LANGUAGES CXX)
+find_package(AkkaraDB CONFIG REQUIRED)
+foreach(module IN ITEMS ScoreQuery DistributedScoreQuery)
+    add_library(${module} MODULE ${module}.cpp)
+    target_compile_features(${module} PRIVATE cxx_std_23)
+    target_link_libraries(${module} PRIVATE AkkaraDB::akkaradb)
+endforeach()
