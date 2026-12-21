@@ -34,7 +34,7 @@
 
 namespace akkaradb::crypto {
     namespace {
-        #ifndef _WIN32
+        #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
         void fillFromUrandom(std::span<std::uint8_t> out) {
             int fd = -1;
             do { fd = ::open("/dev/urandom", O_RDONLY); }
