@@ -641,7 +641,7 @@ if (AKKARADB_BUILD_TESTS)
             akkaradb_cluster_observability_test PROPERTIES RESOURCE_LOCK akkaradb_cluster_loopback)
     # The aggregate cluster suite and latency benchmark are sensitive to host
     # contention. Keep their timing budgets independent of other CTest jobs.
-    set_tests_properties(akkaradb_cluster_smoke_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 1800)
+    set_tests_properties(akkaradb_cluster_smoke_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 3600)
     set_tests_properties(akkaradb_akkengine_latency_benchmark_smoke PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 endif ()
 

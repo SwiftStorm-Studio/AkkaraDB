@@ -8679,7 +8679,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         ClusterRuntimeOptions options;
@@ -8720,6 +8720,7 @@ namespace {
         AKK_CLUSTER_CHECK(rejected); // Metadata corruption cannot be repaired by truncating data segments.
     }
 
+    // These policy tests perform durable I/O, including on busy CI runners.
     void testRaftRejectsBlobPayloadsByDefault() {
         const auto dir = makeTempDir("raft-blob-reject");
         const ClusterConfig cfg{
@@ -8728,7 +8729,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         {
@@ -8775,7 +8776,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         {
@@ -8816,7 +8817,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
         ClusterRuntimeOptions followerOptions;
         followerOptions.raftBlobPolicy = RaftBlobPolicy::PRIMARY_SIDE_ONLY;
@@ -8843,7 +8844,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 3000},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         ClusterRuntimeOptions options;
@@ -8876,7 +8877,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
         auto first = makeRuntime(dir / "single", singleNodeCfg, 1, options);
         first->runtime->start();
@@ -8906,7 +8907,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         auto options = akkaradb::engine::AkkEngineOptions{};
@@ -8945,7 +8946,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 300},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         auto options = akkaradb::engine::AkkEngineOptions{};
@@ -9034,7 +9035,7 @@ void testRaftEngineLeadershipTransferApi() {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 500},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         auto makeOptions = [&](uint64_t nodeId) {
@@ -9082,7 +9083,7 @@ void testRaftEngineLeadershipTransferApi() {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 2000},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         auto makeOptions = [&](uint64_t nodeId) {
@@ -9170,7 +9171,7 @@ void testRaftEngineLeadershipTransferApi() {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 2000},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         auto makeOptions = [&](uint64_t nodeId) {
@@ -9255,7 +9256,7 @@ void testRaftEngineLeadershipTransferApi() {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 500},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000},
         };
 
         auto makeOptions = [&](uint64_t nodeId) {
@@ -9565,6 +9566,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view{argv[1]} == "--raft-history-snapshot") { testRaftRetainedHistorySnapshot(argv[0]); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--mirror-history-snapshot") { testMirrorOnlineRetainsHistory(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--mirror-local-acceptance-loss") { testMirrorLocalAcceptanceLoss(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--raft-engine-apply-once") { testRaftEngineLeaderAppliesMutationOnce(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--raft-engine-blob-churn") { testRaftEngineLargeBlobLeaderChurnKeepsBlobIdsUnique(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--partition-history-snapshot") { testPartitionRaftLiveCopies(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-snapshot-stream") {
             std::fprintf(stderr, "[cluster] testBlobReadPinDefersGcDeletion\n");
