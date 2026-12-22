@@ -11,7 +11,7 @@ void testRaftBlobStorageCompatibility(bool secure) {
     using namespace akkaradb::engine;
     const auto dir = makeTempDir(secure ? "raft-blob-storage-secure" : "raft-blob-storage-plain");
     const ClusterConfig config{{node(1, 36701, 36711), node(2, 36702, 36712), node(3, 36703, 36713)},
-        ReplicationMode::MIRROR, {}, {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}};
+        ReplicationMode::MIRROR, {}, {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     std::vector<ClusterPeerPublicKeyPin> pins;
     if (secure) {
         for (uint64_t id = 1; id <= 3; ++id) {
@@ -183,7 +183,7 @@ void testRaftReceiverStorageLimits() {
         ReplicationMode::MIRROR, {}, {.mode = ConsistencyMode::RAFT_QUORUM}};
     auto harness = makeRuntime(dir, config, 1);
     harness->runtime->start();
-    RaftTestSocket peer; openRaftTestPeer(peer, 36911, 2, config);
+    RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(36911), 2, config);
     const auto append = [&](size_t keyLength, size_t valueLength) {
         std::vector<uint8_t> entry;
         for (uint64_t value : {2ull, 1ull, 1ull}) { appendRaftTestInteger(entry, value); }

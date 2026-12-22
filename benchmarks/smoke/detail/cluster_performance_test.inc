@@ -100,8 +100,8 @@ void testClusterMultiplexedReads(bool secure) {
     serverOptions.secure.identitySeedPath = dir / "identity-1";
     clientOptions.secure.identitySeedPath = dir / "identity-2";
     clientOptions.secure.expectedPrimaryNodeId = 1;
-    auto server = ReplicationServer::create(39611, 1, [] { return uint64_t{0}; }, config.ackPolicy(), config.consistency(), 1, {2}, serverOptions);
-    auto client = ReplicationClient::create("127.0.0.1", 39611, 2, [] { return uint64_t{0}; }, config.ackPolicy(), clientOptions, true);
+    auto server = ReplicationServer::create(clusterTestPort(39611), 1, [] { return uint64_t{0}; }, config.ackPolicy(), config.consistency(), 1, {2}, serverOptions);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(39611), 2, [] { return uint64_t{0}; }, config.ackPolicy(), clientOptions, true);
     ParallelismGate gate;
     server->setReadCallback([&](const ReadRequest& request) {
         if (textOf(request.key) == "slow") { gate.pause(); }

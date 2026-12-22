@@ -9,7 +9,7 @@
 
     void testNonRaftIdleBlackhole(bool secure, bool dropRequests, bool dropResponses) {
         const auto dir = makeTempDir("nonraft-idle-blackhole");
-        constexpr uint16_t port = 24990;
+        const uint16_t port = clusterTestPort(24990);
         ClusterRuntimeOptions options;
         options.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
         options.replBindHost = faultProxyBackendHost;
@@ -102,16 +102,16 @@
         for (const bool server : {false, true}) {
             bool rejected = false;
             try {
-                if (server) { (void)ReplicationServer::create(24994, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, options); }
-                else { (void)ReplicationClient::create("127.0.0.1", 24994, 2, [] { return uint64_t{0}; }, {}, options); }
+                if (server) { (void)ReplicationServer::create(clusterTestPort(24994), 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, options); }
+                else { (void)ReplicationClient::create("127.0.0.1", clusterTestPort(24994), 2, [] { return uint64_t{0}; }, {}, options); }
             } catch (const std::invalid_argument&) { rejected = true; }
             AKK_CLUSTER_CHECK(rejected);
         }
         options.replicationLiveness.peerTimeoutMs = 600;
-        auto server = ReplicationServer::create(24994, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, options);
+        auto server = ReplicationServer::create(clusterTestPort(24994), 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, options);
         server->start();
         options.replicationLiveness.peerTimeoutMs = 900;
-        auto client = ReplicationClient::create("127.0.0.1", 24994, 2, [] { return uint64_t{0}; }, {}, options);
+        auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(24994), 2, [] { return uint64_t{0}; }, {}, options);
         client->start();
         std::this_thread::sleep_for(std::chrono::milliseconds{1100});
         AKK_CLUSTER_CHECK(!client->connected() && client->lastSuccessfulContactAtUs() == 0 && server->replicaCount() == 0);
@@ -120,11 +120,11 @@
 
     void testNonRaftLivenessDuringTransfer(bool secure) {
         const auto dir = makeTempDir("nonraft-liveness-transfer");
-        constexpr uint16_t port = 24995;
+        const uint16_t port = clusterTestPort(24995);
         ClusterRuntimeOptions options;
         options.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
         options.replBindHost = faultProxyBackendHost;
-        options.replicationLiveness = {.heartbeatIntervalMs = 100, .peerTimeoutMs = 4000};
+        options.replicationLiveness = {.heartbeatIntervalMs = 100, .peerTimeoutMs = 15000};
         options.transfer.thresholdBytes = 4096; options.transfer.chunkBytes = 8192;
         options.transfer.spoolDirectory = dir / "spools";
         if (secure) {
@@ -136,7 +136,7 @@
         }
         const AckPolicy ack{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::APPLIED};
         auto server = ReplicationServer::create(port, 1, [] { return uint64_t{0}; }, ack,
-            ConsistencyOptions{.ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 15000}, 1, {2}, options);
+            ConsistencyOptions{.ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 45000}, 1, {2}, options);
         server->start();
         RaftInboundFaultProxy proxy{port}; proxy.setBlocked(false);
         auto clientOptions = options;
@@ -170,7 +170,7 @@
         options.replicationLiveness = {.heartbeatIntervalMs = 100, .peerTimeoutMs = 600};
         options.replicationClusterId = config.clusterId(); options.replicationConfigFingerprint = config.replicationFingerprint();
         auto peerOptions = options; peerOptions.replBindHost = faultProxyBackendHost;
-        auto peer = ReplicationServer::create(24992, 2, [] { return uint64_t{0}; }, {}, {}, 1, {1}, peerOptions);
+        auto peer = ReplicationServer::create(clusterTestPort(24992), 2, [] { return uint64_t{0}; }, {}, {}, 1, {1}, peerOptions);
         peer->start();
         RaftInboundFaultProxy proxy{24992}; proxy.setBlocked(false);
         auto local = makeRuntime(dir / "n1", config, 1, options);

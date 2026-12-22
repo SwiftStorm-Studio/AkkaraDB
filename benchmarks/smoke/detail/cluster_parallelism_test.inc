@@ -35,9 +35,9 @@ void testTargetedAckMatchesRequest() {
     ClusterRuntimeOptions options; options.transportMode = TransportMode::PLAIN;
     options.clusterGroupId = 9560; options.replicationClusterId = config.clusterId();
     options.replicationConfigFingerprint = config.replicationFingerprint();
-    auto server = ReplicationServer::create(25611, 1, [] { return uint64_t{0}; }, config.ackPolicy(),
+    auto server = ReplicationServer::create(clusterTestPort(25611), 1, [] { return uint64_t{0}; }, config.ackPolicy(),
         config.consistency(), 1, {2}, options);
-    auto client = ReplicationClient::create("127.0.0.1", 25611, 2, [] { return uint64_t{0}; }, config.ackPolicy(), options, true);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25611), 2, [] { return uint64_t{0}; }, config.ackPolicy(), options, true);
     ParallelismGate gate;
     client->setApplyCallback([&](uint64_t seq, auto, auto, auto, auto, auto) { if (seq == 1) { gate.pause(); } });
     server->start(); client->start();
@@ -59,9 +59,9 @@ void testRollbackControlSerialization() {
     ClusterRuntimeOptions options; options.transportMode = TransportMode::PLAIN;
     options.clusterGroupId = 9563; options.replicationClusterId = config.clusterId();
     options.replicationConfigFingerprint = config.replicationFingerprint();
-    auto server = ReplicationServer::create(25671, 1, [] { return uint64_t{0}; }, config.ackPolicy(),
+    auto server = ReplicationServer::create(clusterTestPort(25671), 1, [] { return uint64_t{0}; }, config.ackPolicy(),
         config.consistency(), 1, {2}, options);
-    auto client = ReplicationClient::create("127.0.0.1", 25671, 2, [] { return uint64_t{0}; }, config.ackPolicy(), options, true);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25671), 2, [] { return uint64_t{0}; }, config.ackPolicy(), options, true);
     ParallelismGate gate;
     server->setStripeControlCallback([&](auto, const StripeControlRequest& request, auto) {
         if (textOf(request.key) == "first") { gate.pause(); }

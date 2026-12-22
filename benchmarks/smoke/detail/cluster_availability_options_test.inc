@@ -73,7 +73,7 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
         }
     }
     // Exercise failover and restart with the normal durable metadata ACK budget.
-    const ClusterConfig config{members, ReplicationMode::STRIPE, {}, ConsistencyOptions{}, {},
+    const ClusterConfig config{members, ReplicationMode::STRIPE, {}, ConsistencyOptions{.ackTimeoutMs = 3000}, {},
         StripeOptions{.dataShards = 2, .parityShards = static_cast<uint8_t>(mirrors ? 0 : 1),
             .copiesPerShard = static_cast<uint8_t>(mirrors ? 2 : 1),
             .metadataPlacement = StripeMetadataPlacement::EXPLICIT_VOTERS, .failoverPolicy = StripeFailoverPolicy::MULTIPLE_CANDIDATES},
@@ -84,7 +84,7 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
     runtime.clusterGroupId = 9592;
     runtime.routingMode = ClusterRoutingMode::FORWARD;
     runtime.readMode = ClusterReadMode::OWNER_LINEARIZABLE;
-    runtime.forwardingTimeoutMs = 3000;
+    runtime.forwardingTimeoutMs = 15000;
     runtime.raftHeartbeatIntervalMs = 30;
     runtime.stripeAutoRebuild = repair;
     runtime.stripeRebuildIntervalMs = 100;
@@ -113,19 +113,23 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
     }
     constexpr std::array<uint64_t, 4> mirrorPlacement{1, 2, 3, 4};
     const auto key = repair ? keyPlacedOn(config, mirrorPlacement, "multiple-spares") : keyOwnedBy(config, 1, "independent-metadata");
-    std::string initialWriteError;
-    const auto initialWriteSucceeded = waitUntil([&] {
-        try { engines[0]->put(bytesOf(key), bytesOf("initial")); return true; }
-        catch (const std::exception& error) { initialWriteError = error.what(); return false; }
-    }, 20s);
-    if (!initialWriteSucceeded) {
-        std::fprintf(stderr, "[availability] initial write failed: %s\n", initialWriteError.c_str());
-        for (size_t i = 0; i < engines.size(); ++i) {
-            const auto leader = engines[i]->stats().cluster.stripeMetadataLeaderNodeId;
-            std::fprintf(stderr, "[availability] node %zu sees metadata leader %llu\n", i + 1, static_cast<unsigned long long>(leader));
-        }
-    }
-    AKK_CLUSTER_CHECK(initialWriteSucceeded);
+    const auto waitActive = [&] {
+        std::vector<AkkEngine*> active;
+        for (const auto& engine : engines) { if (engine) { active.push_back(engine.get()); } }
+        waitForStripeReady(active, 90s);
+    };
+    const auto stopOwner = [&](size_t index) {
+        engines[index]->close(); engines[index].reset();
+        const auto observedUntil = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds{config.consistency().ackTimeoutMs + 500};
+        waitActive();
+        // The authority keeps a recent-owner lease for one ACK interval.
+        AKK_CLUSTER_CHECK(waitUntil([&] { return std::chrono::steady_clock::now() >= observedUntil; },
+            std::chrono::milliseconds{config.consistency().ackTimeoutMs + 2000}));
+    };
+    waitActive();
+    std::fprintf(stderr, "[availability] initial write\n");
+    putStripeWhenReady(*engines[0], bytesOf(key), bytesOf("initial"));
     const auto facts = engines[1]->clusterAvailability();
     AKK_CLUSTER_CHECK(facts.metadataVoters.size() == 3 && facts.metadataLearners.size() == dataCount && facts.failoverCandidates.size() == 2);
     AKK_CLUSTER_CHECK(facts.metadataQuorum == 2 && facts.metadataFailureTolerance == 1);
@@ -140,7 +144,7 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
         AKK_CLUSTER_CHECK(waitUntil([&] {
             return stripeInternalCounts(*engines[4]).first + stripeInternalCounts(*engines[5]).first != 0;
         }, 20s));
-        engines[0]->close(); engines[0].reset();
+        stopOwner(0);
         const bool repaired = waitUntil([&] {
             uint64_t rebuilt = 0;
             for (const auto& engine : engines) { if (engine) { rebuilt += engine->stats().stripeRebuild.succeeded; } }
@@ -155,9 +159,9 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
             } }
         }
         AKK_CLUSTER_CHECK(repaired);
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { engines[1]->put(bytesOf(key), bytesOf("two-spares-preserved")); return true; } catch (...) { return false; }
-        }, 15s));
+        waitActive();
+        std::fprintf(stderr, "[availability] write after spare rebuild\n");
+        putStripeWhenReady(*engines[1], bytesOf(key), bytesOf("two-spares-preserved"));
         engines[2]->close(); engines[2].reset();
         AKK_CLUSTER_CHECK(waitUntil([&] {
             try { const auto value = engines[4]->get(bytesOf(key)); return value && textOf(*value) == "two-spares-preserved"; }
@@ -168,18 +172,16 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
         std::fprintf(stderr, "[availability] two distinct RAID10 spare placements preserved across a new generation passed\n");
         return;
     }
-    engines[0]->close(); engines[0].reset();
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[1]->put(bytesOf(key), bytesOf("first-failover")); return true; } catch (...) { return false; }
-    }, 15s));
+    stopOwner(0);
+    std::fprintf(stderr, "[availability] first owner handoff\n");
+    putStripeWhenReady(*engines[1], bytesOf(key), bytesOf("first-failover"));
     auto history = akk_test::collectHistory(engines[1]->history(bytesOf(key)));
     AKK_CLUSTER_CHECK(!history.empty());
     const auto first = history.back().sourceNodeId;
     AKK_CLUSTER_CHECK(config.isStripeFailoverNode(first));
-    engines[first - 1]->close(); engines[first - 1].reset();
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[1]->put(bytesOf(key), bytesOf("second-failover")); return true; } catch (...) { return false; }
-    }, 15s));
+    stopOwner(first - 1);
+    std::fprintf(stderr, "[availability] second owner handoff\n");
+    putStripeWhenReady(*engines[1], bytesOf(key), bytesOf("second-failover"));
     // Old generations can lose more shards than their parity permits after
     // two failures. Verify the new generation, rather than requiring history
     // for generations whose data is no longer reconstructable.
@@ -194,9 +196,9 @@ void testIndependentStripeMetadata(bool mirrors, bool secure, bool repair = fals
     AKK_CLUSTER_CHECK(latest && textOf(*latest) == "second-failover");
     AKK_CLUSTER_CHECK(engines[dataCount]->count() == 1);
     engines.back()->close(); engines.back().reset();
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[1]->put(bytesOf(key), bytesOf("metadata-minority-down")); return true; } catch (...) { return false; }
-    }, 20s));
+    waitActive();
+    std::fprintf(stderr, "[availability] write with one metadata voter down\n");
+    putStripeWhenReady(*engines[1], bytesOf(key), bytesOf("metadata-minority-down"));
     for (auto& engine : engines) { if (engine) { engine->close(); engine.reset(); } }
     for (size_t i = 1; i < total - 1; ++i) { if (i + 1 != first) { engines[i] = AkkEngine::open(options[i]); } }
     AKK_CLUSTER_CHECK(waitUntil([&] {

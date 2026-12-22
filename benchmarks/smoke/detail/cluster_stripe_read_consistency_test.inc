@@ -11,7 +11,7 @@ void testStripeOwnerReadRequiresQuorum(bool secure) {
     using namespace akkaradb::engine;
     const auto dir = makeTempDir(secure ? "stripe-owner-read-quorum-secure" : "stripe-owner-read-quorum-plain");
     const ClusterConfig config{{node(1, 34401, 34411), node(2, 34402, 34412), node(3, 34403, 34413)},
-        ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 500}, {}, {.dataShards = 2, .parityShards = 1}, 0, testClusterId(34400)};
+        ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 5000}, {}, {.dataShards = 2, .parityShards = 1}, 0, testClusterId(34400)};
     std::array<AkkEngineOptions, 3> options;
     std::array<std::unique_ptr<AkkEngine>, 3> engines;
     std::vector<ClusterPeerPublicKeyPin> pins;
@@ -56,10 +56,8 @@ void testStripeOwnerReadRequiresQuorum(bool secure) {
     for (size_t i = 0; i < engines.size(); ++i) {
         if (!engines[i]) { engines[i] = AkkEngine::open(options[i]); }
     }
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[leader - 1]->put(bytesOf(key), bytesOf("visible-after-recovery")); return true; }
-        catch (...) { return false; }
-    }, std::chrono::seconds{20}));
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
+    engines[leader - 1]->put(bytesOf(key), bytesOf("visible-after-recovery"));
     for (const auto& engine : engines) {
         const auto value = engine->get(bytesOf(key));
         AKK_CLUSTER_CHECK(value && textOf(*value) == "visible-after-recovery");

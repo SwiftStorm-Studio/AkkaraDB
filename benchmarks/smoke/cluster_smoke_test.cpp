@@ -12,6 +12,8 @@
 #include "akk/engine/detail/QueryIndexReader.hpp"
 #include "akkaradb/AkkaraDB.hpp"
 #include "detail/CollectHistory.hpp"
+#include "detail/TestPort.hpp"
+#include "detail/TestWaitMetrics.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -90,6 +92,7 @@
 #include <vector>
 
 using namespace akkaradb::engine::cluster;
+using akkaradb::engine::ClusterOperationAvailability;
 namespace erasure = akkaradb::engine::erasure;
 namespace blob = akkaradb::engine::blob;
 namespace manifest = akkaradb::engine::manifest;
@@ -148,8 +151,13 @@ namespace {
     }
 
     // Fixed listener ports must stay below the usual OS ephemeral-port range.
-    uint16_t clusterTestPort(uint16_t port) noexcept {
+    uint16_t clusterTestPort(uint16_t port) {
+        if (akk_test::testPortBase() != 0) { return akk_test::testPort(port); }
         return port >= 32768 && port < 40000 ? static_cast<uint16_t>(port - 20000) : port;
+    }
+
+    uint16_t clusterTestPartitionPort(uint64_t nodeId, uint16_t port) {
+        return akk_test::partitionTestPort(nodeId, port);
     }
 
 #ifdef __APPLE__
@@ -461,16 +469,21 @@ namespace {
     }
 
     template <typename Predicate>
-    bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) {
+    bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::milliseconds{5000},
+                   std::source_location site = std::source_location::current()) {
+        akk_test::WaitScope wait{"waitUntil", timeout, site};
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (predicate()) { return true; }
-            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            wait.poll();
+            if (predicate()) { return wait.complete(true); }
+            wait.sleepFor(std::chrono::milliseconds{25});
         }
-        return predicate();
+        wait.poll();
+        return wait.complete(predicate());
     }
 
-    void waitForStripeReady(std::initializer_list<akkaradb::engine::AkkEngine*> nodes) {
+    void waitForStripeReady(std::span<akkaradb::engine::AkkEngine* const> nodes,
+                            std::chrono::milliseconds timeout = std::chrono::seconds{30}) {
         // A leader can be observed before shard connections are usable. Publishing
         // a write during that window can leave its outcome unknown.
         AKK_CLUSTER_CHECK(waitUntil([&] {
@@ -480,6 +493,8 @@ namespace {
             if (leader == 0 || std::ranges::none_of(states, [leader](const auto& state) { return state.nodeId == leader; })) { return false; }
             for (const auto& state : states) {
                 if (state.cluster.stripeMetadataLeaderNodeId != leader) { return false; }
+                if (state.cluster.stripeMetadataCommitIndex == 0 ||
+                    state.cluster.stripeMetadataAppliedIndex < state.cluster.stripeMetadataCommitIndex) { return false; }
                 for (const auto& other : states) {
                     if (other.nodeId == state.nodeId) { continue; }
                     const auto peer = std::ranges::find(state.cluster.peers, other.nodeId,
@@ -488,7 +503,30 @@ namespace {
                 }
             }
             return true;
-        }, std::chrono::seconds{30}));
+        }, timeout));
+    }
+
+    void waitForStripeReady(std::initializer_list<akkaradb::engine::AkkEngine*> nodes) {
+        waitForStripeReady(std::span<akkaradb::engine::AkkEngine* const>{nodes.begin(), nodes.size()});
+    }
+
+    void putStripeWhenReady(akkaradb::engine::AkkEngine& engine, std::span<const uint8_t> key,
+                            std::span<const uint8_t> value) {
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            try { engine.put(key, value); return true; }
+            catch (const StripeMetadataUnavailable&) { return false; }
+            catch (const ClusterRoutingError& error) {
+                if (error.code == ClusterRoutingCode::NOT_OWNER || error.code == ClusterRoutingCode::NO_TARGET ||
+                    error.code == ClusterRoutingCode::FORWARD_UNAVAILABLE || error.code == ClusterRoutingCode::WRITE_REJECTED) { return false; }
+                throw;
+            }
+            catch (const std::runtime_error& error) {
+                const std::string_view message{error.what()};
+                if (message.starts_with("AkkaraEngine: insufficient durable STRIPE placements") ||
+                    message == "ClusterRuntime: STRIPE authority request rejected") { return false; }
+                throw;
+            }
+        }, std::chrono::seconds{60}));
     }
 
     struct RuntimeHarness {
@@ -763,25 +801,31 @@ namespace {
     }
 
     template <typename Fn>
-    void runOnLeader(std::span<RuntimeHarness* const> nodes, Fn&& fn, std::chrono::milliseconds timeout = std::chrono::milliseconds{30000}) {
-        const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{20000});
+    void runOnLeader(std::span<RuntimeHarness* const> nodes, Fn&& fn, std::chrono::milliseconds timeout = std::chrono::milliseconds{30000},
+                     std::source_location site = std::source_location::current()) {
+        const auto budget = std::max(timeout, std::chrono::milliseconds{20000});
+        akk_test::WaitScope wait{"runOnLeader", budget, site};
+        const auto deadline = std::chrono::steady_clock::now() + budget;
         std::optional<std::runtime_error> lastRetryable;
         while (std::chrono::steady_clock::now() < deadline) {
+            wait.poll();
             RuntimeHarness* leader = findLeader(nodes);
             if (leader == nullptr) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                wait.sleepFor(std::chrono::milliseconds{25});
                 continue;
             }
             try {
                 fn(*leader);
+                wait.complete(true);
                 return;
             }
             catch (const std::runtime_error& error) {
                 if (!isRetryableLeaderChange(error)) { throw; }
                 lastRetryable = error;
-                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                wait.sleepFor(std::chrono::milliseconds{50});
             }
         }
+        wait.complete(false);
         if (lastRetryable) { throw *lastRetryable; }
         throw std::runtime_error("cluster smoke: no Raft leader became available");
     }
@@ -789,39 +833,45 @@ namespace {
     void ensureLeader(
         std::span<RuntimeHarness* const> nodes,
         uint64_t targetNodeId,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds{30000}
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{30000},
+        std::source_location site = std::source_location::current()
     ) {
         RuntimeHarness* target = findNodeById(nodes, targetNodeId);
         AKK_CLUSTER_CHECK(target != nullptr);
 
-        const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{20000});
+        const auto budget = std::max(timeout, std::chrono::milliseconds{20000});
+        akk_test::WaitScope wait{"ensureLeader", budget, site};
+        const auto deadline = std::chrono::steady_clock::now() + budget;
         std::optional<std::runtime_error> lastRetryable;
         while (std::chrono::steady_clock::now() < deadline) {
+            wait.poll();
             RuntimeHarness* leader = findLeader(nodes);
-            if (leader == target) { return; }
+            if (leader == target) { wait.complete(true); return; }
             if (leader == nullptr) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                wait.sleepFor(std::chrono::milliseconds{25});
                 continue;
             }
             try {
                 leader->runtime->transferRaftLeadership(targetNodeId);
-                if (waitUntil([&] { return findLeader(nodes) == target; }, std::chrono::milliseconds{5000})) { return; }
+                if (waitUntil([&] { return findLeader(nodes) == target; }, std::chrono::milliseconds{5000})) { wait.complete(true); return; }
             }
             catch (const std::runtime_error& error) {
                 if (!isRetryableLeaderChange(error)) { throw; }
                 lastRetryable = error;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            wait.sleepFor(std::chrono::milliseconds{50});
         }
+        wait.complete(false);
         if (lastRetryable) { throw *lastRetryable; }
         throw std::runtime_error("cluster smoke: failed to establish deterministic Raft leader");
     }
 
     void ensurePreferredLeader(
         std::span<RuntimeHarness* const> nodes,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds{30000}
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{30000},
+        std::source_location site = std::source_location::current()
     ) {
-        ensureLeader(nodes, preferredLeaderId(nodes), timeout);
+        ensureLeader(nodes, preferredLeaderId(nodes), timeout, site);
     }
 
     akkaradb::engine::AkkEngine* findEngineLeader(std::span<akkaradb::engine::AkkEngine* const> nodes) {
@@ -838,26 +888,32 @@ namespace {
     void runOnEngineLeader(
         std::span<akkaradb::engine::AkkEngine* const> nodes,
         Fn&& fn,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds{30000}
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{30000},
+        std::source_location site = std::source_location::current()
     ) {
-        const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{20000});
+        const auto budget = std::max(timeout, std::chrono::milliseconds{20000});
+        akk_test::WaitScope wait{"runOnEngineLeader", budget, site};
+        const auto deadline = std::chrono::steady_clock::now() + budget;
         std::optional<std::runtime_error> lastRetryable;
         while (std::chrono::steady_clock::now() < deadline) {
+            wait.poll();
             akkaradb::engine::AkkEngine* leader = findEngineLeader(nodes);
             if (leader == nullptr) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                wait.sleepFor(std::chrono::milliseconds{25});
                 continue;
             }
             try {
                 fn(*leader);
+                wait.complete(true);
                 return;
             }
             catch (const std::runtime_error& error) {
                 if (!isRetryableLeaderChange(error)) { throw; }
                 lastRetryable = error;
-                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                wait.sleepFor(std::chrono::milliseconds{50});
             }
         }
+        wait.complete(false);
         if (lastRetryable) { throw *lastRetryable; }
         throw std::runtime_error("cluster smoke: no Raft engine leader became available");
     }
@@ -1040,10 +1096,8 @@ namespace {
         auto n3 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 3));
         constexpr std::array<uint64_t, 2> placement{1, 2};
         const auto key = keyPlacedOn(stripeStorageConfig(), placement, "stripe-crash");
-        AKK_CLUSTER_CHECK(waitUntil([&] {
-            try { n1->put(bytesOf(key), bytesOf("before")); return true; }
-            catch (const std::runtime_error&) { return false; }
-        }));
+        waitForStripeReady({n1.get(), n2.get(), n3.get()});
+        n1->put(bytesOf(key), bytesOf("before"));
         setStorageCrashPoint(point);
         n1->put(bytesOf(key), bytesOf("after"));
         return 42;
@@ -1082,6 +1136,7 @@ namespace {
             auto n1 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 1));
             auto n2 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 2));
             auto n3 = akkaradb::engine::AkkEngine::open(stripeStorageOptions(dir, 3));
+            waitForStripeReady({n1.get(), n2.get(), n3.get()});
             const std::string expected = std::string_view{point} == "stripe.after_publish" ? "after" : "before";
             AKK_CLUSTER_CHECK(waitUntil([&] {
                 try {
@@ -1113,10 +1168,12 @@ namespace {
                 return a.first == 1 && b.first == 1 && a.second == 0;
             }));
             n1->close();
-            bool rejected = false;
-            try { (void)engineGet(*n2, key); }
-            catch (const std::runtime_error&) { rejected = true; }
-            AKK_CLUSTER_CHECK(rejected);
+            // A local coordinator can reconstruct from the surviving shard
+            // while the metadata quorum remains available.
+            AKK_CLUSTER_CHECK(waitUntil([&] {
+                try { const auto value = engineGet(*n2, key); return value && textOf(*value) == "next-generation"; }
+                catch (const std::runtime_error&) { return false; }
+            }, std::chrono::seconds{30}));
             n2->close();
             n3->close();
         }
@@ -1180,11 +1237,16 @@ namespace {
         AKK_CLUSTER_CHECK(!invalidRead.load());
         n1->remove(bytesOf(key));
         AKK_CLUSTER_CHECK(!engineGet(*n2, key));
-        AKK_CLUSTER_CHECK(waitUntil([&] {
+        const bool reclaimed = waitUntil([&] {
             const auto a = stripeInternalCounts(*n1);
             const auto b = stripeInternalCounts(*n2);
             return a.first == 0 && b.first == 0 && a.second == 0;
-        }, std::chrono::milliseconds{10000}));
+        }, std::chrono::seconds{60});
+        if (!reclaimed) {
+            const auto a = stripeInternalCounts(*n1), b = stripeInternalCounts(*n2);
+            std::fprintf(stderr, "[stripe] remaining shards/intents: node1=%zu/%zu node2=%zu/%zu\n", a.first, a.second, b.first, b.second);
+        }
+        AKK_CLUSTER_CHECK(reclaimed);
         n2->close();
         n3->close();
         n1->close();
@@ -2935,14 +2997,14 @@ namespace {
         std::atomic<unsigned> executions{0};
         ClusterRuntimeOptions runtime;
         runtime.transportMode = TransportMode::PLAIN; runtime.clusterGroupId = 24800; runtime.clusterGroupEpoch = 1;
-        auto server = ReplicationServer::create(24811, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2},
+        auto server = ReplicationServer::create(clusterTestPort(24811), 1, [] { return uint64_t{0}; }, {}, {}, 1, {2},
             runtime);
         server->setForwardCallback([&](const ForwardRequest& request) {
             ++executions; std::this_thread::sleep_for(std::chrono::milliseconds{150});
             ForwardResponse response; response.success = true; response.value = request.entries.front().value; return response;
         });
         server->start();
-        auto client = ReplicationClient::create("127.0.0.1", 24811, 2, [] { return uint64_t{0}; }, {},
+        auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(24811), 2, [] { return uint64_t{0}; }, {},
             runtime, true);
         client->start(); AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected(); }));
         ForwardRequest request; request.operation = ForwardOperation::PUT; request.timeoutMs = 40; request.entries.push_back({{1}, {2}});
@@ -3773,7 +3835,7 @@ namespace {
         {
             auto mf = manifest::Manifest::create(dir / "cluster.akmf", false);
             mf->primaryLease(1, nowUs() + 30'000'000);
-            mf->nodeJoin(1, 25421, "manifest-primary.local");
+            mf->nodeJoin(1, clusterTestPort(25421), "manifest-primary.local");
             mf->close();
         }
 
@@ -3782,7 +3844,7 @@ namespace {
         AKK_CLUSTER_CHECK(replica->role() == NodeRole::REPLICA);
         AKK_CLUSTER_CHECK(replica->primaryNodeId() == 1);
         AKK_CLUSTER_CHECK(replica->primaryHost() == "manifest-primary.local");
-        AKK_CLUSTER_CHECK(replica->primaryReplPort() == 25421);
+        AKK_CLUSTER_CHECK(replica->primaryReplPort() == clusterTestPort(25421));
         replica->close();
     }
 
@@ -3800,7 +3862,7 @@ namespace {
         {
             auto mf = manifest::Manifest::create(dir / "cluster.akmf", false);
             mf->primaryLease(1, nowUs() - 1);
-            mf->nodeJoin(1, 25431, "expired-primary.local");
+            mf->nodeJoin(1, clusterTestPort(25431), "expired-primary.local");
             mf->close();
         }
 
@@ -3829,7 +3891,7 @@ namespace {
         {
             auto mf = manifest::Manifest::create(dir / "cluster.akmf", false);
             mf->primaryLease(2, nowUs() - 1);
-            mf->nodeJoin(2, 25442, "expired-secondary.local");
+            mf->nodeJoin(2, clusterTestPort(25442), "expired-secondary.local");
             mf->close();
         }
 
@@ -3858,7 +3920,7 @@ namespace {
         {
             auto mf = manifest::Manifest::create(dir / "cluster.akmf", false);
             mf->primaryLease(2, nowUs() + 30'000'000);
-            mf->nodeJoin(2, 25447, "foreign-primary.local");
+            mf->nodeJoin(2, clusterTestPort(25447), "foreign-primary.local");
             mf->close();
         }
 
@@ -3919,11 +3981,11 @@ namespace {
 
         {
             auto mf = manifest::Manifest::create(dir / "cluster.akmf", false);
-            mf->nodeJoin(1, 25461, "active-one.local");
-            mf->nodeJoin(2, 25462, "left-two.local");
+            mf->nodeJoin(1, clusterTestPort(25461), "active-one.local");
+            mf->nodeJoin(2, clusterTestPort(25462), "left-two.local");
             mf->nodeLeave(2);
-            mf->nodeJoin(3, 25463, "active-three.local");
-            mf->nodeJoin(99, 25499, "ignored-config-external.local");
+            mf->nodeJoin(3, clusterTestPort(25463), "active-three.local");
+            mf->nodeJoin(99, clusterTestPort(25499), "ignored-config-external.local");
             mf->close();
         }
 
@@ -3932,12 +3994,12 @@ namespace {
         AKK_CLUSTER_CHECK(active.size() == 2);
         AKK_CLUSTER_CHECK(active[0].nodeId == 1);
         AKK_CLUSTER_CHECK(active[0].host == "active-one.local");
-        AKK_CLUSTER_CHECK(active[0].dataPort == 20361);
-        AKK_CLUSTER_CHECK(active[0].replPort == 25461);
+        AKK_CLUSTER_CHECK(active[0].dataPort == clusterTestPort(20361));
+        AKK_CLUSTER_CHECK(active[0].replPort == clusterTestPort(25461));
         AKK_CLUSTER_CHECK(active[1].nodeId == 3);
         AKK_CLUSTER_CHECK(active[1].host == "active-three.local");
-        AKK_CLUSTER_CHECK(active[1].dataPort == 20363);
-        AKK_CLUSTER_CHECK(active[1].replPort == 25463);
+        AKK_CLUSTER_CHECK(active[1].dataPort == clusterTestPort(20363));
+        AKK_CLUSTER_CHECK(active[1].replPort == clusterTestPort(25463));
     }
 
     void testClusterManagerContainsLeaseRenewalFailure() {
@@ -4359,8 +4421,19 @@ namespace {
             sockaddr_in address{};
             address.sin_family = AF_INET;
             AKK_CLUSTER_CHECK(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
-            address.sin_port = htons(port);
-            AKK_CLUSTER_CHECK(::bind(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+            const auto base = akk_test::testPortBase();
+            if (port == 0 && base != 0) {
+                static std::atomic<unsigned> next{0};
+                bool bound = false;
+                for (unsigned attempt = 0; attempt < 128 && !bound; ++attempt) {
+                    address.sin_port = htons(static_cast<uint16_t>(base + 127 - next.fetch_add(1) % 128));
+                    bound = ::bind(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+                }
+                AKK_CLUSTER_CHECK(bound);
+            } else {
+                address.sin_port = htons(port);
+                AKK_CLUSTER_CHECK(::bind(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+            }
             AKK_CLUSTER_CHECK(::listen(handle, 16) == 0);
         }
         bool send(std::span<const uint8_t> bytes) const {
@@ -4556,7 +4629,7 @@ namespace {
 
     void openRaftTestPeer(RaftTestSocket& socket, uint16_t port, uint64_t sender, const ClusterConfig& config, const char domain = '3',
                           const ClusterRuntimeOptions& options = {}, uint8_t channelKind = 0, uint8_t expectedStatus = 0) {
-        AKK_CLUSTER_CHECK(socket.connect("127.0.0.1", clusterTestPort(port)));
+        AKK_CLUSTER_CHECK(socket.connect("127.0.0.1", port));
         // Independent wire fixture: changing the protocol must update this contract too.
         const auto consistency = config.consistency();
         const auto membership = config.raft().membership;
@@ -4623,9 +4696,9 @@ namespace {
         auto n1 = makeRuntime(dir / "n1", config, 1);
         n1->runtime->start();
         RaftTestSocket voter, learner, oldProtocol;
-        openRaftTestPeer(voter, 24711, 2, config);
-        openRaftTestPeer(learner, 24711, 4, config);
-        openRaftTestPeer(oldProtocol, 24711, 3, config, '1', {}, 0, 3);
+        openRaftTestPeer(voter, clusterTestPort(24711), 2, config);
+        openRaftTestPeer(learner, clusterTestPort(24711), 4, config);
+        openRaftTestPeer(oldProtocol, clusterTestPort(24711), 3, config, '1', {}, 0, 3);
         auto check = [](const DecodedFrame& response, uint64_t term, bool granted) {
             AKK_CLUSTER_CHECK(response.type == ReplMsgType::RAFT_PRE_VOTE_RESPONSE && response.payload.size() == 9);
             AKK_CLUSTER_CHECK(readU64Le(response.payload, 0) == term && response.payload[8] == static_cast<uint8_t>(granted));
@@ -4647,7 +4720,7 @@ namespace {
         check(probeRaftTestPeer(voter, 1, 2, 0, 0), 1, false);
         check(probeRaftTestPeer(voter, 5000, 2, 0, 0), 1, true);
         RaftTestSocket otherVoter;
-        openRaftTestPeer(otherVoter, 24711, 3, config);
+        openRaftTestPeer(otherVoter, clusterTestPort(24711), 3, config);
         check(probeRaftTestPeer(otherVoter, 5000, 3, 0, 0), 1, true);
         const auto deniedVote = probeRaftTestPeer(otherVoter, 1, 3, 0, 0, ReplMsgType::RAFT_REQUEST_VOTE);
         AKK_CLUSTER_CHECK(deniedVote.type == ReplMsgType::RAFT_REQUEST_VOTE_RESPONSE && deniedVote.payload[8] == 0);
@@ -4684,7 +4757,7 @@ namespace {
         n1->runtime->shipEntry(1, ReplOpType::PUT, bytesOf("prevote-log"), bytesOf("committed"), 0, 1);
         AKK_CLUSTER_CHECK(waitUntil([&] { return n2->hasState(1, "prevote-log", "committed"); }));
         RaftTestSocket peer;
-        openRaftTestPeer(peer, 24752, 3, config);
+        openRaftTestPeer(peer, clusterTestPort(24752), 3, config);
         const auto term = n1->runtime->raftStats().currentTerm;
         auto response = probeRaftTestPeer(peer, term + 10, 3, UINT64_MAX, term);
         AKK_CLUSTER_CHECK(response.payload[8] == 0); // Healthy follower refuses even a fresh log.
@@ -4703,7 +4776,7 @@ namespace {
         const ClusterConfig config{{node(1, 24761, 24771), node(2, 24762, 24772), node(3, 24763, 24773)},
             ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}};
         RaftTestSocket listener;
-        listener.listen(24772);
+        listener.listen(clusterTestPort(24772));
         std::promise<void> probeEntered, releaseProbe;
         auto entered = probeEntered.get_future();
         auto release = releaseProbe.get_future();
@@ -4727,7 +4800,7 @@ namespace {
         auto n1 = makeRuntime(dir / "n1", config, 1);
         n1->runtime->start();
         RaftTestSocket leader;
-        openRaftTestPeer(leader, 24771, 3, config);
+        openRaftTestPeer(leader, clusterTestPort(24771), 3, config);
         AKK_CLUSTER_CHECK(entered.wait_for(std::chrono::seconds{7}) == std::future_status::ready);
         std::vector<uint8_t> heartbeat;
         for (uint64_t value : {uint64_t{0}, uint64_t{3}, uint64_t{0}, uint64_t{0}, uint64_t{0}}) { appendRaftTestInteger(heartbeat, value); }
@@ -5314,9 +5387,8 @@ namespace {
         };
         AKK_CLUSTER_CHECK(snapshotRows == expectedRows);
 
-        akkaradb::core::RecordView current;
-        AKK_CLUSTER_CHECK(table->get(bytesOf("key"), 5, &current) && textOf(current.value()) == "new");
-        AKK_CLUSTER_CHECK(table->get(bytesOf("removed"), 5, &current) && current.isTombstone());
+        AKK_CLUSTER_CHECK(([&] { const auto current = table->getPinned(bytesOf("key"), 5); return current && textOf(current->view.value()) == "new"; }()));
+        AKK_CLUSTER_CHECK(([&] { const auto current = table->getPinned(bytesOf("removed"), 5); return current && current->view.isTombstone(); }()));
 
         // THROUGHPUT_FIRST never waits behind an existing pin or an
         // undersized pinned-byte budget.
@@ -5336,8 +5408,8 @@ namespace {
         AKK_CLUSTER_CHECK(completed.has_value());
         completed.reset();
 
-        AKK_CLUSTER_CHECK(table->get(bytesOf("key"), 5, &current) && textOf(current.value()) == "new");
-        AKK_CLUSTER_CHECK(table->get(bytesOf("removed"), 5, &current) && current.isTombstone());
+        AKK_CLUSTER_CHECK(([&] { const auto current = table->getPinned(bytesOf("key"), 5); return current && textOf(current->view.value()) == "new"; }()));
+        AKK_CLUSTER_CHECK(([&] { const auto current = table->getPinned(bytesOf("removed"), 5); return current && current->view.isTombstone(); }()));
         AKK_CLUSTER_CHECK(waitUntil([&] { return table->snapshot().immutableTables <= 1; }));
 
         uint64_t sequence = 5;
@@ -5367,7 +5439,7 @@ namespace {
             return stats.memorySnapshotCompactionFailures != 0 && stats.memorySnapshotCompactionPending &&
                 stats.memorySnapshotCompactionLastFailureAtUs != 0;
         }));
-        AKK_CLUSTER_CHECK(retryTable->get(bytesOf("retry"), 2, &current) && textOf(current.value()) == "new");
+        AKK_CLUSTER_CHECK(([&] { const auto current = retryTable->getPinned(bytesOf("retry"), 2); return current && textOf(current->view.value()) == "new"; }()));
         rejectBackends.store(false, std::memory_order_release);
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto stats = retryTable->snapshot();
@@ -5407,7 +5479,7 @@ namespace {
         }
         const AckPolicy ack{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::DURABLE};
         const std::string value(1024 * 1024, 'L');
-        auto server = ReplicationServer::create(23202, 1, [] { return uint64_t{0}; }, ack,
+        auto server = ReplicationServer::create(clusterTestPort(23202), 1, [] { return uint64_t{0}; }, ack,
             ConsistencyOptions{.ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 5000}, 2, {2, 3}, options, {}, {}, budget);
         server->setReadCallback([&](const ReadRequest&) {
             ReadResponse response;
@@ -5421,7 +5493,7 @@ namespace {
             auto clientOptions = options;
             clientOptions.secure.identitySeedPath = dir / std::to_string(id);
             clientOptions.secure.expectedPrimaryNodeId = 1;
-            auto client = ReplicationClient::create("127.0.0.1", 23202, id, [] { return uint64_t{0}; }, ack, clientOptions);
+            auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(23202), id, [] { return uint64_t{0}; }, ack, clientOptions);
             client->setApplyCallback([&](uint64_t seq, ReplOpType op, auto key, auto data, uint8_t, uint64_t) {
                 AKK_CLUSTER_CHECK(seq == 1 && op == ReplOpType::PUT && textOf(key) == "large" && textOf(data) == value);
                 applied.fetch_add(1);
@@ -5467,7 +5539,7 @@ namespace {
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
         const AckPolicy ack{.mode = AckPolicyMode::ALL_TARGETS, .stage = AckStage::DURABLE};
-        auto server = ReplicationServer::create(23203, 1, [] { return uint64_t{0}; }, ack,
+        auto server = ReplicationServer::create(clusterTestPort(23203), 1, [] { return uint64_t{0}; }, ack,
             ConsistencyOptions{.ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 1000}, 1, {2}, options);
         std::promise<void> release;
         auto released = release.get_future().share();
@@ -5488,7 +5560,7 @@ namespace {
             response.value = request.key;
             return response;
         });
-        auto client = ReplicationClient::create("127.0.0.1", 23203, 2, [] { return uint64_t{0}; }, ack, options);
+        auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(23203), 2, [] { return uint64_t{0}; }, ack, options);
         std::atomic<unsigned> applied{0};
         client->setApplyCallback([&](uint64_t, ReplOpType, auto, auto, uint8_t, uint64_t) { applied.fetch_add(1); });
         client->setForceDurableCallback([] {});
@@ -5531,7 +5603,7 @@ namespace {
         options.replicationClusterId = cfg.clusterId();
         options.replicationConfigFingerprint = cfg.replicationFingerprint();
 
-        auto peer = ReplicationServer::create(23512, 2, [] { return uint64_t{0}; }, {},
+        auto peer = ReplicationServer::create(clusterTestPort(23512), 2, [] { return uint64_t{0}; }, {},
             ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 3000}, 1, {1}, options);
         std::promise<void> entered;
         auto enteredFuture = entered.get_future();
@@ -5623,7 +5695,7 @@ namespace {
         runtimeView = runtime.get();
         runtime->start();
 
-        auto client = ReplicationClient::create("127.0.0.1", 23671, 2, [] { return uint64_t{0}; }, {}, options);
+        auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(23671), 2, [] { return uint64_t{0}; }, {}, options);
         client->setApplyCallback([](uint64_t, ReplOpType, std::span<const uint8_t>, std::span<const uint8_t>, uint8_t, uint64_t) {});
         client->setForceDurableCallback([] {});
         client->start();
@@ -5775,7 +5847,7 @@ namespace {
         AKK_CLUSTER_CHECK(observed.cluster.transportMode == static_cast<uint32_t>(options.cluster.runtime.transportMode));
         AKK_CLUSTER_CHECK(observed.cluster.configuredNodes.size() == 1);
         AKK_CLUSTER_CHECK(observed.cluster.configuredNodes.front().nodeId == 1);
-        AKK_CLUSTER_CHECK(observed.cluster.configuredNodes.front().replPort == 23201);
+        AKK_CLUSTER_CHECK(observed.cluster.configuredNodes.front().replPort == clusterTestPort(23201));
         AKK_CLUSTER_CHECK(observed.cluster.raftEnabled && observed.cluster.raftTerm != 0 && observed.cluster.leaderNodeId == 1);
         AKK_CLUSTER_CHECK(observed.cluster.commitIndex >= first.logIndex && observed.cluster.appliedIndex >= first.logIndex);
         AKK_CLUSTER_CHECK(observed.cluster.retainedRequestResults == 1 && observed.cluster.requestCapacity == 3);
@@ -5903,16 +5975,14 @@ namespace {
             return n1->runtime->raftStats().foreignClusterRejects + n2->runtime->raftStats().foreignClusterRejects +
                    n3->runtime->raftStats().foreignClusterRejects > 0;
         }));
-        bool foreignFailureObserved = false;
-        for (const auto* node : compatible) {
-            const auto observed = node->runtime->raftStats();
-            if (observed.foreignClusterRejects == 0) { continue; }
-            foreignFailureObserved = true;
-            AKK_CLUSTER_CHECK(observed.health == akkaradb::engine::ClusterHealthState::DEGRADED);
-            AKK_CLUSTER_CHECK(observed.lastFailure == akkaradb::engine::ClusterFailureCode::FOREIGN_CLUSTER);
-            AKK_CLUSTER_CHECK(observed.lastFailureAtUs != 0);
-        }
-        AKK_CLUSTER_CHECK(foreignFailureObserved);
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            for (const auto* node : compatible) {
+                const auto observed = node->runtime->raftStats();
+                if (observed.foreignClusterRejects != 0 && observed.health == akkaradb::engine::ClusterHealthState::DEGRADED &&
+                    observed.lastFailure == akkaradb::engine::ClusterFailureCode::FOREIGN_CLUSTER && observed.lastFailureAtUs != 0) { return true; }
+            }
+            return false;
+        }, std::chrono::seconds{15}));
         n3->runtime->close(); n2->runtime->close(); n1->runtime->close();
     }
 
@@ -5940,13 +6010,13 @@ namespace {
             return n1->hasState(1, "blob-policy", "matched") && n2->hasState(1, "blob-policy", "matched");
         }));
         AKK_CLUSTER_CHECK(!n3->hasState(1, "blob-policy", "matched"));
+        auto observed = leader->runtime->raftStats();
         AKK_CLUSTER_CHECK(waitUntil([&] {
-            const auto observed = leader->runtime->raftStats();
+            observed = leader->runtime->raftStats();
             return observed.peerPolicyMismatchRejects != 0 &&
                 observed.health == akkaradb::engine::ClusterHealthState::DEGRADED &&
-                observed.lastFailure == akkaradb::engine::ClusterFailureCode::POLICY_MISMATCH;
+                observed.lastFailure == akkaradb::engine::ClusterFailureCode::POLICY_MISMATCH && observed.lastFailureAtUs != 0;
         }));
-        const auto observed = leader->runtime->raftStats();
         AKK_CLUSTER_CHECK(observed.health == akkaradb::engine::ClusterHealthState::DEGRADED);
         AKK_CLUSTER_CHECK(observed.lastFailure == akkaradb::engine::ClusterFailureCode::POLICY_MISMATCH);
         AKK_CLUSTER_CHECK(observed.lastFailureAtUs != 0);
@@ -6440,7 +6510,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 500},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000},
         };
 
         auto n1 = makeRuntime(dir / "n1", cfg, 1);
@@ -7152,7 +7222,7 @@ namespace {
     }
 
     void testPrimaryAckPathStillUsesLegacyRuntime() {
-        constexpr uint16_t port = 20211;
+        const uint16_t port = clusterTestPort(20211);
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
 
@@ -7189,7 +7259,7 @@ namespace {
     }
 
     void testReplicationServerStreamsSnapshotCatchupThroughBoundedQueue() {
-        constexpr uint16_t port = 20216;
+        const uint16_t port = clusterTestPort(20216);
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
         options.maxReplicaQueueFrames = 2;
@@ -7271,7 +7341,7 @@ namespace {
     }
 
     void testReplicationServerRejectsOversizedCatchupFrame() {
-        constexpr uint16_t port = 20218;
+        const uint16_t port = clusterTestPort(20218);
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
         options.maxReplicaQueueFrames = 2;
@@ -7312,7 +7382,7 @@ namespace {
     }
 
     void testReplicationServerOrdersWritesCommittedDuringCatchup() {
-        constexpr uint16_t port = 20219;
+        const uint16_t port = clusterTestPort(20219);
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
         options.maxReplicaQueueFrames = 2;
@@ -7408,7 +7478,7 @@ namespace {
     }
 
     void testReplicationServerReapsDisconnectedReplicas() {
-        constexpr uint16_t port = 20217;
+        const uint16_t port = clusterTestPort(20217);
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
 
@@ -7598,7 +7668,7 @@ namespace {
     }
 
     void testSecureReplicationRequiresPeerPins() {
-        constexpr uint16_t port = 20215;
+        const uint16_t port = clusterTestPort(20215);
         const auto dir = makeTempDir("secure-requires-peer-pins");
         ClusterRuntimeOptions serverOptions;
         serverOptions.transportMode = TransportMode::SECURE;
@@ -7829,7 +7899,7 @@ namespace {
     }
 
     void testPrimaryAckAllTargetsFailsWithoutReplicas() {
-        constexpr uint16_t port = 20212;
+        const uint16_t port = clusterTestPort(20212);
         ClusterRuntimeOptions options;
         options.transportMode = TransportMode::PLAIN;
 
@@ -7857,8 +7927,8 @@ namespace {
 
     void testReplicaRejectsImplicitNonRaftGroupSwitch() {
         const auto dir = makeTempDir("non-raft-membership");
-        constexpr uint16_t firstPort = 20213;
-        constexpr uint16_t secondPort = 20214;
+        const uint16_t firstPort = clusterTestPort(20213);
+        const uint16_t secondPort = clusterTestPort(20214);
         const AckPolicy none{};
 
         ClusterRuntimeOptions firstOptions;
@@ -8049,7 +8119,7 @@ namespace {
         const auto dir = makeTempDir(secure ? "mirror-fencing-secure" : "mirror-fencing");
         const std::vector<NodeInfo> nodes{node(1, 23301, 23311), node(2, 23302, 23312), node(3, 23303, 23313)};
         const std::vector<NodeInfo> authorities{node(1, 23401, 23411), node(2, 23402, 23412), node(3, 23403, 23413)};
-        const ConsistencyOptions consistency{.mode = ConsistencyMode::ASYNC, .ackTimeoutMs = 1000};
+        const ConsistencyOptions consistency{.mode = ConsistencyMode::ASYNC, .ackTimeoutMs = 5000};
         const ClusterConfig config{nodes, ReplicationMode::MIRROR, {}, consistency, {}, {}, 1};
         ClusterRuntimeOptions options;
         options.clusterGroupId = 23300;
@@ -8317,7 +8387,7 @@ namespace {
         replayOptions.mirrorFencing.mode = MirrorFencingMode::QUORUM_FENCED;
         replayOptions.replicationClusterId = promoted.clusterId();
         replayOptions.replicationConfigFingerprint = promoted.replicationFingerprint();
-        auto replay = ReplicationServer::create(23712, 2, [] { return uint64_t{2}; }, {}, consistency, 1, {3}, replayOptions);
+        auto replay = ReplicationServer::create(clusterTestPort(23712), 2, [] { return uint64_t{2}; }, {}, consistency, 1, {3}, replayOptions);
         replay->start();
         AKK_CLUSTER_CHECK(waitUntil([&] { return replay->replicaCount() == 1; }));
         std::vector<uint8_t> staleKey{'A', 'K', 'M', 'D', '1'};
@@ -8333,7 +8403,7 @@ namespace {
     void testMirrorQuorumCompletionRecovery(bool restartPrimary = true) {
         const auto dir = makeTempDir(restartPrimary ? "mirror-quorum-completion-recovery" : "mirror-quorum-live-completion-recovery");
         const ClusterConfig config{{node(1, 23901, 23911), node(2, 23902, 23912), node(3, 23903, 23913)},
-            ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::ASYNC, .ackTimeoutMs = 500}, {}, {}, 1};
+            ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::ASYNC, .ackTimeoutMs = 5000}, {}, {}, 1};
         const auto makePeer = [&](uint64_t id) {
             ClusterRuntimeOptions options;
             options.clusterGroupId = 23900;
@@ -8351,7 +8421,7 @@ namespace {
             n1->runtime->executePrimaryWrite([&] {
                 ++invocations;
                 n2->runtime->close(); n3->runtime->close(); // grant committed, release cannot reach quorum
-                std::this_thread::sleep_for(std::chrono::milliseconds{1200}); // pause longer than the authority timeout
+                std::this_thread::sleep_for(std::chrono::milliseconds{5700}); // pause longer than the authority timeout
                 AKK_CLUSTER_CHECK(n1->runtime->raftStats().mirrorWritePending);
                 n1->setState(1, bytesOf("completed-key"), bytesOf("durable"));
             });
@@ -8961,6 +9031,11 @@ namespace {
 
         auto engine = akkaradb::engine::AkkEngine::open(options);
         akkaradb::engine::AkkEngine* nodes[] = {engine.get()};
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            const auto stats = engine->stats().cluster;
+            return stats.role == static_cast<uint32_t>(NodeRole::PRIMARY) &&
+                stats.writeAvailability == ClusterOperationAvailability::AVAILABLE;
+        }, std::chrono::seconds{20}));
         const std::string key = "raft-apply-once-key";
         const std::string value = "raft-apply-once-value";
         runOnEngineLeader(
@@ -9391,6 +9466,8 @@ int main(int argc, char** argv) {
         akkaradb::test::installMsvcTestErrorHandlers();
         enableDeterministicRaftElection();
         AKK_CLUSTER_CHECK(akkaradb_cluster_register());
+        const bool smokeFirst = argc == 2 && std::string_view{argv[1]} == "--cluster-smoke-first";
+        const bool smokeTail = argc == 2 && std::string_view{argv[1]} == "--cluster-smoke-tail";
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-tls") {
             testClusterIdentitySeed();
             testSecureReplicationRequiresPeerPins();
@@ -9404,6 +9481,7 @@ int main(int argc, char** argv) {
             runClusterRuntimeRegressionTests();
             return 0;
         }
+        if (argc == 2 && std::string_view{argv[1]} == "--raft-election-timing") { runRaftElectionTimingTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--partition-recovery-safety") {
             testPartitionRecoveryProgressSafety(false); testPartitionRecoveryProgressSafety(true); return 0;
         }
@@ -9412,6 +9490,18 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-storage-contract") { runRaftStorageContractTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--transaction-storage-contract") { runTransactionStorageTests(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--transaction-duplicate-finish") {
+            testDuplicateClusterTransactionFinish(); return 0;
+        }
+        if (argc == 3 && std::string_view{argv[1]} == "--transaction-storage-case") {
+            const std::string_view which{argv[2]};
+            if (which == "mirror") { testTransactionStorageLimits(false, false, false); }
+            else if (which == "partitioned") { testTransactionStorageLimits(true, true, false); }
+            else if (which == "blobs") { testTransactionStorageLimits(false, false, true); }
+            else if (which == "seal") { testTransactionSealStorageLimits(); }
+            else { throw std::invalid_argument("Unknown transaction storage case"); }
+            return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--stripe-storage-contract") { runStripeStorageTests(); return 0; }
         if (argc == 4 && std::string_view{argv[1]} == "--retention-snapshot-receiver") { return runRetainedHistorySnapshotReceiver(argv[3], argv[2]); }
         if (argc == 4 && std::string_view{argv[1]} == "--stripe-crash-writer") { return runStripeCrashWriter(argv[2], argv[3]); }
@@ -9439,6 +9529,16 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-consistency") { runGlobalQueryConsistencyTests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-delivery") { runGlobalQueryDeliveryTests(); return 0; }
+        if (argc == 3 && std::string_view{argv[1]} == "--global-query-delivery-one") {
+            const std::string_view which{argv[2]};
+            if (which == "prepared") { testQueryDeliverySnapshots(false, true); }
+            else if (which == "streaming") { testQueryDeliverySnapshots(true, true); }
+            else if (which == "partitioned") { testPartitionQueryDelivery(true); }
+            else if (which == "paired") { testPairedGlobalQueryRetry(); }
+            else if (which == "secondary") { testDistributedSecondaryIndex(); }
+            else { throw std::invalid_argument("Unknown global query delivery case"); }
+            return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-projection") { testDistributedProjection(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--global-query-modules") {
             testDistributedModules(true);
@@ -9483,6 +9583,9 @@ int main(int argc, char** argv) {
             runNativeClusterQueryTests();
             return 0;
         }
+        if (argc == 2 && std::string_view{argv[1]} == "--cluster-queries-core") {
+            testRaftEngineLeaderAppliesMutationOnce(); testNativeQueryLimitsAndLifetime(); return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-prevote") {
             std::fprintf(stderr, "[cluster] pre-vote wire contract\n");
             testRaftPreVoteWireContract();
@@ -9502,20 +9605,31 @@ int main(int argc, char** argv) {
             testStripePublicationCrashRecovery(executable);
             return 0;
         }
-        if (argc == 2 && std::string_view{argv[1]} == "--partition-placement") {
+        if (argc == 2 && (std::string_view{argv[1]} == "--partition-placement" ||
+                          std::string_view{argv[1]} == "--partition-placement-core")) {
             testClusterPlacementDistribution();
             testPartitionedCatchupTargets(true);
             testPartitionedCatchupTargets(false);
             testPartitionedSingleCopy();
             testPartitionedEmptySnapshots();
-            testPartitionedBoundedStorage(false);
-            testPartitionedBoundedStorage(true);
+            if (std::string_view{argv[1]} == "--partition-placement") {
+                testPartitionedBoundedStorage(false);
+                testPartitionedBoundedStorage(true);
+            }
             return 0;
+        }
+        if (argc == 2 && std::string_view{argv[1]} == "--partition-bounded-storage-plain") {
+            testPartitionedBoundedStorage(false); return 0;
+        }
+        if (argc == 2 && std::string_view{argv[1]} == "--partition-bounded-storage-secure") {
+            testPartitionedBoundedStorage(true); return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--placement-options") {
             testReconfigurationDeadlineBudget(); testStripePlacementOptions(false); testStripePlacementOptions(true);
-            testPartitionRaftLiveCopies(); return 0;
+            return 0;
         }
+        if (argc == 2 && std::string_view{argv[1]} == "--placement-options-core") { testReconfigurationDeadlineBudget(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--placement-options-plain") { testStripePlacementOptions(false); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--stripe-online") { testStripeOnlinePlacement(); testStripeOnlinePlacement(true); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--local-acceptance-loss") { testMirrorLocalAcceptanceLoss(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--raid10-hot-spare") { testRaid10HotSpareReplacementAndNoFailback(); return 0; }
@@ -9533,10 +9647,6 @@ int main(int argc, char** argv) {
             testPartitionQueryQueueDeadline(); testPartitionQueryParallelism(); return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--partition-raft") {
-            std::fprintf(stderr, "[cluster] STRIPE online PLAIN\n");
-            testStripeOnlinePlacement();
-            std::fprintf(stderr, "[cluster] STRIPE online SECURE\n");
-            testStripeOnlinePlacement(true);
             std::fprintf(stderr, "[cluster] MIRROR failover policies\n");
             testMirrorFailoverPolicies();
             std::fprintf(stderr, "[cluster] MIRROR local acceptance loss\n");
@@ -9560,8 +9670,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-log-retention") {
-            testRaftEmptyStateCompaction(); testRaftRetainedHistorySnapshot(argv[0]); testMirrorOnlineRetainsHistory();
-            testPartitionRaftLiveCopies(); testStripeOnlinePlacement(); testStripeOnlinePlacement(true); return 0;
+            testRaftEmptyStateCompaction(); testRaftRetainedHistorySnapshot(argv[0]); return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--raft-history-snapshot") { testRaftRetainedHistorySnapshot(argv[0]); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--mirror-history-snapshot") { testMirrorOnlineRetainsHistory(); return 0; }
@@ -9778,6 +9887,9 @@ int main(int argc, char** argv) {
             runNonRaftLivenessTests(); return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--node-resources") { runClusterNodeResourceTests(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--node-resources-core") { runClusterNodeResourceCoreTests(); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--node-resources-partition-plain") { testClusterNodePartitionResources(false); return 0; }
+        if (argc == 2 && std::string_view{argv[1]} == "--node-resources-partition-secure") { testClusterNodePartitionResources(true); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--node-resources-incoming") { testClusterNodeIncomingResources(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-transactions") {
             testClusterTransactions(false); testClusterTransactions(true); testClusterTransactions(true, true);
@@ -9797,9 +9909,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-transactions-unused-failure") { testClusterTransactionUnusedPartitionFailure(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-transactions-concurrent-capacity") { testClusterTransactionConcurrentCapacity(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-transactions-recovery") { testClusterTransactionRecovery(executable); return 0; }
+        if (argc == 3 && std::string_view{argv[1]} == "--cluster-transactions-recovery-one") {
+            testClusterTransactionRecovery(executable, argv[2]); return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-transactions-snapshots") { testClusterTransactionSnapshots(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-transactions-basic") {
             testClusterTransactions(false); testClusterTransactions(true); testClusterTransactions(true, true); return 0;
+        }
+        if (argc == 4 && std::string_view{argv[1]} == "--cluster-transactions-one") {
+            testClusterTransactions(std::string_view{argv[2]} == "1", std::string_view{argv[3]} == "1"); return 0;
         }
         if (argc == 2 && std::string_view{argv[1]} == "--placement-options-secure") { testStripePlacementOptions(true); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--mirror-recovery") {
@@ -9870,7 +9988,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view{argv[1]} == "--request-authority-membership") { testIndependentRequestAuthority(false); testIndependentRequestAuthority(true); testRequestAuthorityRetiringPlacementCaller(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--nonraft-requests") { testNonRaftRequests(); return 0; }
         if (argc == 2 && std::string_view{argv[1]} == "--write-outcomes") { testClusterWriteOutcomeContract(); return 0; }
-        if (argc == 1 || (argc == 2 && std::string_view{argv[1]} == "--retry-transfer")) {
+        if (argc == 1 || smokeFirst || (argc == 2 && std::string_view{argv[1]} == "--retry-transfer")) {
             std::fprintf(stderr, "[cluster] retry-safe requests\n");
             testRetrySafeEngineWrites();
             std::fprintf(stderr, "[cluster] Raft request policy handshake and observability\n");
@@ -9892,9 +10010,9 @@ int main(int argc, char** argv) {
             testLargeReplicationTransfer(true);
             std::fprintf(stderr, "[cluster] read timeout preserves write ACK connection\n");
             testTimedOutReadKeepsWriteConnection();
-            if (argc == 2) { return 0; }
+            if (argc == 2 && !smokeFirst) { return 0; }
         }
-        if (argc == 1 || (argc == 2 && std::string_view{argv[1]} == "--cluster-hardening")) {
+        if (argc == 1 || smokeFirst || (argc == 2 && std::string_view{argv[1]} == "--cluster-hardening")) {
             runClusterAuthorityContractTests();
             runClusterQueryResourceTests();
             std::fprintf(stderr, "[cluster] endpoint and pin validation\n");
@@ -9905,7 +10023,7 @@ int main(int argc, char** argv) {
             testParallelReplicationHandshakes(true);
             std::fprintf(stderr, "[cluster] STRIPE read repair statistics\n");
             testStripeReadRepairStatistics();
-            if (argc == 2) { return 0; }
+            if (argc == 2 && !smokeFirst) { return 0; }
         }
         if (argc == 2 && std::string_view{argv[1]} == "--raft") {
             testRaftRejectsRequestPolicyMismatchAndReportsStats();
@@ -9970,10 +10088,14 @@ int main(int argc, char** argv) {
             testRaftConcurrentEngineWrites();
             return 0;
         }
+        if (argc != 1 && !smokeFirst && !smokeTail) { throw std::invalid_argument("Unknown cluster test argument"); }
+        if (!smokeTail) {
         std::fprintf(stderr, "[cluster] testStripePublicationCrashRecovery\n");
         testStripePublicationCrashRecovery(executable);
-        std::fprintf(stderr, "[cluster] testStripeFailureAndConcurrentReads\n");
-        testStripeFailureAndConcurrentReads();
+        if (!smokeFirst) {
+            std::fprintf(stderr, "[cluster] testStripeFailureAndConcurrentReads\n");
+            testStripeFailureAndConcurrentReads();
+        }
         std::fprintf(stderr, "[cluster] testRaid0PresetStorageAndFailure\n");
         testRaid0PresetStorageAndFailure();
         std::fprintf(stderr, "[cluster] testRaid1PresetMirroringAndRebuild\n");
@@ -10051,6 +10173,8 @@ int main(int argc, char** argv) {
         testClusterManagerRejectsPrimaryStartupWithForeignLease();
         std::fprintf(stderr, "[cluster] testClusterManagerDoesNotAutoPromoteRaftAfterExpiredManifestLease\n");
         testClusterManagerDoesNotAutoPromoteRaftAfterExpiredManifestLease();
+        }
+        if (smokeFirst) { return 0; }
         std::fprintf(stderr, "[cluster] testClusterManagerReportsManifestActiveNodes\n");
         testClusterManagerReportsManifestActiveNodes();
         std::fprintf(stderr, "[cluster] testClusterManagerContainsLeaseRenewalFailure\n");

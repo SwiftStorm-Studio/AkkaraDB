@@ -34,14 +34,14 @@ void testTransactionStorageLimits(bool partitioned, bool secure, bool blobs) {
     tx.put(boundaryKey, boundaryValue);
     tx.put(fullKey, {});
     tx.put(bytesOf("after-rejection"), bytesOf("committed"));
-    tx.commit();
+    commitClusterTestTransaction(*fixture.engines[0], tx);
     AKK_CLUSTER_CHECK(fixture.engines[0]->transactionOutcome(id).status == ClusterTransactionStatus::COMMITTED);
     fixture.close(); fixture.open();
     auto proof = fixture.begin();
     AKK_CLUSTER_CHECK(proof.get(boundaryKey) == std::optional{boundaryValue});
     AKK_CLUSTER_CHECK(proof.get(fullKey) == std::optional{std::vector<uint8_t>{}});
     AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("after-rejection"))) == "committed");
-    proof.remove(boundaryKey); proof.commit();
+    proof.remove(boundaryKey); commitClusterTestTransaction(*fixture.engines[0], proof);
     fixture.close(); fixture.open();
     auto removed = fixture.begin(); AKK_CLUSTER_CHECK(!removed.get(boundaryKey)); removed.rollback();
 }
@@ -91,7 +91,7 @@ void testTransactionSealStorageLimits() {
         tx.rollback();
         AKK_CLUSTER_CHECK(fixture.engines[0]->transactionOutcome(id).status == ClusterTransactionStatus::ABORTED);
     }
-    auto healthy = fixture.begin(); healthy.put(bytesOf("after-bad-seal"), bytesOf("healthy")); healthy.commit();
+    auto healthy = fixture.begin(); healthy.put(bytesOf("after-bad-seal"), bytesOf("healthy")); commitClusterTestTransaction(*fixture.engines[0], healthy);
     fixture.close(); fixture.open();
     auto proof = fixture.begin(); AKK_CLUSTER_CHECK(textOf(*proof.get(bytesOf("after-bad-seal"))) == "healthy"); proof.rollback();
 }
@@ -127,7 +127,7 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
             pins.push_back({id, identity.publicKey});
         }
     }
-    const ClusterConfig config{nodes, ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 1000}, {},
+    const ClusterConfig config{nodes, ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 5000}, {},
         {.dataShards = dataShards, .parityShards = parityShards, .copiesPerShard = copies}, 0, testClusterId(36500)};
     std::vector<AkkEngineOptions> options(count);
     std::vector<std::unique_ptr<AkkEngine>> engines(count);
@@ -151,9 +151,10 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
     }
     open();
     const auto key = bytesOf("stripe-boundary");
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[0]->put(key, bytesOf("ready")); return true; } catch (...) { return false; }
-    }, std::chrono::seconds{20}));
+    std::vector<AkkEngine*> active;
+    for (const auto& engine : engines) { active.push_back(engine.get()); }
+    waitForStripeReady(active);
+    engines[0]->put(key, bytesOf("ready"));
     const std::vector<uint8_t> boundary((UINT16_MAX - 20 - 35 - key.size()) * dataShards, 0x71);
     engines[0]->put(key, boundary);
     // Successful publication returns before follower metadata application and

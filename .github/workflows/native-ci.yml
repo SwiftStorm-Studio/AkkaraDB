@@ -13,9 +13,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  LONG_TESTS_REGEX: '^akkaradb_(cluster_transaction_storage_test|cluster_transactions_test|cluster_retained_requests_test|cluster_retained_transactions_test|cluster_queries_test|cluster_partition_raft_test|cluster_transaction_concurrency_test|cluster_transaction_concurrency_secure_test|cluster_transaction_unused_partition_test|cluster_transaction_concurrent_capacity_test|cluster_transaction_recovery_test)$'
-
 jobs:
   native:
     name: Native (${{ matrix.os }}, ${{ matrix.build_type }})
@@ -45,6 +42,10 @@ jobs:
       - name: Install CMake and Ninja
         shell: bash
         run: python -m pip install "cmake==4.1.3" "ninja==1.13.0"
+
+      - name: Test wait report tooling
+        shell: bash
+        run: python -B -m unittest discover -s tools/ci/tests
 
       - name: Restore compiler cache
         id: compiler-cache
@@ -176,9 +177,17 @@ jobs:
 
       - name: Run standard native tests
         shell: bash
+        env:
+          AKKARADB_TEST_WAIT_METRICS: "1"
         run: |
           ctest --test-dir build/native-ci --no-tests=error --parallel 8 \
-            --timeout 300 -E "$LONG_TESTS_REGEX" --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+            --timeout 300 -LE ci-long --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+
+      - name: Summarize cluster wait times
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: python -B tools/ci/summarize_wait_metrics.py build/native-ci/test-wait-metrics build/native-ci/ctest-results.xml build/native-ci/wait-summary.md
 
       - name: Upload CTest results and logs
         if: ${{ !cancelled() }}
@@ -189,6 +198,8 @@ jobs:
             build/native-ci/ctest-results.xml
             build/native-ci/Testing/Temporary/LastTest.log
             build/native-ci/Testing/Temporary/LastTestsFailed.log
+            build/native-ci/test-wait-metrics/**
+            build/native-ci/wait-summary.md
           if-no-files-found: ignore
           retention-days: 7
 
@@ -315,9 +326,13 @@ jobs:
           fi
           cmake "${args[@]}"
 
-      - name: Build cluster tests
+      - name: Build long tests
         shell: bash
-        run: cmake --build build/native-ci --parallel 8 --target akkaradb_cluster_smoke_test
+        run: >-
+          cmake --build build/native-ci --parallel 8 --target
+          akkaradb_cluster_smoke_test akkaradb_cluster_observability_test
+          akkaradb_engine_recovery_smoke_test akkaradb_transaction_smoke_test
+          akkaradb_sst_snapshot_visibility_smoke_test akkaradb_akkengine_latency_benchmark
       # The standard job publishes the shared cache. Long tests only restore it.
       - name: Report and stop sccache
         id: finalize-cache
@@ -329,10 +344,17 @@ jobs:
 
       - name: Run long native tests
         shell: bash
+        env:
+          AKKARADB_TEST_WAIT_METRICS: "1"
         run: |
           set -euo pipefail
           ctest --test-dir build/native-ci --no-tests=error --parallel 8 \
-            -R "$LONG_TESTS_REGEX" --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+            -L ci-long --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+      - name: Summarize cluster wait times
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: python -B tools/ci/summarize_wait_metrics.py build/native-ci/test-wait-metrics build/native-ci/ctest-results.xml build/native-ci/wait-summary.md
       - name: Upload long test results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -342,5 +364,7 @@ jobs:
             build/native-ci/ctest-results.xml
             build/native-ci/Testing/Temporary/LastTest.log
             build/native-ci/Testing/Temporary/LastTestsFailed.log
+            build/native-ci/test-wait-metrics/**
+            build/native-ci/wait-summary.md
           if-no-files-found: ignore
           retention-days: 7

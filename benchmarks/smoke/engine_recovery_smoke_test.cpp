@@ -17,6 +17,7 @@
 #include "akk/engine/wal/WalFraming.hpp"
 #include "akk/engine/wal/WalRecovery.hpp"
 #include "akk/engine/wal/WalWriter.hpp"
+#include "akk/engine/wal/detail/WalCheckpoint.hpp"
 #include "akk/cpu/CRC32C.hpp"
 
 #include "TestErrorHandlers.hpp"
@@ -28,8 +29,10 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -45,6 +48,37 @@ namespace {
     void require(bool condition, const char* message) {
         if (!condition) { throw std::runtime_error(message); }
     }
+
+#ifdef _WIN32
+    void runWalCheckpointReplacementRegression() {
+        const auto dir = fs::current_path() / "wal-checkpoint-replacement";
+        fs::create_directories(dir);
+        const auto source = dir / "new", destination = dir / "checkpoint";
+        { std::ofstream out{source, std::ios::binary}; out << "new"; }
+        { std::ofstream out{destination, std::ios::binary}; out << "old"; }
+        const auto reader = ::CreateFileW(destination.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(reader != INVALID_HANDLE_VALUE, "cannot open checkpoint reader");
+        std::atomic<bool> started{false};
+        std::exception_ptr failure;
+        std::thread publisher{[&] {
+            started.store(true, std::memory_order_release);
+            try { akkaradb::engine::wal::detail::replaceCheckpoint(source, destination); }
+            catch (...) { failure = std::current_exception(); }
+        }};
+        while (!started.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        char previous[3]{}; DWORD read = 0;
+        const bool oldReadable = ::ReadFile(reader, previous, sizeof(previous), &read, nullptr) && read == sizeof(previous);
+        ::CloseHandle(reader);
+        publisher.join();
+        if (failure) { std::rethrow_exception(failure); }
+        require(oldReadable && std::string_view{previous, sizeof(previous)} == "old", "old checkpoint reader changed");
+        std::ifstream input{destination, std::ios::binary};
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        require(contents == "new", "checkpoint replacement did not publish the new image");
+    }
+#endif
 
     template <typename Operation>
     void requireRuntimeError(Operation&& operation, const char* message) {
@@ -1396,6 +1430,11 @@ namespace {
 int main(int argc, char** argv) {
     akkaradb::test::installMsvcTestErrorHandlers();
     try {
+#ifdef _WIN32
+        if (argc == 2 && std::string_view{argv[1]} == "--wal-checkpoint-replace") {
+            runWalCheckpointReplacementRegression(); return 0;
+        }
+#endif
         if (argc == 2 && std::string_view{argv[1]} == "--blob-sequence-recovery") {
             runBlobSequenceRecoveryTest(fs::absolute(fs::path{argv[0]}));
             return 0;

@@ -188,7 +188,7 @@ void testRaftForwardReceiveMemoryIsolation() {
     RuntimeHarness* nodes[] = {n1.get(), n2.get()};
     ensurePreferredLeader(nodes, std::chrono::seconds{20});
     RaftTestSocket stalled;
-    openRaftTestPeer(stalled, 31671, 3, config, '3', options, 1);
+    openRaftTestPeer(stalled, clusterTestPort(31671), 3, config, '3', options, 1);
     const auto wire = encodeFrame(ReplMsgType::FORWARD_REQUEST, std::vector<uint8_t>(ReplFrameHeader::MAX_RAFT_PAYLOAD_SIZE));
     AKK_CLUSTER_CHECK(stalled.send(std::span<const uint8_t>{wire}.first(ReplFrameHeader::SIZE)));
     AKK_CLUSTER_CHECK(waitUntil([&] { return n1->runtime->raftStats().forwardReceiveMemoryBytes >= ReplFrameHeader::MAX_RAFT_PAYLOAD_SIZE; }, std::chrono::milliseconds{500}));
@@ -198,7 +198,7 @@ void testRaftForwardReceiveMemoryIsolation() {
     stalled.close();
     AKK_CLUSTER_CHECK(waitUntil([&] { return n1->runtime->raftStats().forwardReceiveMemoryBytes == 0; }));
     // Forward channels cannot send votes or otherwise consume the consensus class.
-    RaftTestSocket wrongClass; openRaftTestPeer(wrongClass, 31671, 3, config, '3', options, 1);
+    RaftTestSocket wrongClass; openRaftTestPeer(wrongClass, clusterTestPort(31671), 3, config, '3', options, 1);
     AKK_CLUSTER_CHECK(wrongClass.send(encodeFrame(ReplMsgType::RAFT_PRE_VOTE, std::vector<uint8_t>(32))));
     std::array<uint8_t, 1> response{};
     AKK_CLUSTER_CHECK(!wrongClass.receive(response));

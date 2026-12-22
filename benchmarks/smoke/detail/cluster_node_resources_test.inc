@@ -106,19 +106,19 @@ void testClusterNodeIncomingResources() {
     const ClusterConfig b{{node(1, 31721, 31731), node(2, 31722, 31732)}, ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM}};
     auto first = makeRuntime(dir / "a", a, 1, options), second = makeRuntime(dir / "b", b, 1, options);
     first->runtime->start(); second->runtime->start();
-    RaftTestSocket held; openRaftTestPeer(held, 31711, 2, a, '3', options, 1);
+    RaftTestSocket held; openRaftTestPeer(held, clusterTestPort(31711), 2, a, '3', options, 1);
     AKK_CLUSTER_CHECK(waitUntil([&] { return first->runtime->raftStats().nodeIncomingForwardRequests == 1; }));
-    RaftTestSocket rejected; openRaftTestPeer(rejected, 31731, 2, b, '3', options, 1, 4); rejected.close();
+    RaftTestSocket rejected; openRaftTestPeer(rejected, clusterTestPort(31731), 2, b, '3', options, 1, 4); rejected.close();
     AKK_CLUSTER_CHECK(second->runtime->raftStats().incomingForwardConnections == 0);
-    RaftTestSocket control; openRaftTestPeer(control, 31731, 2, b, '3', options, 2); control.close();
-    RaftTestSocket consensus; openRaftTestPeer(consensus, 31731, 2, b, '3', options, 0); consensus.close();
+    RaftTestSocket control; openRaftTestPeer(control, clusterTestPort(31731), 2, b, '3', options, 2); control.close();
+    RaftTestSocket consensus; openRaftTestPeer(consensus, clusterTestPort(31731), 2, b, '3', options, 0); consensus.close();
     auto allMemory = options.nodeResourceBudget->forwardReceive->reserve(options.nodeResources.forwardReceiveMemoryBytes);
     const auto wire = encodeFrame(ReplMsgType::FORWARD_REQUEST, std::vector<uint8_t>(1024));
     AKK_CLUSTER_CHECK(held.send(std::span<const uint8_t>{wire}.first(ReplFrameHeader::SIZE)));
     std::array<uint8_t, 1> response{}; AKK_CLUSTER_CHECK(!held.receive(response));
     allMemory.reset(); held.close();
     AKK_CLUSTER_CHECK(waitUntil([&] { return options.nodeResourceBudget->incomingForward->used() == 0; }));
-    RaftTestSocket reusable; openRaftTestPeer(reusable, 31731, 2, b, '3', options, 1); reusable.close();
+    RaftTestSocket reusable; openRaftTestPeer(reusable, clusterTestPort(31731), 2, b, '3', options, 1); reusable.close();
     auto outgoing = options.nodeResourceBudget->outgoingForward->reserve(1);
     for (auto* runtime : {first->runtime.get(), second->runtime.get()}) {
         ForwardRequest request; request.operation = ForwardOperation::GET; request.timeoutMs = 30; request.entries.push_back({{1}, {}});
@@ -131,12 +131,15 @@ void testClusterNodeIncomingResources() {
     second->runtime->close(); first->runtime->close();
     AKK_CLUSTER_CHECK(options.nodeResourceBudget->incomingForward->used() == 0 && options.nodeResourceBudget->forwardReceive->used() == 0);
 }
-void runClusterNodeResourceTests() {
+void runClusterNodeResourceCoreTests() {
     const ClusterRuntimeOptions defaults;
     AKK_CLUSTER_CHECK(defaults.nodeResources.raftReceiveMemoryBytes == 128ull * 1024 * 1024 &&
         defaults.nodeResources.forwardReceiveMemoryBytes == 128ull * 1024 * 1024 &&
         defaults.nodeResources.outgoingForwardRequests == 128 && defaults.nodeResources.incomingForwardRequests == 128 &&
         defaults.nodeResources.transferMemoryBytes == 8ull * 1024 * 1024 && defaults.nodeResources.concurrentTransfers == 8);
     testClusterNodeTransferResources(); testClusterNodeIncomingResources();
+}
+void runClusterNodeResourceTests() {
+    runClusterNodeResourceCoreTests();
     testClusterNodePartitionResources(false); testClusterNodePartitionResources(true);
 }

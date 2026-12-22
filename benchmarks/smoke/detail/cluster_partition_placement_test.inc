@@ -109,13 +109,13 @@ void testPartitionedCatchupTargets(bool historyAvailable) {
             return selected;
         };
     }
-    auto server = ReplicationServer::create(25551, 1, [] { return uint64_t{3}; }, {}, {}, 3, {2, 3, 4}, options, history, {}, {}, targetsFor);
+    auto server = ReplicationServer::create(clusterTestPort(25551), 1, [] { return uint64_t{3}; }, {}, {}, 3, {2, 3, 4}, options, history, {}, {}, targetsFor);
     for (const auto& entry : entries) { server->shipEntry(entry.seq, entry.op, entry.key, entry.value, 0, 1); }
     server->start();
     std::array<std::atomic<unsigned>, 3> applied{};
     std::array<std::unique_ptr<ReplicationClient>, 3> clients;
     for (size_t i = 0; i < clients.size(); ++i) {
-        clients[i] = ReplicationClient::create("127.0.0.1", 25551, i + 2, [] { return uint64_t{0}; }, {}, options, false, {}, true);
+        clients[i] = ReplicationClient::create("127.0.0.1", clusterTestPort(25551), i + 2, [] { return uint64_t{0}; }, {}, options, false, {}, true);
         clients[i]->setApplyCallback([&, i](uint64_t, ReplOpType, auto key, auto, uint8_t, uint64_t) {
             const auto targets = targetsFor(key);
             AKK_CLUSTER_CHECK(std::ranges::find(targets, i + 2) != targets.end()); ++applied[i];
@@ -171,7 +171,7 @@ void testPartitionedEmptySnapshots() {
     const auto dir = makeTempDir("partition-empty-snapshots");
     const ClusterConfig config{{node(1, 25581, 25591), node(2, 25582, 25592), node(3, 25583, 25593)},
         ReplicationMode::PARTITIONED, {}, ConsistencyOptions{.writeConsistency = WriteConsistency::ALL_CONFIGURED,
-            .ackTimeoutAction = AckTimeoutAction::FAIL_ACK}, {}, {}, 0, testClusterId(9555), {.replicationFactor = 1}};
+            .ackTimeoutAction = AckTimeoutAction::FAIL_ACK, .ackTimeoutMs = 5000}, {}, {}, 0, testClusterId(9555), {.replicationFactor = 1}};
     const auto optionsFor = [&](uint64_t id) {
         akkaradb::engine::AkkEngineOptions options;
         options.paths.dataDir = dir / ("n" + std::to_string(id));
@@ -223,7 +223,7 @@ void testPartitionedBoundedStorage(bool secure) {
     const ClusterConfig config{{node(1, 25521, 25531), node(2, 25522, 25532), node(3, 25523, 25533),
         node(4, 25524, 25534), node(5, 25525, 25535)}, ReplicationMode::PARTITIONED,
         AckPolicy{.stage = AckStage::DURABLE},
-        ConsistencyOptions{.writeConsistency = WriteConsistency::ALL_CONFIGURED, .ackTimeoutAction = AckTimeoutAction::FAIL_ACK, .ackTimeoutMs = 600},
+        ConsistencyOptions{.writeConsistency = WriteConsistency::ALL_CONFIGURED, .ackTimeoutAction = AckTimeoutAction::FAIL_ACK, .ackTimeoutMs = 3000},
         {}, {}, 0, testClusterId(9552)};
     ClusterRouter router{config};
     std::vector<ClusterPeerPublicKeyPin> pins;
@@ -318,14 +318,37 @@ void testPartitionedBoundedStorage(bool secure) {
     std::fprintf(stderr, "[partition] snapshot repaired offline holder, deletion and a large value; other owners preserved\n");
     for (auto& engine : engines) { engine->close(); engine.reset(); }
     for (uint64_t id = 1; id <= 5; ++id) { engines[id - 1] = Engine::open(optionsFor(id)); }
-    AKK_CLUSTER_CHECK(waitUntil(allConnected, std::chrono::seconds{30}));
     AKK_CLUSTER_CHECK(waitUntil(verifyHolders, std::chrono::seconds{10}));
-    // Cluster public queries still gather the complete owner set.
-    AKK_CLUSTER_CHECK(engines[3]->count() == expected.size());
-    akkaradb::core::BufferArena arena;
-    std::map<std::string, std::string> rows;
-    for (const auto& record : engines[3]->scan(arena)) { rows.emplace(textOf(record.key), textOf(record.value)); }
-    AKK_CLUSTER_CHECK(rows == expected);
+    // After restart, a full mesh can lag behind the connections needed by the
+    // public query. Verify the observable count and scan once owners are reachable.
+    std::string queryFailure;
+    const bool queryReady = waitUntil([&] {
+        try {
+            const auto count = engines[3]->count();
+            if (count != expected.size()) {
+                queryFailure = "count " + std::to_string(count) + ", expected " + std::to_string(expected.size());
+                return false;
+            }
+            akkaradb::core::BufferArena arena;
+            std::map<std::string, std::string> rows;
+            for (const auto& record : engines[3]->scan(arena)) { rows.emplace(textOf(record.key), textOf(record.value)); }
+            if (rows != expected) { queryFailure = "scan returned " + std::to_string(rows.size()) + " rows"; return false; }
+            return true;
+        }
+        catch (const std::runtime_error& error) { queryFailure = error.what(); return false; }
+    }, std::chrono::seconds{30});
+    if (!queryReady) {
+        std::fprintf(stderr, "[partition] public query after restart failed: %s (%s)\n", queryFailure.c_str(), secure ? "SECURE" : "PLAIN");
+        for (const auto& engine : engines) {
+            const auto stats = engine->stats();
+            std::fprintf(stderr, "[partition] node %llu peers:", static_cast<unsigned long long>(stats.nodeId));
+            for (const auto& peer : stats.cluster.peers) {
+                std::fprintf(stderr, " %llu=%d", static_cast<unsigned long long>(peer.nodeId), peer.connected);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+    AKK_CLUSTER_CHECK(queryReady);
     for (auto& engine : engines) { engine->close(); }
     std::fprintf(stderr, "[partition] restart and public range/count passed (%s)\n", secure ? "SECURE" : "PLAIN");
 }

@@ -9,6 +9,7 @@
 
 // benchmarks/api/api_server_smoke_test.cpp
 #include "../smoke/detail/CollectHistory.hpp"
+#include "../smoke/detail/TestPort.hpp"
 #include "TestErrorHandlers.hpp"
 
 #include "akk/core/record/KeyFingerprint.hpp"
@@ -122,6 +123,7 @@ namespace {
     }
 
     [[nodiscard]] uint16_t basePort() {
+        if (const auto base = akk_test::testPortBase()) { return static_cast<uint16_t>(base + 1); }
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         return static_cast<uint16_t>(25000 + (ticks % 10000));
     }

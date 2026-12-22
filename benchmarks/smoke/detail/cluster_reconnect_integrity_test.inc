@@ -26,12 +26,12 @@ void testReconnectDurableAcknowledgement(bool secure, bool missingCallback = fal
         .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 1000};
     std::atomic<uint64_t> primary{0}, applied{0}, durable{0}, applyCalls{0}, syncCalls{0};
     std::atomic<bool> failSync{true};
-    auto server = ReplicationServer::create(38781, 1, [&] { return primary.load(); }, ack, consistency, 1, {2}, options);
+    auto server = ReplicationServer::create(clusterTestPort(38781), 1, [&] { return primary.load(); }, ack, consistency, 1, {2}, options);
     auto clientOptions = options;
     clientOptions.clusterMembershipPath = dir / "replica-membership";
     clientOptions.secure.identitySeedPath = dir / "2";
     clientOptions.secure.expectedPrimaryNodeId = 1;
-    auto client = ReplicationClient::create("127.0.0.1", 38781, 2, [&] { return applied.load(); }, ack, clientOptions);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(38781), 2, [&] { return applied.load(); }, ack, clientOptions);
     client->setApplyCallback([&](uint64_t seq, auto, auto, auto, auto, auto) { applied.store(seq); ++applyCalls; });
     const auto sync = [&] {
         ++syncCalls;
@@ -62,8 +62,8 @@ void testAppliedHelloDoesNotAcknowledgeEarlierDurableWrites() {
     const ConsistencyOptions consistency{.mode = ConsistencyMode::PRIMARY_ACK,
         .writeConsistency = WriteConsistency::ALL_CONFIGURED,
         .ackTimeoutAction = AckTimeoutAction::FAIL_WRITE, .ackTimeoutMs = 500};
-    auto server = ReplicationServer::create(38782, 1, [] { return uint64_t{2}; }, ack, consistency, 1, {2}, options);
-    auto client = ReplicationClient::create("127.0.0.1", 38782, 2, [] { return uint64_t{2}; }, ack, options);
+    auto server = ReplicationServer::create(clusterTestPort(38782), 1, [] { return uint64_t{2}; }, ack, consistency, 1, {2}, options);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(38782), 2, [] { return uint64_t{2}; }, ack, options);
     std::atomic<bool> syncEntered{false}, releaseSync{false};
     client->setForceDurableCallback([&] {
         syncEntered.store(true);

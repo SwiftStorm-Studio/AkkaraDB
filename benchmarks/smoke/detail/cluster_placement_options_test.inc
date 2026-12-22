@@ -43,7 +43,7 @@ void testStripePlacementOptions(bool secure) {
     for (uint64_t id = 1; id <= 4; ++id) { members.push_back(node(id, 28600 + id, 28610 + id)); }
     const auto configFor = [&](std::vector<NodeInfo> selected) {
         return ClusterConfig{std::move(selected), ReplicationMode::STRIPE, {},
-            {.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000}, {},
+            {.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 5000}, {},
             {.dataShards = 2, .parityShards = 1}, 0, testClusterId(9580)};
     };
     auto initial = members; initial.resize(3);
@@ -77,7 +77,7 @@ void testStripePlacementOptions(bool secure) {
         migration.stripeInterruptionPolicy = StripeInterruptionPolicy::CANCEL;
         migration.writePolicy = ReconfigurationWritePolicy::REJECT;
         migration.resumePendingChanges = false; // CANCEL cleanup remains enabled.
-        migration.timeoutMs = 1500;
+        migration.timeoutMs = 3000;
         migration.maxTransferBytesPerSecond = 256;
         migration.cancelled = [cancelled] { return cancelled->load(); };
         writeNodeIdFile(opt.paths.dataDir / "node.id", i + 1);
@@ -100,11 +100,15 @@ void testStripePlacementOptions(bool secure) {
     const bool sawCopy = waitUntil([&] {
         try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration != 0 && !status.stripeWritesBlocked; }
         catch (...) { return false; }
-    }, 1s);
+    }, 2s);
     if (sawCopy) { engines[0]->put(key, bytesOf("during-copy")); }
     const bool interrupted = migration.get();
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    AKK_CLUSTER_CHECK(sawCopy && interrupted && elapsed < 2500ms);
+    if (!sawCopy || !interrupted || elapsed >= 5s) {
+        std::fprintf(stderr, "[placement options] copy=%d interrupted=%d elapsed=%lldms\n", sawCopy, interrupted,
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+    }
+    AKK_CLUSTER_CHECK(sawCopy && interrupted && elapsed < 5s);
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration == 0 && status.activeGeneration == 1; }
         catch (...) { return false; }

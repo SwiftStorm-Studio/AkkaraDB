@@ -437,6 +437,7 @@ void testPairedGlobalQueryRetry() {
         [](size_t, akkaradb::engine::AkkEngineOptions& options) {
             options.cluster.runtime.queryResultMode = QueryResultMode::STREAMING;
             options.cluster.runtime.queryConsistencyMode = QueryConsistencyMode::GLOBAL_SNAPSHOT;
+            options.cluster.runtime.forwardingTimeoutMs = 30000;
         }};
     auto& engine = *fixture.engines[0];
     auto ready = fixture.begin();
@@ -539,17 +540,38 @@ void testDistributedSecondaryIndex() {
         [](size_t, engine::AkkEngineOptions& options) {
             options.cluster.runtime.queryConsistencyMode = QueryConsistencyMode::GLOBAL_SNAPSHOT;
             options.cluster.runtime.queryResultMode = QueryResultMode::STREAMING;
+            options.cluster.runtime.forwardingTimeoutMs = 30000;
         }};
     auto ready = fixture.begin();
     ready.rollback();
     auto coordinator = AkkaraDB::fromEngine(std::move(fixture.engines[0]));
     auto other = AkkaraDB::fromEngine(std::move(fixture.engines[1]));
+    const auto resolveCommit = [&](const engine::TransactionOutcomeUnknown& error) {
+        resolveClusterTestCommit(coordinator->engine(), error);
+    };
+    const auto commitChecked = [&](auto&& operation) {
+        try { operation(); }
+        catch (const engine::TransactionOutcomeUnknown& error) { resolveCommit(error); }
+    };
+    const auto openIndex = [&](auto& db) {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            try { return db.template distributedIndexedTable<&Row::id, &Row::bucket, &Row::label>("rows"); }
+            catch (const engine::TransactionOutcomeUnknown& error) { resolveCommit(error); }
+        }
+        throw std::runtime_error("Distributed index initialization did not complete");
+    };
     {
-        auto table = coordinator->distributedIndexedTable<&Row::id, &Row::bucket, &Row::label>("rows");
-        auto writer = other->distributedIndexedTable<&Row::id, &Row::label, &Row::bucket>("rows");
-        table.put({1, 7, "red"});
-        writer.put({2, 7, "blue"});
-        writer.put({3, 8, "red"});
+        auto table = openIndex(*coordinator);
+        auto writer = [&] {
+            for (unsigned attempt = 0; attempt < 3; ++attempt) {
+                try { return other->distributedIndexedTable<&Row::id, &Row::label, &Row::bucket>("rows"); }
+                catch (const engine::TransactionOutcomeUnknown& error) { resolveCommit(error); }
+            }
+            throw std::runtime_error("Distributed index initialization did not complete");
+        }();
+        commitChecked([&] { table.put({1, 7, "red"}); });
+        commitChecked([&] { writer.put({2, 7, "blue"}); });
+        commitChecked([&] { writer.put({3, 8, "red"}); });
 
         const auto filter = query::detail::makeIndexedAotPredicate<Row>([](const auto& row) {
             if constexpr (query::detail::isIndexProbe<decltype(row)>) {
@@ -598,7 +620,7 @@ void testDistributedSecondaryIndex() {
         const auto top = primary.topK(1, selectId);
         AKK_CLUSTER_CHECK(top.first()->id == 2 && top.explainAnalyze().find("ordering=primary_order") != std::string::npos);
 
-        writer.put({5, 6, "blue"});
+        commitChecked([&] { writer.put({5, 6, "blue"}); });
         const auto range = table.query(query::detail::makeIndexedAotPredicate<Row>([](const auto& row) {
             if constexpr (query::detail::isIndexProbe<decltype(row)>) {
                 return std::tuple{query::detail::makeIndexBound<&Row::bucket>(query::detail::IndexOp::greaterEqual, 6U),
@@ -623,7 +645,7 @@ void testDistributedSecondaryIndex() {
         const auto budget = range.keyBufferBudget(0);
         AKK_CLUSTER_CHECK(budget.explainAnalyze().find("fallback=key_buffer_budget") != std::string::npos);
         AKK_CLUSTER_CHECK((budget.primaryKeys().toVector() == std::vector<uint64_t>{1, 2, 3, 5}));
-        writer.remove(5);
+        commitChecked([&] { writer.remove(5); });
         uint64_t firstError = 0;
         try {
             (void)selected.where([](const Row& row) -> bool { throw row.id; }).count();
@@ -638,9 +660,9 @@ void testDistributedSecondaryIndex() {
         }
 
         const auto oldRowId = table.rowIdOf(3);
-        writer.put({1, 9, "green"});
-        writer.remove(2);
-        writer.updatePrimaryKey(3, {4, 7, "red"});
+        commitChecked([&] { writer.put({1, 9, "green"}); });
+        commitChecked([&] { writer.remove(2); });
+        commitChecked([&] { writer.updatePrimaryKey(3, {4, 7, "red"}); });
         AKK_CLUSTER_CHECK((selected.primaryKeys().toVector() == std::vector<uint64_t>{4}));
         AKK_CLUSTER_CHECK(table.rowIdOf(4) == oldRowId && !table.get(3) && !table.get(2));
         {
@@ -668,7 +690,11 @@ void testDistributedSecondaryIndex() {
         auto source = coordinator->table<&Row::id>("legacy-rows");
         source.put({11, 7, "legacy"});
         source.put({22, 8, "legacy"});
-        auto rebuilt = coordinator->rebuildDistributedIndexedTable<&Row::id, &Row::bucket>("legacy-rows", "rebuilt");
+        auto rebuilt = [&] {
+            try { return coordinator->rebuildDistributedIndexedTable<&Row::id, &Row::bucket>("legacy-rows", "rebuilt"); }
+            catch (const engine::TransactionOutcomeUnknown& error) { resolveCommit(error); }
+            return coordinator->distributedIndexedTable<&Row::id, &Row::bucket>("rebuilt");
+        }();
         AKK_CLUSTER_CHECK((rebuilt.query(filter).primaryKeys().toVector() == std::vector<uint64_t>{11}));
         AKK_CLUSTER_CHECK(rebuilt.count() == 2 && source.count() == 2);
         bool reused = false;

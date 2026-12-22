@@ -23,7 +23,7 @@ void testNonRaftEngineRequests() {
     bool missingAuthority = false;
     try { options.cluster.config->validateRuntime(1, invalid); } catch (const std::invalid_argument&) { missingAuthority = true; }
     AKK_CLUSTER_CHECK(missingAuthority);
-    invalid = options.cluster.runtime; invalid.requests.authorityNodes.front().replPort = 32411;
+    invalid = options.cluster.runtime; invalid.requests.authorityNodes.front().replPort = clusterTestPort(32411);
     bool conflictingPort = false;
     try { options.cluster.config->validateRuntime(1, invalid); } catch (const std::invalid_argument&) { conflictingPort = true; }
     AKK_CLUSTER_CHECK(conflictingPort);

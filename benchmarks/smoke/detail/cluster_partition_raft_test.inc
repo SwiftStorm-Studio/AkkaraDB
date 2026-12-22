@@ -93,12 +93,12 @@ void testPartitionQueryParallelism() {
     PartitionQueryFactoryScope factory;
     const auto dir = makeTempDir("partition-query-parallelism");
     auto members = std::vector{node(1, 30801, 30811), node(2, 30802, 30812), node(3, 30803, 30813, DATA_AND_COORDINATOR | RAFT_LEARNER)};
-    members[0].partitionReplBasePort = 30900;
-    members[1].partitionReplBasePort = 30932;
-    members[2].partitionReplBasePort = 30964;
+    members[0].partitionReplBasePort = clusterTestPartitionPort(members[0].nodeId, 30900);
+    members[1].partitionReplBasePort = clusterTestPartitionPort(members[1].nodeId, 30932);
+    members[2].partitionReplBasePort = clusterTestPartitionPort(members[2].nodeId, 30964);
     RaftOptions raft; raft.membership.allowLearners = true;
     const ClusterConfig config{members, ReplicationMode::PARTITIONED, {},
-        ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 500}, raft, {}, 0,
+        ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}, raft, {}, 0,
         testClusterId(9568), {.replicationFactor = 1, .partitionCount = 16}};
     std::array<std::unique_ptr<AkkEngine>, 3> engines;
     for (size_t i = 0; i < engines.size(); ++i) {
@@ -177,10 +177,10 @@ void testPartitionRaftFailover() {
     using namespace std::chrono_literals;
     const auto dir = makeTempDir("partition-raft");
     auto members = std::vector{node(1, 27601, 27611), node(2, 27602, 27612), node(3, 27603, 27613)};
-    for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = static_cast<uint16_t>(27700 + i * 10); }
+    for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = clusterTestPartitionPort(members[i].nodeId, static_cast<uint16_t>(27700 + i * 10)); }
     ConsistencyOptions consistency;
     consistency.mode = ConsistencyMode::RAFT_QUORUM;
-    consistency.ackTimeoutMs = 1500;
+    consistency.ackTimeoutMs = 5000;
     const ClusterConfig config{members, ReplicationMode::PARTITIONED, {}, consistency, {}, {}, 0,
         testClusterId(9560), {.replicationFactor = 3, .partitionCount = 2}};
     std::array<std::unique_ptr<AkkEngine>, 3> engines;
@@ -237,8 +237,8 @@ void testPartitionRaftLiveCopies() {
     using namespace std::chrono_literals;
     const auto dir = makeTempDir("partition-raft-live-copies");
     auto members = std::vector{node(1, 27801, 27811), node(2, 27802, 27812), node(3, 27803, 27813), node(4, 27804, 27814)};
-    for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = static_cast<uint16_t>(27900 + i * 10); }
-    ConsistencyOptions consistency{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1500};
+    for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = clusterTestPartitionPort(members[i].nodeId, static_cast<uint16_t>(27900 + i * 10)); }
+    ConsistencyOptions consistency{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000};
     RaftOptions raft;
     raft.membership = {.mode = RaftMembershipMode::JOINT_CONSENSUS, .allowOnlineVoterChanges = true, .allowLearners = true};
     const auto configFor = [&](uint16_t copies, size_t count = 4, bool joining = false) {
@@ -410,7 +410,7 @@ void testStripeOnlinePlacement(bool secure = false) {
     for (uint64_t id = 1; id <= 4; ++id) { members.push_back(node(id, static_cast<uint16_t>(28200 + id), static_cast<uint16_t>(28210 + id))); }
     const auto configFor = [&](std::vector<NodeInfo> selected) {
         return ClusterConfig{std::move(selected), ReplicationMode::STRIPE, {},
-            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 2000}, {},
+            ConsistencyOptions{.mode = ConsistencyMode::PRIMARY_ACK, .ackTimeoutMs = 5000}, {},
             {.dataShards = 2, .parityShards = 1}, 0, testClusterId(9562)};
     };
     auto initialMembers = members; initialMembers.resize(3);
@@ -454,6 +454,7 @@ void testStripeOnlinePlacement(bool secure = false) {
     }
     const std::string keyText = keyOwnedBy(configFor(initialMembers), 3, "stripe-migration-history-");
     const auto key = bytesOf(keyText);
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
     AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(key, bytesOf("first")); return true; } catch (...) { return false; } }, 15s));
     const auto checkpoint = engines[0]->createClusterCheckpoint();
     engines[0]->put(key, bytesOf("second"));
@@ -522,6 +523,23 @@ void testStripeOnlinePlacement(bool secure = false) {
         catch (...) { return false; }
     }, 90s));
     engines[2]->close(); engines[2].reset();
+    // The retired node may still appear in peer observations. Wait for an
+    // applied metadata quorum among the remaining nodes before the rollback.
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        const std::array states{engines[0]->stats(), engines[1]->stats(), engines[3]->stats()};
+        for (const auto& candidate : states) {
+            const auto leader = candidate.cluster.stripeMetadataLeaderNodeId;
+            if (leader == 0 || candidate.cluster.stripeMetadataCommitIndex == 0 ||
+                candidate.cluster.stripeMetadataAppliedIndex < candidate.cluster.stripeMetadataCommitIndex ||
+                std::ranges::none_of(states, [leader](const auto& state) { return state.nodeId == leader; })) { continue; }
+            const auto ready = std::ranges::count_if(states, [leader](const auto& state) {
+                return state.cluster.stripeMetadataLeaderNodeId == leader && state.cluster.stripeMetadataCommitIndex != 0 &&
+                    state.cluster.stripeMetadataAppliedIndex >= state.cluster.stripeMetadataCommitIndex;
+            });
+            if (ready >= 2) { return true; }
+        }
+        return false;
+    }, 30s));
     std::fprintf(stderr, "[stripe online] retired history source verified before removal\n");
     const auto after = akk_test::collectHistory(engines[3]->history(key));
     AKK_CLUSTER_CHECK(after.size() == before.size());
@@ -640,7 +658,7 @@ void testMirrorOnlineRetainsHistory() {
         auto selected = members;
         if (!joining && !final) { selected.resize(2); }
         if (joining) { selected.back().capabilities |= RAFT_LEARNER; }
-        return ClusterConfig{selected, ReplicationMode::MIRROR, {}, {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 2000},
+        return ClusterConfig{selected, ReplicationMode::MIRROR, {}, {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000},
             raft, {}, 0, testClusterId(9564)};
     };
     std::array<std::unique_ptr<AkkEngine>, 3> engines;

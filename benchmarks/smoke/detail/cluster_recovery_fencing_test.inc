@@ -31,11 +31,11 @@ void testNonRaftAheadReplicaIsQuarantined(bool secure, bool history) {
     std::atomic<uint8_t> replicaValue{'A'};
     ReplicationServer::HistoryProvider journal;
     if (history) { journal = [](uint64_t, uint64_t) { return std::optional{std::vector<ReplEntry>{}}; }; }
-    auto server = ReplicationServer::create(39141, 1, [&] { return primarySeq.load(); }, ack,
+    auto server = ReplicationServer::create(clusterTestPort(39141), 1, [&] { return primarySeq.load(); }, ack,
         consistency, 1, {2}, serverOptions, journal, [&]() -> std::optional<ReplicationServer::Snapshot> {
             ++snapshots; return {};
         });
-    auto client = ReplicationClient::create("127.0.0.1", 39141, 2, [] { return uint64_t{1}; }, ack, clientOptions);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(39141), 2, [] { return uint64_t{1}; }, ack, clientOptions);
     client->setApplyCallback([&](uint64_t, ReplOpType, auto, auto value, uint8_t, uint64_t) {
         replicaValue.store(value[0]); ++applied;
     });

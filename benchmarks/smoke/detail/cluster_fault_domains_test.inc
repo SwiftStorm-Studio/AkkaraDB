@@ -11,7 +11,7 @@ void testClusterFaultDomains() {
     std::vector<NodeInfo> members;
     for (uint64_t id = 1; id <= 6; ++id) {
         auto member = node(id, static_cast<uint16_t>(31800 + id), static_cast<uint16_t>(31810 + id));
-        member.partitionReplBasePort = static_cast<uint16_t>(31900 + 8 * id);
+        member.partitionReplBasePort = clusterTestPartitionPort(member.nodeId, static_cast<uint16_t>(31900 + 8 * id));
         member.hostId = "host-" + std::to_string(id);
         member.siteId = "site-" + std::to_string((id - 1) / 2);
         members.push_back(std::move(member));

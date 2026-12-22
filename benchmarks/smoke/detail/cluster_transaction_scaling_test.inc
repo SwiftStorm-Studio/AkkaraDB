@@ -86,6 +86,36 @@ struct TransactionScalingHookScope {
     }
 };
 
+void testDuplicateClusterTransactionFinish() {
+    using namespace akkaradb::engine::cluster::detail;
+    using namespace std::chrono_literals;
+    TransactionScalingHookScope factory;
+    ClusterTransactionFixture fixture{makeTempDir("duplicate-transaction-finish"), false};
+    auto tx = fixture.begin();
+    const auto id = *tx.clusterId();
+    commitClusterTestTransaction(*fixture.engines[0], tx);
+    const auto leader = fixture.engines[0]->stats().cluster.leaderNodeId;
+    IClusterRuntime* runtime;
+    { std::lock_guard lock{factory.hooks->mutex}; runtime = factory.hooks->runtimes.at(leader); }
+    const auto term = runtime->transactionReadBarrier();
+    const auto bytes = encodeTransactionMessage({.action = TransactionAction::FINISH, .id = id});
+    auto duplicate = runtime->submitTransactionControl([bytes](uint64_t) {
+        ClusterMutation mutation; mutation.op = ReplOpType::TRANSACTION; mutation.value = bytes; return mutation;
+    }, term);
+    AKK_CLUSTER_CHECK(duplicate.completion.wait_for(30s) == std::future_status::ready);
+    duplicate.completion.get();
+    const auto committed = runtime->raftStats().commitIndex;
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        for (const auto& engine : fixture.engines) { if (engine->stats().cluster.appliedIndex < committed) { return false; } }
+        return true;
+    }, 30s));
+    const auto outcome = fixture.engines[0]->transactionOutcome(id);
+    AKK_CLUSTER_CHECK(outcome.finished && outcome.status == ClusterTransactionStatus::COMMITTED);
+    auto next = fixture.begin(); next.put(bytesOf("after-duplicate-finish"), bytesOf("ok"));
+    commitClusterTestTransaction(*fixture.engines[0], next);
+    AKK_CLUSTER_CHECK(textOf(*fixture.engines[0]->get(bytesOf("after-duplicate-finish"))) == "ok");
+}
+
 void testClusterTransactionPrepareScaling() {
     using namespace akkaradb::engine;
     std::fprintf(stderr, "[transactions] 32 MiB prepare and a 16 KiB key use immutable chunks and descriptor-only deltas\n");

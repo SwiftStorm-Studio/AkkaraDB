@@ -57,7 +57,8 @@ void testNativeClusterQueries(ReplicationMode mode, bool raft, bool secure, bool
     Engine* nodes[]{n1.get(), n2.get(), n3.get()};
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try {
-            return (!raft || findEngineLeader(nodes)) && n3->count() == 0;
+            auto* leader = raft ? findEngineLeader(nodes) : nullptr;
+            return (!raft || (leader && leader->stats().cluster.writeAvailability == ClusterOperationAvailability::AVAILABLE)) && n3->count() == 0;
         }
         catch (...) { return false; }
     }, std::chrono::seconds{20}));
@@ -217,7 +218,7 @@ void testNativeQueryLimitsAndLifetime() {
     using Engine = akkaradb::engine::AkkEngine;
     const auto dir = makeTempDir("public-query-limits");
     const ClusterConfig cfg{{node(1, 25221, 25231)}, ReplicationMode::MIRROR, {},
-        ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 300}};
+        ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     akkaradb::engine::AkkEngineOptions options;
     options.paths.dataDir = dir; options.cluster.config = cfg;
     options.components.clusterEnabled = true; options.components.blobEnabled = false;
@@ -227,6 +228,11 @@ void testNativeQueryLimitsAndLifetime() {
     options.cluster.runtime.queryMaxOpenCursors = 1;
     writeNodeIdFile(dir / "node.id", 1);
     auto engine = Engine::open(options);
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        const auto stats = engine->stats().cluster;
+        return stats.role == static_cast<uint32_t>(NodeRole::PRIMARY) &&
+            stats.writeAvailability == ClusterOperationAvailability::AVAILABLE;
+    }, std::chrono::seconds{20}));
     Engine* nodes[]{engine.get()};
     runOnEngineLeader(nodes, [&](Engine& leader) { leader.put(bytesOf("key"), bytesOf("value")); });
     {
@@ -257,7 +263,11 @@ void testNativeQueryLimitsAndLifetime() {
     // subject to the deliberately short idle deadline.
     options.cluster.runtime.queryCursorIdleTimeoutMs = 100;
     engine = Engine::open(options);
-    AKK_CLUSTER_CHECK(waitUntil([&] { return engine->stats().cluster.role == static_cast<uint32_t>(NodeRole::PRIMARY); }, std::chrono::seconds{20}));
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        const auto stats = engine->stats().cluster;
+        return stats.role == static_cast<uint32_t>(NodeRole::PRIMARY) &&
+            stats.writeAvailability == ClusterOperationAvailability::AVAILABLE;
+    }, std::chrono::seconds{20}));
     {
         akkaradb::core::BufferArena arena;
         auto expired = engine->scan(arena);

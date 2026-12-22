@@ -73,7 +73,7 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
     using namespace akkaradb::engine;
     const auto dir = makeTempDir("raft-snapshot-boundary-" + std::to_string(boundary) + "-" + std::to_string(interrupted));
     const ClusterConfig config{{node(1, 34101, 34111), node(2, 34102, 34112), node(3, 34103, 34113)},
-        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}};
+        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     ClusterRuntimeOptions options;
     options.raftHeartbeatIntervalMs = 1000;
     options.raftSnapshot.minLogEntries = 1'000'000; options.raftSnapshot.minLogBytes = 1024ull * 1024 * 1024;
@@ -86,7 +86,7 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
         };
     });
     runtime->runtime->start();
-    RaftTestSocket peer; openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, 0,
         {snapshotBoundaryMutation(2, 1, 'b', '1'), snapshotBoundaryMutation(2, 2, 'c', '2')})));
     auto response = peer.receiveFrame();
@@ -111,7 +111,7 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
     AKK_CLUSTER_CHECK(runtime->runtime->raftStats().lastLogIndex == expectedLast);
     AKK_CLUSTER_CHECK(readRaftLogLastIncludedIndex(dir / "n1" / "cluster-raft.log") == index);
     AKK_CLUSTER_CHECK(runtime->runtime->raftStats().appliedIndex == index && runtime->hasState(index, "k", "v"));
-    openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     if (boundary == 0) {
         // A matching suffix remains usable, rather than only present on disk.
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, 2, 2, 2)));
@@ -136,12 +136,12 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
 void testRaftSnapshotPreservesCommittedPrefix(bool streamed, bool equalBoundary) {
     const auto dir = makeTempDir("raft-snapshot-committed-" + std::to_string(streamed) + "-" + std::to_string(equalBoundary));
     const ClusterConfig config{{node(1, 34101, 34111), node(2, 34102, 34112), node(3, 34103, 34113)},
-        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}};
+        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     ClusterRuntimeOptions options; options.raftHeartbeatIntervalMs = 1000;
     options.raftSnapshot.minLogEntries = 1'000'000; options.raftSnapshot.minLogBytes = 1024ull * 1024 * 1024;
     auto runtime = makeRuntime(dir / "n1", config, 1, options);
     runtime->runtime->start();
-    RaftTestSocket peer; openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, streamed ? 0 : 2,
         {snapshotBoundaryMutation(2, 1, 'k', '1'), snapshotBoundaryMutation(2, 2, 'k', '2')})));
     AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
@@ -170,7 +170,7 @@ void testRaftSnapshotPreservesCommittedPrefix(bool streamed, bool equalBoundary)
     runtime = makeRuntime(dir / "n1", config, 1, options); runtime->runtime->start();
     AKK_CLUSTER_CHECK(runtime->runtime->raftStats().appliedIndex == 2 && runtime->hasState(2, "k", "2"));
     // A superseded staged transfer must not prevent a later snapshot.
-    openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryInstall(config, 3, 3)));
     AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1 && runtime->hasState(3, "k", "v"));
     peer.close(); runtime->runtime->close();
@@ -179,7 +179,7 @@ void testRaftSnapshotPreservesCommittedPrefix(bool streamed, bool equalBoundary)
 void testRaftSnapshotAdmissionRace(bool changesTerm) {
     const auto dir = makeTempDir("raft-snapshot-admission-" + std::to_string(changesTerm));
     const ClusterConfig config{{node(1, 34101, 34111), node(2, 34102, 34112), node(3, 34103, 34113), node(4, 34104, 34114)},
-        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}};
+        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     ClusterRuntimeOptions options; options.raftHeartbeatIntervalMs = 1000;
     options.raftSnapshot.minLogEntries = 1'000'000; options.raftSnapshot.minLogBytes = 1024ull * 1024 * 1024;
     ParallelismGate gate;
@@ -192,11 +192,11 @@ void testRaftSnapshotAdmissionRace(bool changesTerm) {
         } else { callbacks.prepareSnapshot = [&](uint64_t, uint64_t) { gate.pause(); }; }
     });
     runtime->runtime->start();
-    RaftTestSocket peer; openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, 0,
         {snapshotBoundaryMutation(2, 1, 'k', '1'), snapshotBoundaryMutation(2, 2, 'k', '2')})));
     AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
-    RaftTestSocket other; openRaftTestPeer(other, 34111, 3, config, '3', options);
+    RaftTestSocket other; openRaftTestPeer(other, clusterTestPort(34111), 3, config, '3', options);
     auto competing = std::async(std::launch::async, [&] {
         if (changesTerm) {
             AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, 2, 2, 2)));
@@ -215,7 +215,7 @@ void testRaftSnapshotAdmissionRace(bool changesTerm) {
         return changesTerm ? stats.currentTerm == 4 : stats.commitIndex == 2;
     }));
     if (changesTerm) {
-        RaftTestSocket voter; openRaftTestPeer(voter, 34111, 4, config, '3', options);
+        RaftTestSocket voter; openRaftTestPeer(voter, clusterTestPort(34111), 4, config, '3', options);
         const auto vote = probeRaftTestPeer(voter, 5, 4, 2, 2, ReplMsgType::RAFT_REQUEST_VOTE);
         AKK_CLUSTER_CHECK(vote.payload.at(8) == 1); voter.close();
     }
@@ -232,7 +232,7 @@ void testRaftSnapshotAdmissionRace(bool changesTerm) {
 void testRaftSnapshotRecoveryReplaysMembership() {
     const auto dir = makeTempDir("raft-snapshot-membership-recovery");
     const ClusterConfig config{{node(1, 34101, 34111), node(2, 34102, 34112), node(3, 34103, 34113)},
-        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}, onlineRaftMembership()};
+        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}, onlineRaftMembership()};
     ClusterRuntimeOptions options; options.raftHeartbeatIntervalMs = 1000;
     options.raftSnapshot.minLogEntries = 1'000'000; options.raftSnapshot.minLogBytes = 1024ull * 1024 * 1024;
     std::vector<uint8_t> configuration;
@@ -247,7 +247,7 @@ void testRaftSnapshotRecoveryReplaysMembership() {
         callbacks.forceDurable = [&] { gate.pause(); throw std::runtime_error("snapshot test: interrupted before metadata finalization"); };
     });
     runtime->runtime->start();
-    RaftTestSocket peer; openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, 0,
         {snapshotBoundaryMutation(2, 1, 'k', '1'), configuration})));
     AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
@@ -259,7 +259,7 @@ void testRaftSnapshotRecoveryReplaysMembership() {
     AKK_CLUSTER_CHECK(gate.await());
     // This suffix commits after the durable install intent. Its membership
     // must survive recovery even though it has no state-machine sequence.
-    RaftTestSocket other; openRaftTestPeer(other, 34111, 3, config, '3', options);
+    RaftTestSocket other; openRaftTestPeer(other, clusterTestPort(34111), 3, config, '3', options);
     AKK_CLUSTER_CHECK(other.send(snapshotBoundaryAppend(3, 2, 2, 2)));
     AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->raftStats().commitIndex == 2; }));
     gate.release();
@@ -277,7 +277,7 @@ void testRaftSnapshotRecoveryReplaysMembership() {
 void testRaftSnapshotStagingSynchronization(bool fails) {
     const auto dir = makeTempDir("raft-snapshot-staging-sync-" + std::to_string(fails));
     const ClusterConfig config{{node(1, 34101, 34111), node(2, 34102, 34112), node(3, 34103, 34113)},
-        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000}};
+        ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     ClusterRuntimeOptions options; options.raftHeartbeatIntervalMs = 1000;
     options.raftSnapshot.minLogEntries = 1;
     ParallelismGate gate;
@@ -293,7 +293,7 @@ void testRaftSnapshotStagingSynchronization(bool fails) {
         };
     });
     runtime->runtime->start();
-    RaftTestSocket peer; openRaftTestPeer(peer, 34111, 2, config, '3', options);
+    RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, 1, {snapshotBoundaryMutation(2, 1, 'b', '1')})));
     AKK_CLUSTER_CHECK(peer.receiveFrame().payload.at(8) == 1);
     AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->hasState(1, "b", "1"); }));

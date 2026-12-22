@@ -17,6 +17,8 @@
 #endif
 
 #include "TestErrorHandlers.hpp"
+#include "detail/TestPort.hpp"
+#include "detail/TestWaitMetrics.hpp"
 
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/cluster/ClusterRuntime.hpp"
@@ -39,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace akkaradb::engine;
@@ -60,13 +63,17 @@ namespace {
     do { if (!(expression)) { fail(#expression, __FILE__, __LINE__); } } while (false)
 
     template <typename Predicate>
-    bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::milliseconds{8'000}) {
+    bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::milliseconds{8'000},
+                   std::source_location site = std::source_location::current()) {
+        akk_test::WaitScope wait{"waitUntil", timeout, site};
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (predicate()) { return true; }
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            wait.poll();
+            if (predicate()) { return wait.complete(true); }
+            wait.sleepFor(std::chrono::milliseconds{20});
         }
-        return predicate();
+        wait.poll();
+        return wait.complete(predicate());
     }
 
     std::span<const uint8_t> bytesOf(const std::string& value) {
@@ -111,10 +118,13 @@ namespace {
 #endif
         // Ephemeral client ports can occupy the adjacent partition listener
         // after a port-zero probe closes. Use distinct pairs below that range.
-        static std::atomic<uint32_t> nextPort{35'000};
+        const auto base = akk_test::testPortBase();
+        static std::atomic<uint32_t> nextPort{base != 0 ? base : 35'000u};
         for (;;) {
             const auto candidate = nextPort.fetch_add(2);
-            if (candidate > 45'000) { throw std::runtime_error("No free observability test port pair"); }
+            if (candidate > (base != 0 ? static_cast<uint32_t>(base) + 254 : 45'000u)) {
+                throw std::runtime_error("No free observability test port pair");
+            }
             const auto open = [] {
 #ifdef _WIN32
                 return ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -151,6 +161,7 @@ namespace {
             .replPort = replPort,
             .stripeMetadataPort = unusedLoopbackPort(),
             .capabilities = DATA_AND_COORDINATOR,
+            .hostId = {}, .siteId = {},
         };
     }
 
@@ -425,12 +436,18 @@ namespace {
         validateHistogram(peerById(before, victim->nodeId).roundTripLatencyUs);
 
         victim->runtime->close();
+        auto disconnected = leader->runtime->raftStats();
         AKK_OBSERVABILITY_CHECK(waitUntil([&] {
-            const auto stats = leader->runtime->raftStats();
+            auto stats = leader->runtime->raftStats();
             const auto& peer = peerById(stats, victim->nodeId);
-            return !peer.connected && peer.roundTripsFailed != 0 && peer.lastRoundTripFailureAtUs != 0;
-        }));
-        const auto disconnected = leader->runtime->raftStats();
+            if (peer.connected || peer.roundTripsFailed == 0 || peer.lastRoundTripFailureAtUs == 0 ||
+                stats.health != ClusterHealthState::DEGRADED ||
+                stats.quorumAvailability != ClusterOperationAvailability::AVAILABLE ||
+                stats.writeAvailability != ClusterOperationAvailability::AVAILABLE || peer.consecutiveRoundTripFailures == 0 ||
+                peer.lastRoundTripAtUs != peer.lastRoundTripFailureAtUs) { return false; }
+            disconnected = std::move(stats);
+            return true;
+        }, std::chrono::milliseconds{15'000}));
         AKK_OBSERVABILITY_CHECK(disconnected.health == ClusterHealthState::DEGRADED);
         AKK_OBSERVABILITY_CHECK(disconnected.quorumAvailability == ClusterOperationAvailability::AVAILABLE);
         AKK_OBSERVABILITY_CHECK(disconnected.writeAvailability == ClusterOperationAvailability::AVAILABLE);
