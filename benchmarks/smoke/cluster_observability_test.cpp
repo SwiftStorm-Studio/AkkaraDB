@@ -22,6 +22,7 @@
 
 #include "akk/engine/AkkEngine.hpp"
 #include "akk/engine/cluster/ClusterRuntime.hpp"
+#include "akk/engine/cluster/ClusterRouting.hpp"
 #include "akk/engine/cluster/detail/ClusterHealth.hpp"
 
 #include <algorithm>
@@ -120,10 +121,12 @@ namespace {
         // after a port-zero probe closes. Use distinct pairs below that range.
         const auto base = akk_test::testPortBase();
         static std::atomic<uint32_t> nextPort{base != 0 ? base : 35'000u};
+        static std::atomic<uint32_t> allocated{0};
         for (;;) {
             const auto candidate = nextPort.fetch_add(2);
             if (candidate > (base != 0 ? static_cast<uint32_t>(base) + 254 : 45'000u)) {
-                throw std::runtime_error("No free observability test port pair");
+                throw std::runtime_error("No free observability test port pair in window " + std::to_string(base) +
+                    " after " + std::to_string(allocated.load()) + " allocations");
             }
             const auto open = [] {
 #ifdef _WIN32
@@ -148,7 +151,7 @@ namespace {
 #else
             ::close(first); ::close(second);
 #endif
-            if (freeFirst && freeSecond) { return static_cast<uint16_t>(candidate); }
+            if (freeFirst && freeSecond) { ++allocated; return static_cast<uint16_t>(candidate); }
         }
     }
 
@@ -617,7 +620,20 @@ namespace {
         if (reduceCopies) {
             const ClusterConfig singleCopy{members, config.mode(), config.ackPolicy(), config.consistency(), config.raft(),
                 config.stripe(), config.primaryNodeId(), config.clusterId(), {.replicationFactor = 1, .partitionCount = 1}};
-            engines[0]->reconfigureCluster(singleCopy);
+            // Repeating the same placement resumes a committed intent after an
+            // interrupted proposal. Resolve the current authority on each attempt.
+            AKK_OBSERVABILITY_CHECK(waitUntil([&] {
+                try {
+                    const auto authority = engines[0]->clusterReconfigurationStatus().authorityNodeId;
+                    if (authority == 0 || authority > engines.size()) { return false; }
+                    engines[authority - 1]->reconfigureCluster(singleCopy);
+                    return true;
+                } catch (const ClusterRoutingError& error) {
+                    if (error.code == ClusterRoutingCode::OUTCOME_UNKNOWN || error.code == ClusterRoutingCode::NOT_OWNER ||
+                        error.code == ClusterRoutingCode::FORWARD_UNAVAILABLE || error.code == ClusterRoutingCode::WRITE_REJECTED) { return false; }
+                    throw;
+                }
+            }, std::chrono::milliseconds{20'000}));
             AKK_OBSERVABILITY_CHECK(waitUntil([&] {
                 return std::ranges::all_of(engines, [](const auto& engine) { return engine->stats().cluster.health == ClusterHealthState::HEALTHY; });
             }));

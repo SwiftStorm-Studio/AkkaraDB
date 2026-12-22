@@ -41,7 +41,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/akkara-sanitizers" --parallel 8 --target \
             akkaradb_aot_query_smoke_test akkaradb_transaction_smoke_test \
             akkaradb_packed_table_mutation_smoke_test akkaradb_immutable_smoke_test \
-            akkaradb_cluster_smoke_test
+            akkaradb_cluster_smoke_test akkaradb_version_log_fault_injection_smoke_test
       - name: Report and stop sccache
         id: finalize-cache
         continue-on-error: true
@@ -64,4 +64,4 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           ctest --test-dir "$RUNNER_TEMP/akkara-sanitizers" --no-tests=error --parallel 8 --output-on-failure \
-            -R '^akkaradb_(aot_query_smoke_test|transaction_smoke_test|packed_table_mutation_smoke_test|immutable_smoke_test|cluster_transactions_test|cluster_transaction_concurrency_test|cluster_global_queries_test|cluster_tls_test)$'
+            -R '^akkaradb_(aot_query_smoke_test|transaction_smoke_test|packed_table_mutation_smoke_test|immutable_smoke_test|version_log_wire_compat_test|cluster_transactions_test|cluster_transactions_partitioned_(plain|secure)_test|cluster_transaction_concurrency_test|cluster_global_queries_test|cluster_tls_test)$'

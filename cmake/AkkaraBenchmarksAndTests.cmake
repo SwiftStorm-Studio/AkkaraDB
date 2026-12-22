@@ -428,25 +428,16 @@ endif ()
 if (AKKARADB_BUILD_TESTS)
     add_custom_target(akkaradb_tests DEPENDS ${AKKARADB_SMOKE_TEST_TARGETS}
             akkaradb_akkengine_latency_benchmark akkaradb_memtable_scaling_benchmark akkaradb_aot_query_benchmark)
-    if (WIN32 AND BUILD_SHARED_LIBS)
-        add_custom_command(TARGET akkaradb POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${AKKARADB_TEST_OUTPUT_DIR}"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:akkaradb> "${AKKARADB_TEST_OUTPUT_DIR}"
-                COMMENT "Refreshing engine DLL for native tests"
-        )
-        # The import library can stay unchanged after a backend implementation
-        # edit, leaving test executables unlinked and their POST_BUILD unrun.
-        add_custom_command(TARGET akkaradb_cluster POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${AKKARADB_TEST_OUTPUT_DIR}"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:akkaradb_cluster> "${AKKARADB_TEST_OUTPUT_DIR}"
-                COMMENT "Refreshing cluster backend DLL for native tests"
-        )
-    endif ()
     foreach (AKKARADB_TEST_TARGET IN LISTS AKKARADB_SMOKE_TEST_TARGETS)
+        if (WIN32)
+            # Linkers and vcpkg app-local deployment may write DLLs beside the
+            # executable concurrently. Each test owns its runtime directory.
+            set(test_output "${AKKARADB_TEST_OUTPUT_DIR}/${AKKARADB_TEST_TARGET}/$<CONFIG>")
+        else ()
+            set(test_output "${AKKARADB_TEST_OUTPUT_DIR}")
+        endif ()
         set_target_properties(${AKKARADB_TEST_TARGET} PROPERTIES
-                RUNTIME_OUTPUT_DIRECTORY "${AKKARADB_TEST_OUTPUT_DIR}"
+                RUNTIME_OUTPUT_DIRECTORY "${test_output}"
         )
         if (AKKARADB_TEST_TARGET STREQUAL "akkaradb_cluster_smoke_test")
             akkaradb_add_cluster_test(${AKKARADB_TEST_TARGET} --cluster-smoke-first)
@@ -458,28 +449,25 @@ if (AKKARADB_BUILD_TESTS)
             akkaradb_add_isolated_native_test(${AKKARADB_TEST_TARGET} ${AKKARADB_TEST_TARGET})
         endif ()
         if (WIN32 AND BUILD_SHARED_LIBS)
-            add_custom_command(TARGET ${AKKARADB_TEST_TARGET} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    $<TARGET_FILE:akkaradb>
-                    $<TARGET_FILE_DIR:${AKKARADB_TEST_TARGET}>
-                    COMMENT "Copying akkaradb.dll to ${AKKARADB_TEST_TARGET} output directory"
-            )
-            if (TARGET akkaradb_api)
-                add_custom_command(TARGET ${AKKARADB_TEST_TARGET} POST_BUILD
-                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        $<TARGET_FILE:akkaradb_api>
-                        $<TARGET_FILE_DIR:${AKKARADB_TEST_TARGET}>
-                        COMMENT "Copying akkaradb API backend DLL to ${AKKARADB_TEST_TARGET} output directory"
-                )
-            endif ()
-            foreach (AKKARADB_OPTIONAL_BACKEND_TARGET IN LISTS AKKARADB_SHARED_PLUGIN_TARGETS)
-                add_custom_command(TARGET ${AKKARADB_TEST_TARGET} POST_BUILD
-                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        $<TARGET_FILE:${AKKARADB_OPTIONAL_BACKEND_TARGET}>
-                        $<TARGET_FILE_DIR:${AKKARADB_TEST_TARGET}>
-                        COMMENT "Copying optional AkkaraDB backend DLL to ${AKKARADB_TEST_TARGET} output directory"
-                )
+            # Refresh DLLs even when an implementation changes without an
+            # import-library change, which need not relink the executable.
+            set(runtime_targets akkaradb ${AKKARADB_INSTALL_PLUGIN_TARGETS})
+            set(copy_commands)
+            set(runtime_files)
+            foreach (runtime_target IN LISTS runtime_targets)
+                list(APPEND runtime_files "$<TARGET_FILE:${runtime_target}>")
+                list(APPEND copy_commands COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                        "$<TARGET_FILE:${runtime_target}>" "${test_output}/")
             endforeach ()
+            set(runtime_stamp "${test_output}/.runtime-ready")
+            add_custom_command(OUTPUT "${runtime_stamp}"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${test_output}"
+                    ${copy_commands}
+                    COMMAND "${CMAKE_COMMAND}" -E touch "${runtime_stamp}"
+                    DEPENDS ${runtime_targets} ${runtime_files}
+                    VERBATIM)
+            add_custom_target(${AKKARADB_TEST_TARGET}_runtime DEPENDS "${runtime_stamp}")
+            add_dependencies(${AKKARADB_TEST_TARGET} ${AKKARADB_TEST_TARGET}_runtime)
         endif ()
     endforeach ()
     set_tests_properties(akkaradb_socket_smoke_test PROPERTIES TIMEOUT 30)
@@ -793,6 +781,8 @@ if (AKKARADB_BUILD_TESTS)
         set_tests_properties(akkaradb_wal_checkpoint_replace_test PROPERTIES TIMEOUT 15 LABELS "wal;recovery;regression")
     endif ()
     akkaradb_add_isolated_native_test(akkaradb_vlog_wal_recovery_test akkaradb_engine_recovery_smoke_test --vlog-wal-recovery)
+    akkaradb_add_isolated_native_test(akkaradb_version_log_wire_compat_test akkaradb_version_log_fault_injection_smoke_test --wire-compat)
+    set_tests_properties(akkaradb_version_log_wire_compat_test PROPERTIES TIMEOUT 60 LABELS "vlog;recovery;regression")
     set_tests_properties(akkaradb_vlog_wal_recovery_test PROPERTIES TIMEOUT 60 LABELS "wal;vlog;recovery")
     akkaradb_add_isolated_native_test(akkaradb_blob_sequence_recovery_test akkaradb_engine_recovery_smoke_test --blob-sequence-recovery)
     set_tests_properties(akkaradb_blob_sequence_recovery_test PROPERTIES TIMEOUT 60 LABELS "blob;wal;recovery")

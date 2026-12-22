@@ -89,13 +89,17 @@ void testStripePlacementOptions(bool secure) {
     AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(key, original); return true; } catch (...) { return false; } }, 15s));
     const auto checkpoint = engines[0]->createClusterCheckpoint();
     engines[3] = AkkEngine::open(options[3]);
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        try { const auto id = engines[0]->clusterReconfigurationStatus().authorityNodeId; return id >= 1 && id <= 3; }
+        catch (...) { return false; }
+    }, 15s));
     const auto authority = engines[0]->clusterReconfigurationStatus().authorityNodeId;
     // Exercise forwarding with a shorter caller budget than shard ACK timeout.
     const auto caller = authority == 1 ? 1u : 0u;
     const auto started = std::chrono::steady_clock::now();
     auto migration = std::async(std::launch::async, [&] {
         try { engines[caller]->reconfigureCluster(configFor(members)); return false; }
-        catch (const std::exception&) { return true; }
+        catch (const std::exception& error) { std::fprintf(stderr, "[placement options] interrupted: %s\n", error.what()); return true; }
     });
     const bool sawCopy = waitUntil([&] {
         try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration != 0 && !status.stripeWritesBlocked; }

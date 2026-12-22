@@ -197,6 +197,11 @@ namespace {
         return {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
     }
 
+    template <size_t N>
+    std::span<const uint8_t> bytesOf(const char (&value)[N]) noexcept {
+        return {reinterpret_cast<const uint8_t*>(value), N - 1};
+    }
+
     std::string textOf(std::span<const uint8_t> value) {
         return {reinterpret_cast<const char*>(value.data()), value.size()};
     }
@@ -8661,7 +8666,7 @@ namespace {
         consistency.mode = ConsistencyMode::PRIMARY_ACK;
         consistency.writeConsistency = WriteConsistency::ALL_CONFIGURED;
         consistency.ackTimeoutAction = AckTimeoutAction::FAIL_WRITE;
-        consistency.ackTimeoutMs = 100;
+        consistency.ackTimeoutMs = 1000;
 
         const ClusterConfig cfg{
             {
@@ -8686,6 +8691,10 @@ namespace {
         auto firstReplica = makeRuntime(dir / "n2a", cfg, 2, replicaOptions);
         auto duplicateReplica = makeRuntime(dir / "n2b", cfg, 2, replicaOptions);
         firstReplica->runtime->start();
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            const auto stats = primary->runtime->raftStats();
+            return std::ranges::any_of(stats.peers, [](const auto& peer) { return peer.nodeId == 2 && peer.connected; });
+        }));
         duplicateReplica->runtime->start();
         AKK_CLUSTER_CHECK(firstReplica->runtime->role() == NodeRole::REPLICA);
         AKK_CLUSTER_CHECK(duplicateReplica->runtime->role() == NodeRole::REPLICA);
@@ -8702,7 +8711,7 @@ namespace {
         AKK_CLUSTER_CHECK(rejected);
         const bool firstApplied = firstReplica->hasState(1, key, value);
         const bool duplicateApplied = duplicateReplica->hasState(1, key, value);
-        AKK_CLUSTER_CHECK(firstApplied != duplicateApplied);
+        AKK_CLUSTER_CHECK(firstApplied && !duplicateApplied);
 
         duplicateReplica->runtime->close();
         firstReplica->runtime->close();
@@ -9468,6 +9477,9 @@ int main(int argc, char** argv) {
         AKK_CLUSTER_CHECK(akkaradb_cluster_register());
         const bool smokeFirst = argc == 2 && std::string_view{argv[1]} == "--cluster-smoke-first";
         const bool smokeTail = argc == 2 && std::string_view{argv[1]} == "--cluster-smoke-tail";
+        if (argc == 2 && std::string_view{argv[1]} == "--duplicate-replica-ack") {
+            testClusterRuntimeRejectsDuplicateReplicaFromAckQuorum(); return 0;
+        }
         if (argc == 2 && std::string_view{argv[1]} == "--cluster-tls") {
             testClusterIdentitySeed();
             testSecureReplicationRequiresPeerPins();
