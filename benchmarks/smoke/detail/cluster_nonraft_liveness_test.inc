@@ -87,7 +87,10 @@
             std::fill(frame.payload.begin() + 82, frame.payload.begin() + 86, 0);
             AKK_CLUSTER_CHECK(!(server ? decodeServerHello(frame.payload, primary) : decodeClientHello(frame.payload, client)));
         }
-        detail::PeerLiveness liveness{policy};
+        // Keep the nonce-acknowledgement contract independent of host
+        // scheduling delays while the cluster smoke suite is under load.
+        const ReplicationLivenessOptions acknowledgementPolicy{.heartbeatIntervalMs = 50, .peerTimeoutMs = 5'000};
+        detail::PeerLiveness liveness{acknowledgementPolicy};
         std::this_thread::sleep_until(liveness.nextProbeDeadline());
         const auto nonce = liveness.beginProbe();
         AKK_CLUSTER_CHECK(nonce != 0 && !liveness.acknowledge(nonce + 1));

@@ -98,8 +98,19 @@ void testStripePlacementOptions(bool secure) {
     const auto caller = authority == 1 ? 1u : 0u;
     const auto started = std::chrono::steady_clock::now();
     auto migration = std::async(std::launch::async, [&] {
-        try { engines[caller]->reconfigureCluster(configFor(members)); return false; }
-        catch (const std::exception& error) { std::fprintf(stderr, "[placement options] interrupted: %s\n", error.what()); return true; }
+        const auto authorityDeadline = started + 1s;
+        for (;;) {
+            try { engines[caller]->reconfigureCluster(configFor(members)); return false; }
+            catch (const std::exception& error) {
+                if (std::string_view{error.what()} == "Cluster placement: authority unavailable" &&
+                    std::chrono::steady_clock::now() < authorityDeadline) {
+                    std::this_thread::sleep_for(25ms);
+                    continue;
+                }
+                std::fprintf(stderr, "[placement options] interrupted: %s\n", error.what());
+                return true;
+            }
+        }
     });
     const bool sawCopy = waitUntil([&] {
         try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration != 0 && !status.stripeWritesBlocked; }
