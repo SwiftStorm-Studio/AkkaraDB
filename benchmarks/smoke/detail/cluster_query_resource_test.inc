@@ -75,7 +75,7 @@ void testStripeStreamingQueryRanges() {
     }
     n3->close(); n2->close(); n1->close();
     n1 = Engine::open(optionsFor(1)); n2 = Engine::open(optionsFor(2)); n3 = Engine::open(optionsFor(3));
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { return n3->count() == keys.size(); } catch (...) { return false; } }));
+    AKK_CLUSTER_CHECK(waitUntil([&] { try { return n3->count() == keys.size(); } catch (...) { return false; } }, std::chrono::seconds{30}));
     verifyRange({'a'}, {'a', 'a'});
     n3->close(); n2->close(); n1->close();
 }

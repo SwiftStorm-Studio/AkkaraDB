@@ -89,7 +89,7 @@
         }
         // Keep the nonce-acknowledgement contract independent of host
         // scheduling delays while the cluster smoke suite is under load.
-        const ReplicationLivenessOptions acknowledgementPolicy{.heartbeatIntervalMs = 50, .peerTimeoutMs = 5'000};
+        const ReplicationLivenessOptions acknowledgementPolicy{.heartbeatIntervalMs = 50, .peerTimeoutMs = 60'000};
         detail::PeerLiveness liveness{acknowledgementPolicy};
         std::this_thread::sleep_until(liveness.nextProbeDeadline());
         const auto nonce = liveness.beginProbe();

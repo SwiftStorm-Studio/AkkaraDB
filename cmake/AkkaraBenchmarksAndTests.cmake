@@ -768,6 +768,9 @@ if (AKKARADB_BUILD_TESTS)
     endforeach ()
     set_property(TEST akkaradb_cluster_queries_raft_secure_test akkaradb_cluster_queries_stripe_secure_test PROPERTY PROCESSORS 6)
     set_property(TEST akkaradb_stripe_crash_recovery_test PROPERTY PROCESSORS 4)
+    set_property(TEST akkaradb_mirror_fencing_test akkaradb_raft_contract_test akkaradb_cluster_recovery_fencing_test
+            akkaradb_raft_sequence_gap_test akkaradb_raft_state_recovery_test akkaradb_cluster_query_resource_test
+            PROPERTY PROCESSORS 6)
     # These also took a minute or more in the Windows Debug run.
     set_tests_properties(akkaradb_cluster_local_request_test akkaradb_sst_snapshot_visibility_smoke_test
             PROPERTIES TIMEOUT 600)

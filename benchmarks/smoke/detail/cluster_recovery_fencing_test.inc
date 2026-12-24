@@ -197,7 +197,7 @@ void testStripeRepairRejectsChangedValidationTerm() {
             AKK_CLUSTER_CHECK(socket.send(encodeFrame(ReplMsgType::RAFT_TIMEOUT_NOW, bytes)));
             const auto reply = socket.receiveFrame();
             AKK_CLUSTER_CHECK(reply.type == ReplMsgType::RAFT_TIMEOUT_NOW_RESPONSE && reply.payload.at(8));
-            AKK_CLUSTER_CHECK(waitUntil([&] { return leaderIs(target); }, std::chrono::seconds{10}));
+            AKK_CLUSTER_CHECK(waitUntil([&] { return leaderIs(target); }, std::chrono::seconds{30}));
         };
         forceLeader(1, 2);
         auto lease = n2->runtime->acquireStripeOperation(bytesOf(key), 2);

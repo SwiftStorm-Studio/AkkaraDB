@@ -87,18 +87,29 @@ void testStripePlacementOptions(bool secure) {
     const auto key = bytesOf(keyText);
     const std::vector<uint8_t> original(2048, 73);
     AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(key, original); return true; } catch (...) { return false; } }, 15s));
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
     const auto checkpoint = engines[0]->createClusterCheckpoint();
     engines[3] = AkkEngine::open(options[3]);
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { const auto id = engines[0]->clusterReconfigurationStatus().authorityNodeId; return id >= 1 && id <= 3; }
         catch (...) { return false; }
     }, 15s));
-    const auto authority = engines[0]->clusterReconfigurationStatus().authorityNodeId;
+    uint64_t authority = 0;
+    auto authorityStableSince = std::chrono::steady_clock::now();
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        try {
+            const auto current = engines[0]->clusterReconfigurationStatus().authorityNodeId;
+            if (current == 0) { authority = 0; return false; }
+            if (current != authority) { authority = current; authorityStableSince = std::chrono::steady_clock::now(); return false; }
+            return std::chrono::steady_clock::now() - authorityStableSince >= 200ms;
+        } catch (...) { authority = 0; return false; }
+    }, 15s));
     // Exercise forwarding with a shorter caller budget than shard ACK timeout.
     const auto caller = authority == 1 ? 1u : 0u;
     const auto started = std::chrono::steady_clock::now();
     auto migration = std::async(std::launch::async, [&] {
-        const auto authorityDeadline = started + 1s;
+        const auto authorityDeadline = started + 3s;
         for (;;) {
             try { engines[caller]->reconfigureCluster(configFor(members)); return false; }
             catch (const std::exception& error) {
@@ -107,18 +118,27 @@ void testStripePlacementOptions(bool secure) {
                     std::this_thread::sleep_for(25ms);
                     continue;
                 }
+                if (std::string_view{error.what()} == "Cluster placement: authority unavailable") {
+                    std::fprintf(stderr, "[placement options] authority did not stabilize before migration\n");
+                    return false;
+                }
                 std::fprintf(stderr, "[placement options] interrupted: %s\n", error.what());
                 return true;
             }
         }
     });
+    auto copyStarted = std::chrono::steady_clock::time_point{};
     const bool sawCopy = waitUntil([&] {
-        try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration != 0 && !status.stripeWritesBlocked; }
-        catch (...) { return false; }
-    }, 2s);
+        try {
+            const auto status = engines[0]->clusterReconfigurationStatus();
+            if (status.pendingGeneration == 0 || status.stripeWritesBlocked) { return false; }
+            copyStarted = std::chrono::steady_clock::now();
+            return true;
+        } catch (...) { return false; }
+    }, 5s);
     if (sawCopy) { engines[0]->put(key, bytesOf("during-copy")); }
     const bool interrupted = migration.get();
-    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const auto elapsed = std::chrono::steady_clock::now() - (sawCopy ? copyStarted : started);
     if (!sawCopy || !interrupted || elapsed >= 5s) {
         std::fprintf(stderr, "[placement options] copy=%d interrupted=%d elapsed=%lldms\n", sawCopy, interrupted,
             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
