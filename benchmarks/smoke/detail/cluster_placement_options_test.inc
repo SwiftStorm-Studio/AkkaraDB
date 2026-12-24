@@ -108,10 +108,16 @@ void testStripePlacementOptions(bool secure) {
     // Exercise forwarding with a shorter caller budget than shard ACK timeout.
     const auto caller = authority == 1 ? 1u : 0u;
     const auto started = std::chrono::steady_clock::now();
+    using PlacementClock = std::chrono::steady_clock;
+    std::atomic<PlacementClock::duration::rep> migrationFinishedTicks{0};
     auto migration = std::async(std::launch::async, [&] {
+        const auto finishMigration = [&](bool interrupted) {
+            migrationFinishedTicks.store(PlacementClock::now().time_since_epoch().count(), std::memory_order_release);
+            return interrupted;
+        };
         const auto authorityDeadline = started + 3s;
         for (;;) {
-            try { engines[caller]->reconfigureCluster(configFor(members)); return false; }
+            try { engines[caller]->reconfigureCluster(configFor(members)); return finishMigration(false); }
             catch (const std::exception& error) {
                 if (std::string_view{error.what()} == "Cluster placement: authority unavailable" &&
                     std::chrono::steady_clock::now() < authorityDeadline) {
@@ -120,10 +126,10 @@ void testStripePlacementOptions(bool secure) {
                 }
                 if (std::string_view{error.what()} == "Cluster placement: authority unavailable") {
                     std::fprintf(stderr, "[placement options] authority did not stabilize before migration\n");
-                    return false;
+                    return finishMigration(false);
                 }
                 std::fprintf(stderr, "[placement options] interrupted: %s\n", error.what());
-                return true;
+                return finishMigration(true);
             }
         }
     });
@@ -138,7 +144,9 @@ void testStripePlacementOptions(bool secure) {
     }, 5s);
     if (sawCopy) { engines[0]->put(key, bytesOf("during-copy")); }
     const bool interrupted = migration.get();
-    const auto elapsed = std::chrono::steady_clock::now() - (sawCopy ? copyStarted : started);
+    const auto migrationFinished = PlacementClock::time_point{
+        PlacementClock::duration{migrationFinishedTicks.load(std::memory_order_acquire)}};
+    const auto elapsed = migrationFinished - (sawCopy ? copyStarted : started);
     if (!sawCopy || !interrupted || elapsed >= 5s) {
         std::fprintf(stderr, "[placement options] copy=%d interrupted=%d elapsed=%lldms\n", sawCopy, interrupted,
             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
