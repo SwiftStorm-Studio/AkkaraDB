@@ -192,8 +192,8 @@ struct QueryAccess {
     return {.kind = QueryAccessKind::table, .prefix = pkPrefix_, .start = {pkPrefix_.begin(), pkPrefix_.end()}, .end = nextKeyPrefix(pkPrefix_)};
 }
 
-template <auto Member, typename Value>
-void addQueryAccess(const query::detail::IndexBound<Member, Value>& bound, std::vector<QueryAccess>& plans) const {
+template <auto Member, typename Value, auto Operation>
+void addQueryAccess(const query::detail::IndexBound<Member, Value, Operation>& bound, std::vector<QueryAccess>& plans) const {
     using namespace query::detail;
     using Field = binpack::detail::memberOf<Member>;
     constexpr bool integral = std::is_integral_v<Field> && std::is_integral_v<Value>;
@@ -282,9 +282,10 @@ void addQueryAccess(const query::detail::IndexUnion<Bounds...>& indexUnion, std:
     }
 }
 
-template <auto Member, typename Value, auto ElementMember>
+template <auto Member, typename Value, auto ElementMember, auto Operation, size_t Quantifier>
 [[nodiscard]] std::optional<QueryAccess> collectionQueryAccess(
-    const query::detail::CollectionIndexBound<Member, Value, ElementMember>& bound, bool coversPredicate = false) const {
+    const query::detail::CollectionIndexBound<Member, Value, ElementMember, Operation, Quantifier>& bound,
+    bool coversPredicate = false) const {
     using query::detail::IndexOp;
     using Element = std::remove_cvref_t<decltype(query::detail::indexElement<ElementMember>(
         std::declval<const query::detail::CollectionElement<Member>&>()))>;
@@ -324,8 +325,9 @@ template <auto Member, typename Value, auto ElementMember>
     return plan;
 }
 
-template <auto Member, typename Value, auto ElementMember>
-void addQueryAccess(const query::detail::CollectionIndexBound<Member, Value, ElementMember>& bound, std::vector<QueryAccess>& plans) const {
+template <auto Member, typename Value, auto ElementMember, auto Operation, size_t Quantifier>
+void addQueryAccess(const query::detail::CollectionIndexBound<Member, Value, ElementMember, Operation, Quantifier>& bound,
+    std::vector<QueryAccess>& plans) const {
     using Field = binpack::detail::memberOf<Member>;
     using Element = std::remove_cvref_t<decltype(query::detail::indexElement<ElementMember>(
         std::declval<const typename Field::value_type&>()))>;

@@ -426,6 +426,17 @@ if (TARGET akkaradb_aot_query_rewritten_smoke_test)
 endif ()
 
 if (AKKARADB_BUILD_TESTS)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Compile the RNG source into this test so the linker can wrap its libc calls in shared builds too.
+        add_executable(akkaradb_random_smoke_test
+                benchmarks/smoke/random_smoke_test.cpp
+                "${AKKENGINE_SRC_DIR}/crypto/Random.cpp"
+        )
+        target_include_directories(akkaradb_random_smoke_test PRIVATE ${AKKARADB_INCLUDE_DIR} ${AKKENGINE_INCLUDE_DIR})
+        target_link_libraries(akkaradb_random_smoke_test PRIVATE akkaradb_monocypher)
+        target_link_options(akkaradb_random_smoke_test PRIVATE "LINKER:--wrap=getrandom" "LINKER:--wrap=read")
+        list(APPEND AKKARADB_SMOKE_TEST_TARGETS akkaradb_random_smoke_test)
+    endif ()
     add_custom_target(akkaradb_tests DEPENDS ${AKKARADB_SMOKE_TEST_TARGETS}
             akkaradb_akkengine_latency_benchmark akkaradb_memtable_scaling_benchmark akkaradb_aot_query_benchmark)
     foreach (AKKARADB_TEST_TARGET IN LISTS AKKARADB_SMOKE_TEST_TARGETS)

@@ -32,10 +32,11 @@ P2 — Crypto / Handshake
 * [x]	明示的なClient Finishedの追加
   * 相互認証完了の状態遷移を明確化
   * 解決済み (2026/12/21): Client FinishedはTLS 1.3のFinishedメッセージ (RFC 8446 §4.4.4) が提供する。相互認証はTLS層で強制され (SSL_VERIFY_FAIL_IF_NO_PEER_CERT + pin検証コールバック)、Helloが認証済み鍵とnode idをバインドしてからPeerを許可する状態遷移を文書化。改ざん・欠落・鍵不一致・平文フレームは全て拒否されることを回帰テストで検証
-* [ ]	secureWipe() をMonocypherの crypto_wipe() に統一（任意）
-* [ ]	Apple/BSD向け arc4random_buf の宣言ヘッダを明示
-* [ ]	Linux getrandom() の0バイト返却を処理
-* [ ]	/dev/urandom のopen時に O_CLOEXEC を指定
+* [x]	secureWipe() をMonocypherの crypto_wipe() に統一（任意）
+* [x]	Apple/BSD向け arc4random_buf の宣言ヘッダを明示
+* [x]	Linux getrandom() の0バイト返却を処理
+  * 0バイト返却時はエラーにし、ENOSYS時は未取得分を /dev/urandom で補う
+* [x]	/dev/urandom のopen時に O_CLOEXEC を指定
 
 P3 — CRC32C / SIMD
 

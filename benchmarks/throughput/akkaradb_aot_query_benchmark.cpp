@@ -124,11 +124,11 @@ namespace {
         const auto predicate = akkaradb::query::detail::makeIndexedAotPredicate<IndexedRow>([](const auto& row) {
             using namespace akkaradb::query::detail;
             if constexpr (isIndexProbe<decltype(row)>) {
-                return std::tuple{makeIndexBound<&IndexedRow::left>(IndexOp::equal, 1U),
-                    makeIndexBound<&IndexedRow::right>(IndexOp::equal, 1U)};
+                return std::tuple{makeIndexBound<&IndexedRow::left, IndexOp::equal>(1U),
+                    makeIndexBound<&IndexedRow::right, IndexOp::equal>(1U)};
             }
             else { return row.template field<1>() == 1U && row.template field<2>() == 1U; }
-        }, true);
+        }, std::true_type{});
         const auto query = table.query(predicate);
         requirePlan("intersection_fixed", query.explain(), "secondary_index", "aot_raw", "typed");
         measure("intersection_fixed", rows, samples, rows / 20, false, [&] { return query.count(); });

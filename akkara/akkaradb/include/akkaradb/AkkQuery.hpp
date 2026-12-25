@@ -813,19 +813,37 @@ namespace akkaradb::query::detail {
     template <typename T>
     inline constexpr bool isIndexProbe = std::is_same_v<std::remove_cvref_t<T>, IndexProbe>;
 
-    template <auto Field, typename Value>
+    template <auto Field, typename Value, auto Operation = nullptr>
     struct IndexBound {
+        static constexpr auto member = Field;
+        static constexpr IndexOp op = Operation;
+        Value value;
+    };
+
+    template <auto Field, typename Value>
+    struct IndexBound<Field, Value> {
         static constexpr auto member = Field;
         IndexOp op;
         Value value;
     };
 
+    template <typename Value>
+    using IndexBoundValue = std::conditional_t<std::is_array_v<Value>, std::string, Value>;
+
+    template <typename Value>
+    [[nodiscard]] IndexBoundValue<Value> ownIndexBoundValue(const Value& value) {
+        if constexpr (std::is_array_v<Value>) { return std::string{value}; }
+        else { return value; }
+    }
+
     template <auto Field, typename Value>
     [[nodiscard]] auto makeIndexBound(IndexOp op, const Value& value) {
-        if constexpr (std::is_array_v<Value>) {
-            return IndexBound<Field, std::string>{op, std::string{value}};
-        }
-        else { return IndexBound<Field, Value>{op, value}; }
+        return IndexBound<Field, IndexBoundValue<Value>>{op, ownIndexBoundValue<Value>(value)};
+    }
+
+    template <auto Field, IndexOp Operation, typename Value>
+    [[nodiscard]] auto makeIndexBound(const Value& value) {
+        return IndexBound<Field, IndexBoundValue<Value>, Operation>{ownIndexBoundValue<Value>(value)};
     }
 
     template <auto Field>
@@ -837,8 +855,17 @@ namespace akkaradb::query::detail {
         else { return (element.*ElementMember); }
     }
 
-    template <auto Field, typename Value, auto ElementMember = nullptr>
+    template <auto Field, typename Value, auto ElementMember = nullptr, auto Operation = nullptr, size_t Quantifier = 0>
     struct CollectionIndexBound {
+        static constexpr auto collection = Field;
+        static constexpr auto elementMember = ElementMember;
+        static constexpr IndexOp op = Operation;
+        static constexpr size_t quantifier = Quantifier;
+        Value value;
+    };
+
+    template <auto Field, typename Value, auto ElementMember>
+    struct CollectionIndexBound<Field, Value, ElementMember> {
         static constexpr auto collection = Field;
         static constexpr auto elementMember = ElementMember;
         IndexOp op;
@@ -848,10 +875,12 @@ namespace akkaradb::query::detail {
 
     template <auto Field, auto ElementMember = nullptr, typename Value>
     [[nodiscard]] auto makeCollectionIndexBound(IndexOp op, const Value& value, size_t quantifier = 0) {
-        if constexpr (std::is_array_v<Value>) {
-            return CollectionIndexBound<Field, std::string, ElementMember>{op, std::string{value}, quantifier};
-        }
-        else { return CollectionIndexBound<Field, Value, ElementMember>{op, value, quantifier}; }
+        return CollectionIndexBound<Field, IndexBoundValue<Value>, ElementMember>{op, ownIndexBoundValue<Value>(value), quantifier};
+    }
+
+    template <auto Field, IndexOp Operation, auto ElementMember = nullptr, size_t Quantifier = 0, typename Value>
+    [[nodiscard]] auto makeCollectionIndexBound(const Value& value) {
+        return CollectionIndexBound<Field, IndexBoundValue<Value>, ElementMember, Operation, Quantifier>{ownIndexBoundValue<Value>(value)};
     }
 
     template <typename... Bounds>
@@ -865,11 +894,11 @@ namespace akkaradb::query::detail {
     }
 
     /** Rewritten predicate and its optional index bounds. Bounds can narrow the candidate set before predicate evaluation. */
-    template <typename Entity, typename Predicate, typename Bounds = std::tuple<>, bool ReuseDecoded = false>
+    template <typename Entity, typename Predicate, typename Bounds = std::tuple<>, bool ReuseDecoded = false, typename Guard = bool>
     struct AotPredicate {
         Predicate evaluate;
         Bounds bounds;
-        bool guardsOnly = false;
+        Guard guardsOnly{};
     };
 
     template <typename Entity, bool ReuseDecoded = false, typename Predicate>
@@ -877,10 +906,10 @@ namespace akkaradb::query::detail {
         return AotPredicate<Entity, Predicate, std::tuple<>, ReuseDecoded>{std::move(predicate), {}};
     }
 
-    template <typename Entity, bool ReuseDecoded = false, typename Predicate>
-    [[nodiscard]] auto makeIndexedAotPredicate(Predicate predicate, bool guardsOnly) {
+    template <typename Entity, bool ReuseDecoded = false, typename Predicate, typename Guard>
+    [[nodiscard]] auto makeIndexedAotPredicate(Predicate predicate, Guard guardsOnly) {
         auto bounds = predicate(IndexProbe{});
-        return AotPredicate<Entity, Predicate, decltype(bounds), ReuseDecoded>{std::move(predicate), std::move(bounds), guardsOnly};
+        return AotPredicate<Entity, Predicate, decltype(bounds), ReuseDecoded, Guard>{std::move(predicate), std::move(bounds), guardsOnly};
     }
 
     /** Rewritten projection with optional metadata identifying the selected members. */

@@ -5209,9 +5209,14 @@ readers. Cursor expiry reclaims unreachable sessions.
 
 #### Binding boundary
 
-The C++ rewriter emits native predicate and selector calls plus planner
-metadata. BinPack field access, index coverage, snapshot acquisition, storage
-cursors, and cluster delivery belong to the native runtime. A future binding
+The C++ rewriter emits native predicate and selector calls. Field positions
+and types, index comparisons, union and collection groups, and predicate
+elision eligibility are known at compile time. The BinPack adapter determines
+the raw or decoded evaluation path during template instantiation. Query
+construction binds operand values and the indexes registered on the table
+handle. The planner checks index coverage, statistics, and cost at runtime.
+BinPack reads, snapshot acquisition, storage cursors, and cluster delivery
+also belong to the native runtime. A future binding
 can share that runtime by exchanging schema, access bounds, and owned buffers
 at cursor or batch boundaries. Any public C ABI for those descriptors and
 handles should be independently versioned. The C++ row evaluator retains

@@ -92,23 +92,25 @@ template <typename Predicate>
     return std::pair{std::move(evaluate), QueryPredicatePlan{true, {}, false}};
 }
 
-template <typename ExpectedEntity, typename Predicate, typename Bounds, bool ReuseDecoded>
-[[nodiscard]] auto prepareQueryPredicate(query::detail::AotPredicate<ExpectedEntity, Predicate, Bounds, ReuseDecoded> predicate) const {
+template <typename ExpectedEntity, typename Predicate, typename Bounds, bool ReuseDecoded, typename Guard>
+[[nodiscard]] auto prepareQueryPredicate(query::detail::AotPredicate<ExpectedEntity, Predicate, Bounds, ReuseDecoded, Guard> predicate) const {
     std::vector<QueryAccess> accesses;
-    if constexpr (std::is_same_v<Entity, ExpectedEntity>) {
+    const bool guardsOnly = predicate.guardsOnly;
+    if constexpr (std::is_same_v<Entity, ExpectedEntity> && std::tuple_size_v<Bounds> != 0) {
         std::apply([&](const auto&... bound) { (addQueryAccess(bound, accesses), ...); }, predicate.bounds);
         bool covering = false;
-        if constexpr (std::tuple_size_v<Bounds> != 0 && query::detail::usesQueryOffsets<Entity> &&
-            std::is_integral_v<PK> && binpack::detail::supportsPartialFixedDecode<PK>) {
-            covering = predicate.guardsOnly;
-            if (covering) {
-                const bool scalarBounds = std::apply([](const auto&... bound) {
-                    return ([]<typename Bound>(const Bound&) {
-                        if constexpr (requires { Bound::member; }) { return canCoverQueryField<binpack::detail::memberOf<Bound::member>>; }
-                        else { return false; }
-                    }(bound) && ...);
-                }, predicate.bounds);
-                if (scalarBounds) {
+        if constexpr (query::detail::usesQueryOffsets<Entity> && std::is_integral_v<PK> &&
+            binpack::detail::supportsPartialFixedDecode<PK> && !std::is_same_v<Guard, std::false_type>) {
+            covering = guardsOnly;
+            constexpr bool scalarBounds = []<typename... Bound>(std::type_identity<std::tuple<Bound...>>) {
+                const auto supportsCoverage = []<typename T>(std::type_identity<T>) {
+                    if constexpr (requires { T::member; }) { return canCoverQueryField<binpack::detail::memberOf<T::member>>; }
+                    else { return false; }
+                };
+                return (supportsCoverage(std::type_identity<Bound>{}) && ...);
+            }(std::type_identity<Bounds>{});
+            if constexpr (scalarBounds) {
+                if (covering) {
                     for (auto& access : accesses) {
                         const auto matching = std::count_if(accesses.begin(), accesses.end(), [&](const QueryAccess& candidate) {
                             return candidate.kind == access.kind && candidate.prefix == access.prefix;
@@ -120,8 +122,7 @@ template <typename ExpectedEntity, typename Predicate, typename Bounds, bool Reu
         }
         addCompositeQueryAccess(predicate.bounds, accesses, covering);
     }
-    constexpr bool raw = std::is_same_v<Entity, ExpectedEntity> &&
-        requires { requires binpack::TypeAdapter<Entity>::usesAggregateOffsets; };
+    constexpr bool raw = std::is_same_v<Entity, ExpectedEntity> && query::detail::usesQueryOffsets<Entity>;
     auto evaluate = [owned = keepQueryCallable(std::move(predicate.evaluate))](QueryRow& row) {
         if constexpr (raw) {
             if constexpr (ReuseDecoded) {
@@ -134,7 +135,7 @@ template <typename ExpectedEntity, typename Predicate, typename Bounds, bool Reu
             return static_cast<bool>(queryCallable(owned)(entity));
         }
     };
-    return std::pair{std::move(evaluate), QueryPredicatePlan{!raw, std::move(accesses), predicate.guardsOnly}};
+    return std::pair{std::move(evaluate), QueryPredicatePlan{!raw, std::move(accesses), guardsOnly}};
 }
 
 template <typename Function>
