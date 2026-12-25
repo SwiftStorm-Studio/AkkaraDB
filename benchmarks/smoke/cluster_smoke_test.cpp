@@ -7062,8 +7062,10 @@ namespace {
         AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected(); }, std::chrono::milliseconds{2000}));
         auto duplicate = ReplicationClient::create("127.0.0.1", port, 2, [] { return uint64_t{0}; }, {}, options);
         duplicate->start();
-        std::this_thread::sleep_for(std::chrono::milliseconds{100});
-        AKK_CLUSTER_CHECK(server->replicaCount() == 1 && client->connected());
+        // Let the duplicate's authenticated hello reach the server before
+        // checking that it did not displace the already-live replica.
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+        AKK_CLUSTER_CHECK(server->replicaCount() == 1 && client->connected() && !duplicate->connected());
         duplicate->close();
         client->close();
         for (unsigned i = 0; i < 100; ++i) { silent.push_back(std::make_unique<SilentSocket>(port)); }

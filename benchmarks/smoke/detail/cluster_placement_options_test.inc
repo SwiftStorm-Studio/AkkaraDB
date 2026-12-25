@@ -190,6 +190,14 @@ void testStripePlacementOptions(bool secure) {
     }, 15s);
     if (!resumed) { std::fprintf(stderr, "[placement options] resume failed: %s\n", activationError.c_str()); }
     AKK_CLUSTER_CHECK(resumed && sawSecondCopy);
+    // A forwarded reconfiguration can finish at the authority before this
+    // node's local status replica applies the completed generation.
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        try {
+            const auto current = engines[0]->clusterReconfigurationStatus();
+            return current.activeGeneration == 3 && current.pendingGeneration == 0;
+        } catch (...) { return false; }
+    }, 15s));
     const auto status = engines[0]->clusterReconfigurationStatus();
     AKK_CLUSTER_CHECK(status.activeGeneration == 3 && status.pendingGeneration == 0); // Aborted generation 2 is never reused.
     AKK_CLUSTER_CHECK(textOf(*engines[3]->get(key)) == "tail");
@@ -228,6 +236,12 @@ void testStripePlacementOptions(bool secure) {
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { engines[0]->reconfigureCluster(configFor(different)); return true; } catch (...) { return false; }
     }, 30s));
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        try {
+            const auto current = engines[0]->clusterReconfigurationStatus();
+            return current.activeGeneration == 5 && current.pendingGeneration == 0;
+        } catch (...) { return false; }
+    }, 15s));
     AKK_CLUSTER_CHECK(engines[0]->clusterReconfigurationStatus().activeGeneration == 5);
     AKK_CLUSTER_CHECK(*engines[3]->get(key) == original);
     for (auto& engine : engines) { engine->close(); engine.reset(); }

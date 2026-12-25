@@ -223,7 +223,7 @@ jobs:
         env:
           AKKARADB_TEST_WAIT_METRICS: "1"
         run: |
-          ctest --test-dir build/native-ci --no-tests=error --parallel 8 \
+          ctest --test-dir build/native-ci --no-tests=error --parallel 4 \
             --timeout 300 -LE ci-long --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
 
       - name: Summarize cluster wait times
@@ -396,7 +396,7 @@ jobs:
           AKKARADB_TEST_WAIT_METRICS: "1"
         run: |
           set -euo pipefail
-          ctest --test-dir build/native-ci --no-tests=error --parallel 8 \
+          ctest --test-dir build/native-ci --no-tests=error --parallel 4 \
             -L ci-long --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
       - name: Summarize cluster wait times
         if: ${{ !cancelled() }}
