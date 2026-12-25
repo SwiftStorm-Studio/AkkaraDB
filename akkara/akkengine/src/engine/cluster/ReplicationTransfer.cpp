@@ -451,9 +451,10 @@ namespace akkaradb::engine::cluster::detail {
         }
         void commit() noexcept override { removeOnClose_ = true; }
     private:
-        void prunePartialsLocked() {
-            struct Candidate { std::filesystem::path path; std::filesystem::file_time_type modified; };
-            std::vector<Candidate> candidates;
+        struct PartialCandidate { std::filesystem::path path; std::filesystem::file_time_type modified; };
+
+        std::vector<PartialCandidate> collectRetainedPartialsLocked() {
+            std::vector<PartialCandidate> candidates;
             std::error_code cleanupError;
             const auto now = std::filesystem::file_time_type::clock::now();
             for (std::filesystem::recursive_directory_iterator it{resumeDirectory(budget_->options), cleanupError};
@@ -468,7 +469,13 @@ namespace akkaradb::engine::cluster::detail {
                     cleanupError.clear();
                 } else { candidates.push_back({it->path(), modified}); }
             }
-            std::ranges::sort(candidates, {}, &Candidate::modified);
+            return candidates;
+        }
+
+        void prunePartialsLocked() {
+            auto candidates = collectRetainedPartialsLocked();
+            std::ranges::sort(candidates, {}, &PartialCandidate::modified);
+            std::error_code cleanupError;
             while (candidates.size() >= budget_->options.maxResumeTransfers &&
                 !(candidates.size() == 1 && candidates.front().path == path_)) {
                 auto oldest = candidates.begin();
