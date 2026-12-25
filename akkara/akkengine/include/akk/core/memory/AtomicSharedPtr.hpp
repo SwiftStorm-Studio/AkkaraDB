@@ -32,6 +32,7 @@ namespace akkaradb::core {
             std::memory_order order = std::memory_order_seq_cst) noexcept {
             return value_.exchange(std::move(value), order);
         }
+
     private:
         std::atomic<std::shared_ptr<T>> value_;
 #else
@@ -64,6 +65,7 @@ namespace akkaradb::core {
 #elif defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+
     private:
         std::shared_ptr<T> value_;
 #endif

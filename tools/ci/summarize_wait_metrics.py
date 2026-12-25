@@ -4,9 +4,29 @@
 import csv
 import os
 import sys
-import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
+from xml.parsers import expat
+
+
+def read_test_times(junit: Path) -> dict[str, float]:
+    wall = {}
+    if not junit.is_file():
+        return wall
+
+    def record_case(name: str, attrs: dict[str, str]) -> None:
+        if name == "testcase":
+            wall[attrs.get("name", "")] = float(attrs.get("time", "0"))
+
+    def reject_doctype(*_args: object) -> None:
+        raise ValueError("DOCTYPE is not supported in CTest results")
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = record_case
+    parser.StartDoctypeDeclHandler = reject_doctype
+    with junit.open("rb") as stream:
+        parser.ParseFile(stream)
+    return wall
 
 
 def main() -> int:
@@ -14,10 +34,11 @@ def main() -> int:
         print("usage: summarize_wait_metrics.py METRICS_DIR CTEST_XML OUTPUT_MD", file=sys.stderr)
         return 2
     root, junit, output = map(Path, sys.argv[1:])
-    wall = {}
-    if junit.is_file():
-        for case in ET.parse(junit).iter("testcase"):
-            wall[case.get("name", "")] = float(case.get("time", "0"))
+    try:
+        wall = read_test_times(junit)
+    except (ValueError, expat.ExpatError) as error:
+        print(f"Invalid CTest results: {error}", file=sys.stderr)
+        return 1
 
     tests = defaultdict(lambda: defaultdict(int))
     sites = defaultdict(lambda: defaultdict(int))

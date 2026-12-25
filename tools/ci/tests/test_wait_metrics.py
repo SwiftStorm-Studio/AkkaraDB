@@ -39,6 +39,17 @@ class WaitMetricsTest(unittest.TestCase):
                            check=True, stdout=subprocess.DEVNULL, env=env)
             self.assertIn("No wait samples", output.read_text(encoding="utf-8"))
 
+    def test_rejects_doctype_in_ctest_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            junit = root / "ctest.xml"
+            junit.write_text("<!DOCTYPE testsuite><testsuite/>", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), str(root / "metrics"), str(junit), str(root / "summary.md")],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("DOCTYPE is not supported", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

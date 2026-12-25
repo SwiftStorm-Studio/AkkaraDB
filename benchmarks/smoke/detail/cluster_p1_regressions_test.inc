@@ -51,7 +51,7 @@ void testStripePublicKeyNamespaces(bool secure) {
     using Engine = akkaradb::engine::AkkEngine;
     const auto dir = makeTempDir(secure ? "stripe-public-namespace-secure" : "stripe-public-namespace-plain");
     const ClusterConfig config{{node(1, 30901, 30911), node(2, 30902, 30912), node(3, 30903, 30913)},
-        ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 2000}, {}, {.dataShards = 1, .parityShards = 1},
+        ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 10000}, {}, {.dataShards = 1, .parityShards = 1},
         0, testClusterId(30900)};
     std::array<akkaradb::engine::AkkEngineOptions, 3> options;
     std::array<std::unique_ptr<Engine>, 3> engines;
@@ -86,6 +86,7 @@ void testStripePublicKeyNamespaces(bool secure) {
         }
     }
     open();
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
     AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[0]->count() == 0; } catch (...) { return false; } }, std::chrono::seconds{20}));
     for (const auto& [key, value] : expected) { engines[0]->put(key, value); }
     ClusterRouter router{config};

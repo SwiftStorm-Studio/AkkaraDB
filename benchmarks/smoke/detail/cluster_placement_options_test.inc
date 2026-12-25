@@ -166,8 +166,31 @@ void testStripePlacementOptions(bool secure) {
         options[i].cluster.runtime.reconfiguration.stripeInterruptionPolicy = StripeInterruptionPolicy::RETAIN;
         engines[i] = AkkEngine::open(options[i]);
     }
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[0]->clusterReconfigurationStatus().authorityNodeId != 0; } catch (...) { return false; } }, 15s));
-    const auto secondAuthority = engines[0]->clusterReconfigurationStatus().authorityNodeId;
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
+    const auto waitForAuthorityPlacement = [&](uint64_t generation) {
+        akkaradb::engine::ClusterReconfigurationStatus observed;
+        std::string error;
+        const bool reached = waitUntil([&] {
+            try {
+                const auto leader = engines[0]->stats().cluster.stripeMetadataLeaderNodeId;
+                if (leader == 0 || leader > engines.size()) { return false; }
+                observed = engines[leader - 1]->clusterReconfigurationStatus();
+                error.clear();
+                return observed.authorityNodeId == leader && observed.activeGeneration == generation &&
+                    observed.pendingGeneration == 0;
+            }
+            catch (const std::exception& failure) { error = failure.what(); return false; }
+        }, 15s);
+        if (!reached) {
+            std::fprintf(stderr, "[placement options] expected generation %llu, observed active=%llu pending=%llu authority=%llu: %s\n",
+                static_cast<unsigned long long>(generation), static_cast<unsigned long long>(observed.activeGeneration),
+                static_cast<unsigned long long>(observed.pendingGeneration), static_cast<unsigned long long>(observed.authorityNodeId),
+                error.c_str());
+        }
+        AKK_CLUSTER_CHECK(reached);
+        return observed;
+    };
+    const auto secondAuthority = waitForAuthorityPlacement(1).authorityNodeId;
     migration = std::async(std::launch::async, [&] {
         try { engines[secondAuthority - 1]->reconfigureCluster(configFor(members)); return false; }
         catch (const std::exception& error) { std::fprintf(stderr, "[placement options] activation failed: %s\n", error.what()); return true; }
@@ -190,16 +213,7 @@ void testStripePlacementOptions(bool secure) {
     }, 15s);
     if (!resumed) { std::fprintf(stderr, "[placement options] resume failed: %s\n", activationError.c_str()); }
     AKK_CLUSTER_CHECK(resumed && sawSecondCopy);
-    // A forwarded reconfiguration can finish at the authority before this
-    // node's local status replica applies the completed generation.
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try {
-            const auto current = engines[0]->clusterReconfigurationStatus();
-            return current.activeGeneration == 3 && current.pendingGeneration == 0;
-        } catch (...) { return false; }
-    }, 15s));
-    const auto status = engines[0]->clusterReconfigurationStatus();
-    AKK_CLUSTER_CHECK(status.activeGeneration == 3 && status.pendingGeneration == 0); // Aborted generation 2 is never reused.
+    const auto status = waitForAuthorityPlacement(3); // Aborted generation 2 is never reused.
     AKK_CLUSTER_CHECK(textOf(*engines[3]->get(key)) == "tail");
     AKK_CLUSTER_CHECK(textOf(*engines[3]->get(bytesOf("new-during-copy"))) == "new");
     AKK_CLUSTER_CHECK(!engines[3]->get(bytesOf("deleted-during-copy")));
@@ -236,13 +250,7 @@ void testStripePlacementOptions(bool secure) {
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { engines[0]->reconfigureCluster(configFor(different)); return true; } catch (...) { return false; }
     }, 30s));
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try {
-            const auto current = engines[0]->clusterReconfigurationStatus();
-            return current.activeGeneration == 5 && current.pendingGeneration == 0;
-        } catch (...) { return false; }
-    }, 15s));
-    AKK_CLUSTER_CHECK(engines[0]->clusterReconfigurationStatus().activeGeneration == 5);
+    (void)waitForAuthorityPlacement(5);
     AKK_CLUSTER_CHECK(*engines[3]->get(key) == original);
     for (auto& engine : engines) { engine->close(); engine.reset(); }
     for (const size_t i : {size_t{0}, size_t{2}, size_t{3}}) { options[i].cluster.config.reset(); engines[i] = AkkEngine::open(options[i]); }
