@@ -77,7 +77,7 @@ void testStripePlacementOptions(bool secure) {
         migration.stripeInterruptionPolicy = StripeInterruptionPolicy::CANCEL;
         migration.writePolicy = ReconfigurationWritePolicy::REJECT;
         migration.resumePendingChanges = false; // CANCEL cleanup remains enabled.
-        migration.timeoutMs = 3000;
+        migration.timeoutMs = 2000;
         migration.maxTransferBytesPerSecond = 256;
         migration.cancelled = [cancelled] { return cancelled->load(); };
         writeNodeIdFile(opt.paths.dataDir / "node.id", i + 1);
