@@ -2785,8 +2785,10 @@ unchanged, and no data migration or compatibility shim is required.
 
 An unfinished intent blocks a different plan. Repeating the same configuration
 is idempotent. `runtime.reconfiguration.resumePendingChanges` defaults to true:
-a surviving authority leader retries after interruption, restart or leadership
-change. Set it to false to require an explicit `reconfigureCluster` retry.
+a surviving authority leader retries the committed generation after interruption,
+restart or leadership change. The recovery pass rechecks the observed pending
+generation after acquiring local serialization.
+Set `resumePendingChanges` to false to require an explicit `reconfigureCluster` retry.
 `stripeInterruptionPolicy = RETAIN` (default) retains interrupted intents and
 source data. `CANCEL` asks the authority recovery worker to cancel an interrupted
 STRIPE plan before authority membership activation starts, even when
@@ -3227,6 +3229,18 @@ They require the `akkaradb-cluster/1` ALPN protocol. Session resumption, early
 data, and transport fallback are disabled. The TLS handshake requires a pinned
 peer key. The replication or Raft Hello then binds that key to the claimed
 cluster node id before the peer is admitted.
+
+All traffic keys of a `SECURE` connection are derived by the standard TLS 1.3
+key schedule (HKDF per RFC 5869; RFC 8446 section 2.2). The transport has no
+application-level KDF: `TLS_AES_256_GCM_SHA384` yields HKDF-SHA384 with
+independent keys per communication direction, every key bound to the handshake
+transcript. Mutual authentication completes at the TLS Finished exchange
+(RFC 8446 section 4.4.4): each peer verifies the other's Finished over the
+complete transcript hash before any application frame is exchanged, so a
+tampered, truncated or otherwise incomplete handshake never admits a peer.
+The negotiated protocol version, cipher suite, key establishment group,
+certificate type and ALPN are re-checked per session; the connection fails
+closed on any mismatch.
 
 - persistent identity seed can be loaded or created,
 - peers can be pinned by node id and public key,
@@ -5197,9 +5211,14 @@ readers. Cursor expiry reclaims unreachable sessions.
 
 #### Binding boundary
 
-The C++ rewriter emits native predicate and selector calls plus planner
-metadata. BinPack field access, index coverage, snapshot acquisition, storage
-cursors, and cluster delivery belong to the native runtime. A future binding
+The C++ rewriter emits native predicate and selector calls. Field positions
+and types, index comparisons, union and collection groups, and predicate
+elision eligibility are known at compile time. The BinPack adapter determines
+the raw or decoded evaluation path during template instantiation. Query
+construction binds operand values and the indexes registered on the table
+handle. The planner checks index coverage, statistics, and cost at runtime.
+BinPack reads, snapshot acquisition, storage cursors, and cluster delivery
+also belong to the native runtime. A future binding
 can share that runtime by exchanging schema, access bounds, and owned buffers
 at cursor or batch boundaries. Any public C ABI for those descriptors and
 handles should be independently versioned. The C++ row evaluator retains

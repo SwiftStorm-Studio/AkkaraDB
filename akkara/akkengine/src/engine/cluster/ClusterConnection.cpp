@@ -199,7 +199,8 @@ namespace akkaradb::engine::cluster::detail {
                 #endif
                 if (rc < 0) { break; }
                 if (rc == 0) { continue; }
-                for (auto&& [i, candidate] : std::views::enumerate(pending)) {
+                for (size_t i = 0; i < pending.size(); ++i) {
+                    auto& candidate = pending[i];
                     if (candidate.socket == INVALID_CONNECTION_SOCKET) { continue; }
 
                     auto error = 0;

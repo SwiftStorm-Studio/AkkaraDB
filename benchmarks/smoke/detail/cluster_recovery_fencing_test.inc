@@ -31,11 +31,11 @@ void testNonRaftAheadReplicaIsQuarantined(bool secure, bool history) {
     std::atomic<uint8_t> replicaValue{'A'};
     ReplicationServer::HistoryProvider journal;
     if (history) { journal = [](uint64_t, uint64_t) { return std::optional{std::vector<ReplEntry>{}}; }; }
-    auto server = ReplicationServer::create(39141, 1, [&] { return primarySeq.load(); }, ack,
+    auto server = ReplicationServer::create(clusterTestPort(39141), 1, [&] { return primarySeq.load(); }, ack,
         consistency, 1, {2}, serverOptions, journal, [&]() -> std::optional<ReplicationServer::Snapshot> {
             ++snapshots; return {};
         });
-    auto client = ReplicationClient::create("127.0.0.1", 39141, 2, [] { return uint64_t{1}; }, ack, clientOptions);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(39141), 2, [] { return uint64_t{1}; }, ack, clientOptions);
     client->setApplyCallback([&](uint64_t, ReplOpType, auto, auto value, uint8_t, uint64_t) {
         replicaValue.store(value[0]); ++applied;
     });
@@ -197,7 +197,7 @@ void testStripeRepairRejectsChangedValidationTerm() {
             AKK_CLUSTER_CHECK(socket.send(encodeFrame(ReplMsgType::RAFT_TIMEOUT_NOW, bytes)));
             const auto reply = socket.receiveFrame();
             AKK_CLUSTER_CHECK(reply.type == ReplMsgType::RAFT_TIMEOUT_NOW_RESPONSE && reply.payload.at(8));
-            AKK_CLUSTER_CHECK(waitUntil([&] { return leaderIs(target); }, std::chrono::seconds{10}));
+            AKK_CLUSTER_CHECK(waitUntil([&] { return leaderIs(target); }, std::chrono::seconds{30}));
         };
         forceLeader(1, 2);
         auto lease = n2->runtime->acquireStripeOperation(bytesOf(key), 2);

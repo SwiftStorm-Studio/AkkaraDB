@@ -735,7 +735,8 @@ namespace akkaradb::engine::sst {
                 if (!firstBlock) { return std::nullopt; }
                 std::optional<RecordLocation> best;
                 // Equal keys may span blocks, and their sequences need not be ordered.
-                for (const auto& [i, entry] : std::views::enumerate(index_) | std::views::drop(*firstBlock)) {
+                for (size_t i = *firstBlock; i < index_.size(); ++i) {
+                    const auto& entry = index_[i];
                     const auto first = arenaKey(keyArena_, entry.firstKeyOffset, entry.firstKeyLen);
                     if (compareBytes(first, key) > 0) { break; }
                     const auto block = loadBlock(i);

@@ -36,7 +36,7 @@ namespace akkaradb::engine {
         if (usesPartitionRaft() && !mustRoute) {
             out.resize(keys.size());
             std::map<uint16_t, std::vector<size_t>> grouped;
-            for (const auto& [i, key] : std::views::enumerate(keys)) { grouped[partitionIndex(key)].push_back(i); }
+            for (size_t i = 0; i < keys.size(); ++i) { grouped[partitionIndex(keys[i])].push_back(i); }
             for (const auto& [partition, indexes] : grouped) {
                 const auto children = partitionSnapshot();
                 if (!children[partition]) {
@@ -113,7 +113,8 @@ namespace akkaradb::engine {
             getBatchIntoWithStats(keys, out, snapshot, shardCount);
             return;
         }
-        for (const auto& [index, key] : std::views::enumerate(keys)) {
+        for (size_t index = 0; index < keys.size(); ++index) {
+            const auto key = keys[index];
             auto& result = out[index];
             const auto* route = routes.empty() ? nullptr : &routes[index];
             result.found = getIntoInternal(key, result.value, &snapshot, route);
@@ -155,7 +156,8 @@ namespace akkaradb::engine {
             largeCounters.resize(shardCount);
             stats.slots = largeCounters;
         }
-        for (const auto& [index, key] : std::views::enumerate(keys)) {
+        for (size_t index = 0; index < keys.size(); ++index) {
+            const auto key = keys[index];
             auto& result = out[index];
             const auto route = memtable->pointReadShard(key);
             auto& slot = stats.slots[route.index];

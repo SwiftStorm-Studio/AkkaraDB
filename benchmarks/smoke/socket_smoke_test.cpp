@@ -9,8 +9,10 @@
 
 #include "akk/platform/socket/Socket.hpp"
 #include "akk/platform/socket/detail/SocketPlatform.hpp"
+#include "detail/TestPort.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -97,7 +99,14 @@ namespace {
             sockaddr_in address{};
             address.sin_family = AF_INET;
             address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            require(::bind(socket_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0, "bind failed");
+            const auto base = akk_test::testPortBase();
+            static std::atomic<unsigned> nextPort{0};
+            bool bound = false;
+            for (unsigned attempt = 0; attempt < (base ? 128u : 1u) && !bound; ++attempt) {
+                address.sin_port = htons(base ? static_cast<uint16_t>(base + nextPort.fetch_add(1) % 128) : 0);
+                bound = ::bind(socket_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0;
+            }
+            require(bound, "bind failed");
             require(::listen(socket_.get(), 4) == 0, "listen failed");
             nonblocking(socket_.get());
 #ifdef _WIN32
@@ -190,7 +199,7 @@ namespace {
         InterruptWait() {
             struct sigaction action{};
             action.sa_handler = onAlarm;
-            ::sigemptyset(&action.sa_mask);
+            sigemptyset(&action.sa_mask);
             require(::sigaction(SIGALRM, &action, &previous_) == 0, "sigaction failed");
             itimerval timer{};
             timer.it_value.tv_usec = 5000;

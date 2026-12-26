@@ -10,11 +10,15 @@
 #pragma once
 
 #include "akk/engine/wal/WalFraming.hpp"
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #ifdef _WIN32
 #include <io.h>
 #include <windows.h>
@@ -35,8 +39,8 @@ namespace akkaradb::engine::wal::detail {
         const auto path = checkpointPath(segment);
         std::array<uint8_t, WalSegmentHeader::SIZE> bytes{};
 #ifdef _WIN32
-        // Readers keep the old immutable image alive without preventing an
-        // atomic publication or proof retirement on another thread.
+        // Share deletion so retirement can proceed. MoveFileExW may still
+        // require this short-lived reader to close before replacement.
         const auto input = ::CreateFileW(path.c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (input == INVALID_HANDLE_VALUE) {
@@ -82,8 +86,20 @@ namespace akkaradb::engine::wal::detail {
 
     inline void replaceCheckpoint(const std::filesystem::path& from, const std::filesystem::path& to) {
 #ifdef _WIN32
-        if (!::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            throw std::runtime_error("WAL: failed to publish segment checkpoint");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        auto delay = std::chrono::milliseconds{1};
+        for (;;) {
+            if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { return; }
+            const auto error = ::GetLastError();
+            // Windows may reject replacement while a checkpoint reader holds
+            // even a FILE_SHARE_DELETE handle. The reader closes it promptly.
+            if ((error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) &&
+                std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(delay);
+                if (delay < std::chrono::milliseconds{25}) { delay = std::min(delay * 2, std::chrono::milliseconds{25}); }
+                continue;
+            }
+            throw std::system_error(static_cast<int>(error), std::system_category(), "WAL: failed to publish segment checkpoint");
         }
 #else
         std::filesystem::rename(from, to);

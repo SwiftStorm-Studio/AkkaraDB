@@ -156,6 +156,8 @@ namespace akkaradb::engine::cluster {
             const NodeInfo* self_ = nullptr;
             bool learnerBootstrapPending_ = false;
             std::vector<NodeInfo> peers_;
+            // Replication-only targets while an online placement change catches up.
+            std::vector<NodeInfo> preAdmissionMembers_;
             ClusterEngineCallbacks callbacks_;
             ClusterRuntimeOptions runtimeOptions_;
             std::shared_ptr<RaftReceiveBudget> receiveBudget_;
@@ -1374,6 +1376,13 @@ namespace akkaradb::engine::cluster {
                     throw ClusterRoutingError(ClusterRoutingCode::NOT_OWNER, destination);
                 }
                 AdministrativeGuard admission{*this, false};
+                struct PreAdmissionGuard {
+                    Impl& runtime;
+                    ~PreAdmissionGuard() {
+                        std::lock_guard lock{runtime.mutex_};
+                        runtime.preAdmissionMembers_.clear();
+                    }
+                } preAdmission{*this};
                 const auto same = [](const auto& left, const auto& right) { return encodeNodeSet(left) == encodeNodeSet(right); };
                 std::vector<NodeInfo> old;
                 bool completeJoint = false;
@@ -1401,6 +1410,7 @@ namespace akkaradb::engine::cluster {
                     all.insert(all.end(), desired.begin(), desired.end());
                     all = sortedUniqueMembers(std::move(all));
                     validatePeerConfiguration(all);
+                    preAdmissionMembers_ = desired;
                     ensurePeerReplicationTargetsLocked(&all);
                     catchup = desired;
                     catchupIndex = lastLogIndex();
@@ -1416,10 +1426,26 @@ namespace akkaradb::engine::cluster {
                     const auto existing = std::ranges::find(old, holder.nodeId, &NodeInfo::nodeId);
                     return existing == old.end() || (existing->raftLearner() && !holder.raftLearner());
                 };
-                for (const auto& holder : catchup) {
-                    if (holder.nodeId != selfNodeId_ && needsCatchup(holder) && !replicatePeerTo(holder.nodeId, catchupIndex, true, 0, true)) {
-                        throw std::runtime_error("Raft reconfiguration: new holder did not catch up");
+                const auto catchUpHolder = [&](const NodeInfo& holder, uint64_t index) {
+                    for (;;) {
+                        detail::ReconfigurationDeadline::check();
+                        if (replicatePeerTo(holder.nodeId, index, true, 0, true)) { return; }
+                        {
+                            auto lock = stateLock();
+                            if (!running_ || role_.load() != RaftRole::LEADER || currentTerm_ != migrationTerm) {
+                                ClusterRouteTarget destination;
+                                destination.nodeId = observedLeaderTerm_ == currentTerm_ ? observedLeaderId_ : 0;
+                                destination.raftTerm = currentTerm_;
+                                throw ClusterRoutingError(ClusterRoutingCode::NOT_OWNER, destination);
+                            }
+                        }
+                        // A joining holder may still be opening or installing a
+                        // snapshot. Retrying replication is safe within this budget.
+                        std::this_thread::sleep_for(std::chrono::milliseconds{25});
                     }
+                };
+                for (const auto& holder : catchup) {
+                    if (holder.nodeId != selfNodeId_ && needsCatchup(holder)) { catchUpHolder(holder, catchupIndex); }
                 }
                 // Bulk transfer leaves write admission open. Only the final tail
                 // and joint membership commit need a stable journal boundary.
@@ -1436,9 +1462,7 @@ namespace akkaradb::engine::cluster {
                     catchupIndex = lastLogIndex();
                 }
                 for (const auto& holder : catchup) {
-                    if (holder.nodeId != selfNodeId_ && needsCatchup(holder) && !replicatePeerTo(holder.nodeId, catchupIndex, true, 0, true)) {
-                        throw std::runtime_error("Raft reconfiguration: new holder did not catch up to the final write boundary");
-                    }
+                    if (holder.nodeId != selfNodeId_ && needsCatchup(holder)) { catchUpHolder(holder, catchupIndex); }
                 }
                 if (completeJoint) { appendReplicateAndCommitConfig(makeConfigEntry(RaftEntryKind::CONFIG_FINAL, old, desired, generation)); }
                 else { proposeMembershipChange(old, desired, generation); }

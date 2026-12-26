@@ -472,6 +472,13 @@ if (TARGET akkaradb_api_grpc)
                 ${AKKARADB_GRPC_GENERATED_HEADERS}
         )
         add_dependencies(akkaradb_api_grpc akkaradb_grpc_codegen)
+        if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            if (MSVC)
+                set_property(SOURCE ${AKKARADB_GRPC_GENERATED_SOURCES} APPEND PROPERTY COMPILE_OPTIONS /clang:-Wno-nullability-extension)
+            else ()
+                set_property(SOURCE ${AKKARADB_GRPC_GENERATED_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -Wno-nullability-extension)
+            endif ()
+        endif ()
         if (MSVC)
             set_source_files_properties(
                     "${AKKSERVER_SRC_DIR}/grpc/AkkaraGRPCServer.cpp"
@@ -481,6 +488,12 @@ if (TARGET akkaradb_api_grpc)
         endif ()
         target_include_directories(akkaradb_api_grpc PRIVATE ${AKKARADB_GRPC_GENERATED_DIR})
         target_link_libraries(akkaradb_api_grpc PRIVATE ${AKKARADB_GRPCPP_TARGET} ${AKKARADB_PROTOBUF_TARGET})
+        # Treat dependency headers as system headers so their compiler extensions
+        # do not become errors under the project's warning policy.
+        target_include_directories(akkaradb_api_grpc SYSTEM PRIVATE
+                "$<TARGET_PROPERTY:${AKKARADB_GRPCPP_TARGET},INTERFACE_INCLUDE_DIRECTORIES>"
+                "$<TARGET_PROPERTY:${AKKARADB_PROTOBUF_TARGET},INTERFACE_INCLUDE_DIRECTORIES>"
+        )
         if (AKKARADB_FETCHED_GRPC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_options(akkaradb_api_grpc PRIVATE "LINKER:--exclude-libs,libssl.a:libcrypto.a")
         endif ()
@@ -559,6 +572,15 @@ if (TARGET akkaradb_api)
     list(APPEND AKKARADB_SHARED_PLUGIN_TARGETS ${AKKARADB_BUILT_API_BACKEND_TARGETS})
     list(APPEND AKKARADB_INSTALL_PLUGIN_TARGETS ${AKKARADB_BUILT_API_BACKEND_TARGETS})
     set(AKKARADB_SDK_PACKAGE_TARGET akkaradb_api)
+endif ()
+
+# Linux plugin filenames match the names used by the runtime loader and distribution.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach (AKKARADB_PLUGIN_TARGET IN ITEMS akkaradb_api akkaradb_api_http akkaradb_api_tcp akkaradb_api_grpc akkaradb_cluster)
+        if (TARGET ${AKKARADB_PLUGIN_TARGET})
+            set_target_properties(${AKKARADB_PLUGIN_TARGET} PROPERTIES PREFIX "")
+        endif ()
+    endforeach ()
 endif ()
 
 if (WIN32)

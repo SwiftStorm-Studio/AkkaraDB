@@ -55,8 +55,13 @@ std::vector<NodeInfo> replicationTargetsLocked() const {
 }
 
 void refreshPeersFromMembershipLocked() {
+    auto targets = replicationTargetsLocked();
+    // Heartbeats must retain joining holders throughout catch-up. These
+    // targets do not participate in elections or commit quorums.
+    targets.insert(targets.end(), preAdmissionMembers_.begin(), preAdmissionMembers_.end());
+    targets = sortedUniqueMembers(std::move(targets));
     peers_.clear();
-    for (const auto& node : replicationTargetsLocked()) { if (node.nodeId != selfNodeId_) { peers_.push_back(node); } }
+    for (const auto& node : targets) { if (node.nodeId != selfNodeId_) { peers_.push_back(node); } }
 }
 
 void ensurePeerReplicationTargetsLocked(const std::vector<NodeInfo>* targetsOverride = nullptr) {

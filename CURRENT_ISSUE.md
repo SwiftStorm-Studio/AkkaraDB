@@ -26,14 +26,17 @@ P2 — Crypto / Handshake
   * TOFU / Public Key Pinning / 外部認証の扱いを定義
   * EncryptedとAuthenticatedを区別
   * APIコメントには記載済み
-* [ ]	KDFを標準的な構成へ変更
+* [x]	KDFを標準的な構成へ変更
   * HKDF-BLAKE2b相当、またはNoise Frameworkのkey scheduleを検討
-* [ ]	明示的なClient Finishedの追加
+  * 解決済み (2026/12/21): 旧Noise風チャネルの独自key scheduleはML-KEM-1024移行 (d5f7c50) で削除済み。現在のクラスタ転送は全交通鍵を標準TLS 1.3 key schedule (HKDF、RFC 5869 / RFC 8446 §2.2、TLS_AES_256_GCM_SHA384 = HKDF-SHA384、方向別鍵・トランスクリプトバインド) に委譲しており、アプリレベルKDFは設計上存在しない。ネゴシエートされたプロトコル/暗号スイートをセッション単位でフェイルクローズ検証するよう強化し、回帰テストを追加
+* [x]	明示的なClient Finishedの追加
   * 相互認証完了の状態遷移を明確化
-* [ ]	secureWipe() をMonocypherの crypto_wipe() に統一（任意）
-* [ ]	Apple/BSD向け arc4random_buf の宣言ヘッダを明示
-* [ ]	Linux getrandom() の0バイト返却を処理
-* [ ]	/dev/urandom のopen時に O_CLOEXEC を指定
+  * 解決済み (2026/12/21): Client FinishedはTLS 1.3のFinishedメッセージ (RFC 8446 §4.4.4) が提供する。相互認証はTLS層で強制され (SSL_VERIFY_FAIL_IF_NO_PEER_CERT + pin検証コールバック)、Helloが認証済み鍵とnode idをバインドしてからPeerを許可する状態遷移を文書化。改ざん・欠落・鍵不一致・平文フレームは全て拒否されることを回帰テストで検証
+* [x]	secureWipe() をMonocypherの crypto_wipe() に統一（任意）
+* [x]	Apple/BSD向け arc4random_buf の宣言ヘッダを明示
+* [x]	Linux getrandom() の0バイト返却を処理
+  * 0バイト返却時はエラーにし、ENOSYS時は未取得分を /dev/urandom で補う
+* [x]	/dev/urandom のopen時に O_CLOEXEC を指定
 
 P3 — CRC32C / SIMD
 
@@ -64,6 +67,6 @@ Completed
 ⸻
 
 Original TODO: 2026/08/22
-Last reviewed: 2026/12/14
+Last reviewed: 2026/12/21
 Branch: SPECv5
 Commit: 30b2d44

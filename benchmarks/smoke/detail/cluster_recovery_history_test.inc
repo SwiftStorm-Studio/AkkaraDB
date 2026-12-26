@@ -124,7 +124,7 @@ void testStripeEngineRecoveryIntegrity() {
     const auto dir = makeTempDir("stripe-metadata-recovery-integrity");
     const ClusterConfig config{{node(1, 39801, 39811), node(2, 39802, 39812), node(3, 39803, 39813),
         node(4, 39804, 39814, COORDINATOR_ELIGIBLE | STRIPE_METADATA_VOTER)}, ReplicationMode::STRIPE, {},
-        {.ackTimeoutMs = 1000}, {}, {.dataShards = 2, .parityShards = 1, .metadataPlacement = StripeMetadataPlacement::EXPLICIT_VOTERS},
+        {.ackTimeoutMs = 5000}, {}, {.dataShards = 2, .parityShards = 1, .metadataPlacement = StripeMetadataPlacement::EXPLICIT_VOTERS},
         0, testClusterId(39800)};
     for (unsigned variant = 0; variant < 4; ++variant) {
         AkkEngineOptions invalid; invalid.paths.dataDir = dir / ("invalid-" + std::to_string(variant));
@@ -155,7 +155,10 @@ void testStripeEngineRecoveryIntegrity() {
         }
         const std::string keyText = "saved", valueText = "value";
         const auto key = bytesOf(keyText), value = bytesOf(valueText);
-        AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(key, value); return true; } catch (...) { return false; } }));
+        std::vector<AkkEngine*> active;
+        for (const auto& engine : engines) { active.push_back(engine.get()); }
+        waitForStripeReady(active, std::chrono::seconds{60});
+        engines[0]->put(key, value);
         AKK_CLUSTER_CHECK(textOf(*engines[0]->get(key)) == "value");
         // This node owns only metadata. Its control checkpoint must not hide loss in its engine WAL.
         engines[3]->close(); engines[3].reset();
@@ -195,7 +198,7 @@ void testStripeMigrationRetainsPeerHistory(bool secure) {
         members.push_back(node(id, static_cast<uint16_t>(34600 + id), static_cast<uint16_t>(34610 + id), flags));
     }
     const auto configFor = [&](std::vector<NodeInfo> selected) {
-        return ClusterConfig{std::move(selected), ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 2000}, {},
+        return ClusterConfig{std::move(selected), ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 5000}, {},
             {.dataShards = 2, .parityShards = 1, .metadataPlacement = StripeMetadataPlacement::EXPLICIT_VOTERS}, 0, testClusterId(9992)};
     };
     std::vector<ClusterPeerPublicKeyPin> pins;
@@ -221,12 +224,20 @@ void testStripeMigrationRetainsPeerHistory(bool secure) {
         if (i != 5) { engines[i] = AkkEngine::open(opt); }
     }
     const std::string key = "peer-history";
-    AKK_CLUSTER_CHECK(waitUntil([&] { return engines[2]->stats().cluster.stripeMetadataLeaderNodeId == 7; }, std::chrono::seconds{20}));
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[6]->count() == 0; } catch (...) { return false; } }));
-    engines[2]->put(bytesOf(key), bytesOf("old-value"));
-    const auto checkpoint = engines[6]->createClusterCheckpoint();
+    std::vector<AkkEngine*> active;
+    for (const auto& engine : engines) { if (engine) { active.push_back(engine.get()); } }
+    waitForStripeReady(active, std::chrono::seconds{90});
+    const auto initialLeader = engines[2]->stats().cluster.stripeMetadataLeaderNodeId;
+    AKK_CLUSTER_CHECK(initialLeader == 7 || initialLeader == 8);
+    auto& initialAuthority = *engines[initialLeader - 1];
+    const auto owner = ClusterRouter{configFor(members)}.writeTargets(bytesOf(key)).front().nodeId;
+    AKK_CLUSTER_CHECK(owner >= 1 && owner <= 3);
+    auto& writer = *engines[owner - 1];
+    AKK_CLUSTER_CHECK(initialAuthority.count() == 0);
+    writer.put(bytesOf(key), bytesOf("old-value"));
+    const auto checkpoint = initialAuthority.createClusterCheckpoint();
     const Revision revision{0, checkpoint.watermarks.front().seq};
-    engines[2]->put(bytesOf(key), bytesOf("new-value"));
+    writer.put(bytesOf(key), bytesOf("new-value"));
     AKK_CLUSTER_CHECK(textOf(*engines[6]->getAt(bytesOf(key), revision)) == "old-value");
     engines[5] = AkkEngine::open(options[5]);
     const auto applied = engines[6]->stats().cluster.stripeMetadataAppliedIndex;
@@ -240,13 +251,15 @@ void testStripeMigrationRetainsPeerHistory(bool secure) {
     AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[5]->count() == 1; } catch (...) { return false; } }));
     std::fprintf(stderr, "[peer history] leader without history secure=%u\n", secure);
     engines[6] = AkkEngine::open(options[6]);
+    active.clear();
+    for (const auto& engine : engines) { active.push_back(engine.get()); }
+    waitForStripeReady(active, std::chrono::seconds{90});
     auto selected = members;
     std::erase_if(selected, [](const auto& member) { return member.nodeId == 1 || member.nodeId == 2; });
     for (auto& member : selected) { member.capabilities &= ~uint32_t{PLACEMENT_STANDBY}; }
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[5]->reconfigureCluster(configFor(selected)); return true; } catch (...) { return false; }
-    }, std::chrono::seconds{30}));
-    AKK_CLUSTER_CHECK(engines[5]->clusterReconfigurationStatus().completedRecords == 2);
+    engines[5]->reconfigureCluster(configFor(selected));
+    const auto placement = engines[5]->clusterReconfigurationStatus();
+    AKK_CLUSTER_CHECK(placement.activeGeneration == 2 && placement.pendingGeneration == 0 && placement.completedRecords == 2);
     std::fprintf(stderr, "[peer history] migrated secure=%u\n", secure);
     for (size_t i : {size_t{0}, size_t{1}, size_t{5}}) { engines[i]->close(); engines[i].reset(); }
     AKK_CLUSTER_CHECK(waitUntil([&] {

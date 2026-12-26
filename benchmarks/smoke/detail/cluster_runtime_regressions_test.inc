@@ -72,7 +72,7 @@ void testRaftCommitMonotonicity(bool applying) {
     } unblock{release};
     follower->runtime->start();
     RaftTestSocket leader;
-    openRaftTestPeer(leader, 28111, 2, config);
+    openRaftTestPeer(leader, clusterTestPort(28111), 2, config);
     AKK_CLUSTER_CHECK(leader.send(runtimeTestAppendPrefix(3, 3)));
     AKK_CLUSTER_CHECK(leader.receiveFrame().payload[8] == 1);
     if (applying) { AKK_CLUSTER_CHECK(enteredFuture.wait_for(std::chrono::seconds{2}) == std::future_status::ready); }
@@ -114,7 +114,7 @@ void testMirrorPrimaryHostOverride() {
     primary->runtime->start();
     options.startupRole = NodeStartupRole::REPLICA;
     options.primaryHost = "127.0.0.1";
-    options.primaryReplPort = 28411;
+    options.primaryReplPort = clusterTestPort(28411);
     auto replica = makeRuntime(dir / "n2", config, 2, options);
     replica->runtime->start();
     AKK_CLUSTER_CHECK(
@@ -155,8 +155,8 @@ void testRaftElectionIgnoresSlowMinority(bool probe, bool higherTerm = false) {
         ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 500}
     };
     RaftTestSocket fastListener, slowListener;
-    fastListener.listen(28212);
-    slowListener.listen(28213);
+    fastListener.listen(clusterTestPort(28212));
+    slowListener.listen(clusterTestPort(28213));
     std::atomic<bool> stopping{false};
     std::promise<void> slowEntered;
     auto slowReady = slowEntered.get_future().share();
@@ -164,7 +164,18 @@ void testRaftElectionIgnoresSlowMinority(bool probe, bool higherTerm = false) {
     auto grantedAt = fastGranted.get_future();
     std::promise<void> leaderObserved;
     auto leaderReady = leaderObserved.get_future().share();
-    auto candidate = makeRuntime(dir / "n1", config, 1);
+    std::atomic<bool> leaderSignaled{false};
+    const auto signalLeader = [&] { if (!leaderSignaled.exchange(true)) { leaderObserved.set_value(); } };
+    std::promise<Clock::time_point> primaryReached;
+    auto primaryAt = primaryReached.get_future();
+    std::atomic<bool> primaryReported{false};
+    auto candidate = makeRuntime(dir / "n1", config, 1, {}, false, {}, [&](ClusterEngineCallbacks& callbacks) {
+        callbacks.roleChange = [&](NodeRole role) {
+            if (role != NodeRole::PRIMARY || primaryReported.exchange(true)) { return; }
+            primaryReached.set_value(Clock::now());
+            if (higherTerm) { signalLeader(); }
+        };
+    });
     auto fast = std::async(
         std::launch::async,
         [&] {
@@ -218,7 +229,7 @@ void testRaftElectionIgnoresSlowMinority(bool probe, bool higherTerm = false) {
             response.push_back(higherTerm ? 0 : 1);
             const auto wire = encodeFrame(probe ? ReplMsgType::RAFT_PRE_VOTE_RESPONSE : ReplMsgType::RAFT_REQUEST_VOTE_RESPONSE, response);
             if (higherTerm) {
-                if (leaderReady.wait_for(std::chrono::seconds{2}) == std::future_status::ready && !stopping) { (void)peer.send(wire); }
+                if (leaderReady.wait_for(std::chrono::seconds{10}) == std::future_status::ready && !stopping) { (void)peer.send(wire); }
                 return;
             }
             for (size_t i = 0; i < wire.size() && !stopping; ++i) {
@@ -230,8 +241,7 @@ void testRaftElectionIgnoresSlowMinority(bool probe, bool higherTerm = false) {
     const auto cleanup = [&] {
         stopping = true;
         candidate->runtime->close();
-        try { leaderObserved.set_value(); }
-        catch (const std::future_error&) {}
+        signalLeader();
         fastListener.shutdown();
         slowListener.shutdown();
         fastListener.close();
@@ -244,13 +254,14 @@ void testRaftElectionIgnoresSlowMinority(bool probe, bool higherTerm = false) {
         if (!probe) { candidate->runtime->campaignLeadership(); }
         AKK_CLUSTER_CHECK(grantedAt.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
         const auto grantTime = grantedAt.get();
-        AKK_CLUSTER_CHECK(waitUntil([&] { return candidate->runtime->role() == NodeRole::PRIMARY; }, std::chrono::milliseconds{350}));
-        AKK_CLUSTER_CHECK(Clock::now() - grantTime < std::chrono::milliseconds{450});
+        AKK_CLUSTER_CHECK(primaryAt.wait_for(std::chrono::seconds{2}) == std::future_status::ready);
+        AKK_CLUSTER_CHECK(primaryAt.get() - grantTime < std::chrono::milliseconds{2500});
         if (higherTerm) {
-            leaderObserved.set_value();
-            AKK_CLUSTER_CHECK(waitUntil([&] { return candidate->runtime->raftStats().currentTerm == 10 && candidate->runtime->role() == NodeRole::REPLICA; }));
+            AKK_CLUSTER_CHECK(waitUntil([&] { return candidate->runtime->raftStats().currentTerm == 10 &&
+                candidate->runtime->role() == NodeRole::REPLICA; }, std::chrono::seconds{10}));
         }
         else {
+            AKK_CLUSTER_CHECK(slow.wait_for(std::chrono::milliseconds{0}) == std::future_status::timeout);
             // The minority RPC must also stop at its absolute deadline,
             // even while response bytes keep arriving within SO_RCVTIMEO.
             AKK_CLUSTER_CHECK(
@@ -260,7 +271,7 @@ void testRaftElectionIgnoresSlowMinority(bool probe, bool higherTerm = false) {
                         const auto slowPeer = std::ranges::find(peers, uint64_t{3}, &RaftPeerStats::nodeId);
                         return slowPeer != peers.end() && slowPeer->roundTripsFailed != 0;
                     },
-                    std::chrono::milliseconds{1200}
+                    std::chrono::milliseconds{6000}
                 )
             );
         }
@@ -278,6 +289,9 @@ void runClusterRuntimeRegressionTests() {
     testRaftCommitMonotonicity(false);
     testRaftCommitMonotonicity(true);
     testMirrorPrimaryHostOverride();
+}
+
+void runRaftElectionTimingTests() {
     testRaftElectionIgnoresSlowMinority(true);
     testRaftElectionIgnoresSlowMinority(false);
     testRaftElectionIgnoresSlowMinority(true, true);

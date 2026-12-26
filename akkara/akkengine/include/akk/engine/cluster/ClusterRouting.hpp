@@ -33,7 +33,7 @@ namespace akkaradb::engine::cluster {
         uint64_t raftTerm = 0;
     };
 
-    class ClusterRoutingError : public std::runtime_error {
+    class AKDB_API ClusterRoutingError : public std::runtime_error {
     public:
         ClusterRoutingError(ClusterRoutingCode code, ClusterRouteTarget target = {},
             std::string message = "Cluster operation requires another node", std::optional<ClusterRequestId> requestId = std::nullopt)

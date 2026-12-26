@@ -19,7 +19,8 @@ namespace {
     static constexpr uint32_t INDEX_BLOOM_BITS_PER_KEY = 10;
     static constexpr uint32_t INDEX_BLOOM_HASHES = 7;
 
-    #pragma pack(push, 1)
+    // These are in-memory values. The explicit little-endian codecs below
+    // define the wire layout independently of C++ alignment and padding.
     struct AkvlogV1FileHeader {
         uint32_t magic;
         uint16_t version;
@@ -30,9 +31,6 @@ namespace {
         uint32_t crc32c;
         uint32_t reserved2;
     };
-    #pragma pack(pop)
-
-    #pragma pack(push, 1)
     struct AkvlogV1EntryHeader {
         uint32_t entryLen;
         uint64_t seq;
@@ -43,9 +41,6 @@ namespace {
         uint16_t keyLen;
         uint32_t valueLen;
     };
-    #pragma pack(pop)
-
-    #pragma pack(push, 1)
     struct AkvlogIndexFileHeader {
         uint32_t magic;
         uint16_t version;
@@ -57,25 +52,16 @@ namespace {
         uint32_t payloadCrc32c;
         uint32_t crc32c;
     };
-    #pragma pack(pop)
-
-    #pragma pack(push, 1)
     struct AkvlogIndexKeyRecord {
         uint64_t keyFp64;
         uint64_t firstVersion;
         uint32_t versionCount;
         uint32_t reserved;
     };
-    #pragma pack(pop)
-
-    #pragma pack(push, 1)
     struct AkvlogIndexVersionRecord {
         uint64_t seq;
         uint64_t offset;
     };
-    #pragma pack(pop)
-
-    #pragma pack(push, 1)
     struct AkvlogTailFile {
         uint32_t magic;
         uint16_t version;
@@ -84,21 +70,20 @@ namespace {
         uint32_t crc32c;
         uint32_t reserved1;
     };
-    #pragma pack(pop)
 
-    static_assert(sizeof(AkvlogV1FileHeader) == 32);
-    static_assert(sizeof(AkvlogV1EntryHeader) == 43);
-    static_assert(sizeof(AkvlogIndexFileHeader) == 44);
-    static_assert(sizeof(AkvlogIndexKeyRecord) == 24);
-    static_assert(sizeof(AkvlogIndexVersionRecord) == 16);
-    static_assert(sizeof(AkvlogTailFile) == 24);
-
+    static_assert(alignof(AkvlogV1EntryHeader) >= alignof(uint64_t));
     static constexpr size_t FILE_HDR_SIZE = 32;
     static constexpr size_t ENTRY_HDR_SIZE = 43;
     static constexpr size_t INDEX_FILE_HDR_SIZE = 44;
     static constexpr size_t INDEX_KEY_RECORD_SIZE = 24;
     static constexpr size_t INDEX_VERSION_RECORD_SIZE = 16;
     static constexpr size_t TAIL_FILE_SIZE = 24;
+    static_assert(FILE_HDR_SIZE == 4 + 2 + 1 + 1 + 8 + 8 + 4 + 4);
+    static_assert(ENTRY_HDR_SIZE == 4 + 8 + 8 + 8 + 1 + 8 + 2 + 4);
+    static_assert(INDEX_FILE_HDR_SIZE == 4 + 2 + 2 + 8 + 8 + 8 + 4 + 4 + 4);
+    static_assert(INDEX_KEY_RECORD_SIZE == 8 + 8 + 4 + 4);
+    static_assert(INDEX_VERSION_RECORD_SIZE == 8 + 8);
+    static_assert(TAIL_FILE_SIZE == 4 + 2 + 2 + 8 + 4 + 4);
     static constexpr size_t CRC_SIZE = sizeof(uint32_t);
     static constexpr size_t MIN_ENTRY_SIZE = ENTRY_HDR_SIZE + CRC_SIZE;
     static constexpr size_t MAX_ENTRY_SIZE = 32u * 1024u * 1024u;
@@ -292,6 +277,8 @@ namespace {
     static void fdatasyncChecked(FILE* f) {
         #ifdef _WIN32
         if (_commit(_fileno(f)) != 0) { throw std::system_error(errno, std::generic_category(), "VersionLog: fdatasync failed"); }
+        #elif defined(__APPLE__)
+        if (::fcntl(::fileno(f), F_FULLFSYNC) != 0) { throw std::system_error(errno, std::generic_category(), "VersionLog: sync failed"); }
         #else
         if (::fdatasync(::fileno(f)) != 0) { throw std::system_error(errno, std::generic_category(), "VersionLog: fdatasync failed"); }
         #endif

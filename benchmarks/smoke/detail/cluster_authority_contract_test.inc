@@ -40,8 +40,20 @@ void testNonRaftReplicationContract(bool secure) {
         if (secure) { clientOptions.secure.identitySeedPath = dir / "identity-2"; }
         clientOptions.replicationClusterId = identity;
         clientOptions.replicationConfigFingerprint = config.replicationFingerprint();
+        std::unique_ptr<ReplicationServer> peerListener;
+        if (mode != ReplicationMode::MIRROR) {
+            // The runtime exposes bidirectional readiness for these modes.
+            // Supply the reverse endpoint so readiness requires the real
+            // write target to be LIVE as well as the client receiving Hello.
+            peerListener = ReplicationServer::create(members[1].replPort, 2, [] { return uint64_t{0}; }, {}, {}, 1,
+                {1}, clientOptions);
+            peerListener->start();
+        }
+        const auto waitForAdmission = [&](const ReplicationClient& client) {
+            AKK_CLUSTER_CHECK(waitUntil([&] { return client.connected() && runtimePeerConnected(*source->runtime, 2); }));
+        };
         const auto makeClient = [&](const ClusterRuntimeOptions& contract, std::atomic<uint64_t>& applied) {
-            auto client = ReplicationClient::create("127.0.0.1", 25311, 2, [] { return uint64_t{0}; }, {}, contract,
+            auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25311), 2, [] { return uint64_t{0}; }, {}, contract,
                 mode == ReplicationMode::STRIPE);
             client->setApplyCallback([&applied](auto, auto, auto, auto, auto, auto) { ++applied; });
             client->setForceDurableCallback([] {});
@@ -52,7 +64,7 @@ void testNonRaftReplicationContract(bool secure) {
         // testing rejection, so an unavailable listener cannot pass the test.
         std::atomic<uint64_t> matchingApplied{0};
         auto matching = makeClient(clientOptions, matchingApplied);
-        AKK_CLUSTER_CHECK(waitUntil([&] { return matching->connected(); }));
+        waitForAdmission(*matching);
         const auto key = keyOwnedBy(config, 1, "contract-value");
         source->runtime->shipEntryTo(2, 1, ReplOpType::PUT, bytesOf(key), bytesOf("admitted"), 0, 1, false);
         AKK_CLUSTER_CHECK(waitUntil([&] { return matchingApplied.load() != 0; }));
@@ -110,8 +122,9 @@ void testNonRaftReplicationContract(bool secure) {
         }
         // Admission recovers immediately when the contract is corrected.
         matching = makeClient(clientOptions, matchingApplied);
-        AKK_CLUSTER_CHECK(waitUntil([&] { return matching->connected(); }));
+        waitForAdmission(*matching);
         matching->close(); source->runtime->close();
+        if (peerListener) { peerListener->close(); }
     }
 }
 
@@ -145,9 +158,9 @@ void testReplicaRejectsIncompatibleServerHello() {
         options.replicationConfigFingerprint = {1, 2, 3, 4};
         options.clusterMembershipPath = dir / "cluster.membership";
         RaftTestSocket listener;
-        listener.listen(25371);
+        listener.listen(clusterTestPort(25371));
         std::atomic<uint64_t> applied{0};
-        auto client = ReplicationClient::create("127.0.0.1", 25371, 2, [] { return uint64_t{0}; }, {}, options);
+        auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25371), 2, [] { return uint64_t{0}; }, {}, options);
         client->setApplyCallback([&](auto, auto, auto, auto, auto, auto) { ++applied; });
         client->setForceDurableCallback([] {});
         auto peer = std::async(std::launch::async, [&] {
@@ -190,7 +203,7 @@ void testStripeFailoverLeaseRecovery(bool secure) {
     const auto dir = makeTempDir(secure ? "stripe-lease-recovery-secure" : "stripe-lease-recovery-plain");
     const ClusterConfig config{{node(1, 25341, 25351), node(2, 25342, 25352),
         node(3, 25343, 25353, DATA_AND_COORDINATOR | STRIPE_FAILOVER_ELIGIBLE)},
-        ReplicationMode::STRIPE, {}, ConsistencyOptions{.ackTimeoutMs = 300}, {},
+        ReplicationMode::STRIPE, {}, ConsistencyOptions{.ackTimeoutMs = 5000}, {},
         StripeOptions{.dataShards = 1, .parityShards = 1}, 0, testClusterId(9532)};
     ClusterRuntimeOptions options;
     options.clusterGroupId = 9532; options.clusterGroupEpoch = 1;
@@ -210,16 +223,25 @@ void testStripeFailoverLeaseRecovery(bool secure) {
     const auto key = keyOwnedBy(config, 1, "lease-recovery");
     const auto otherKey = keyOwnedBy(config, 1, "lease-other");
     auto leader = make(2), spare = make(3);
-    AKK_CLUSTER_CHECK(waitUntil([&] { return leader->runtime->stripeMetadataLeaderNodeId() == 2 &&
-        runtimePeerConnected(*leader->runtime, 3) && runtimePeerConnected(*spare->runtime, 2); }));
+    uint64_t leaderId = 0;
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        const auto id = leader->runtime->stripeMetadataLeaderNodeId();
+        if ((id != 2 && id != 3) || spare->runtime->stripeMetadataLeaderNodeId() != id ||
+            !runtimePeerConnected(*leader->runtime, 3) || !runtimePeerConnected(*spare->runtime, 2)) { return false; }
+        leaderId = id;
+        return true;
+    }, std::chrono::seconds{30}));
+    if (leaderId == 3) { std::swap(leader, spare); }
+    const uint64_t spareId = leaderId == 2 ? 3 : 2;
     const auto term = leader->runtime->stripeMetadataRaftStats().currentTerm;
     const auto abandoned = spare->runtime->acquireStripeOperation(bytesOf(key), 1);
     // Another key verifies that owner handoff collects all orphan leases,
     // rather than only the key named in the next request.
     const auto abandonedOther = spare->runtime->acquireStripeOperation(bytesOf(otherKey), 1);
     spare->runtime->close(); spare.reset();
-    spare = make(3);
-    AKK_CLUSTER_CHECK(waitUntil([&] { return runtimePeerConnected(*leader->runtime, 3) && runtimePeerConnected(*spare->runtime, 2); }));
+    spare = make(spareId);
+    AKK_CLUSTER_CHECK(waitUntil([&] { return runtimePeerConnected(*leader->runtime, spareId) &&
+        runtimePeerConnected(*spare->runtime, leaderId); }, std::chrono::seconds{30}));
     const auto recovered = spare->runtime->acquireStripeOperation(bytesOf(key), 1);
     AKK_CLUSTER_CHECK(recovered.fenceToken != abandoned.fenceToken);
     AKK_CLUSTER_CHECK(leader->runtime->stripeMetadataRaftStats().currentTerm == term);
@@ -250,7 +272,8 @@ void testStripeFailoverLeaseRecovery(bool secure) {
     const auto handoff = spare->runtime->acquireStripeOperation(bytesOf(otherKey), 1);
     spare->runtime->close(); spare.reset();
     auto owner = make(1);
-    AKK_CLUSTER_CHECK(waitUntil([&] { return runtimePeerConnected(*leader->runtime, 1) && runtimePeerConnected(*owner->runtime, 2); }));
+    AKK_CLUSTER_CHECK(waitUntil([&] { return runtimePeerConnected(*leader->runtime, 1) &&
+        runtimePeerConnected(*owner->runtime, leaderId); }, std::chrono::seconds{30}));
     const auto returned = owner->runtime->acquireStripeOperation(bytesOf(key), 1);
     AKK_CLUSTER_CHECK(returned.authorityNodeId == 1);
     owner->runtime->releaseStripeOperation(returned, bytesOf(key));

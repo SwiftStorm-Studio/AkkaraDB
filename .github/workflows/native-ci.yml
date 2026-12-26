@@ -8,9 +8,53 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  ci-scope:
+    runs-on: ubuntu-26.04
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - name: Select the event responsible for CI
+        id: scope
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.eventName !== 'push') {
+              core.setOutput('run', 'true');
+              return;
+            }
+            if (context.payload.deleted) {
+              core.setOutput('run', 'false');
+              return;
+            }
+            try {
+              const { owner, repo } = context.repo;
+              const branch = context.ref.replace(/^refs\/heads\//, '');
+              const prs = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 100
+              });
+              let covered = false;
+              for (const pr of prs) {
+                if (pr.head.repo?.full_name?.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) continue;
+                const { data: detail } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+                // Conflicted PRs do not receive pull_request workflow runs.
+                if (detail.head.sha === context.sha && detail.mergeable === true) { covered = true; break; }
+              }
+              core.setOutput('run', covered ? 'false' : 'true');
+            } catch (error) {
+              core.warning(`Could not check open pull requests: ${error.message}`);
+              core.setOutput('run', 'true');
+            }
+
   native:
+    needs: ci-scope
+    if: needs.ci-scope.outputs.run == 'true'
     name: Native (${{ matrix.os }}, ${{ matrix.build_type }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
@@ -19,6 +63,9 @@ jobs:
       matrix:
         os: [windows-2025, ubuntu-26.04, macos-26]
         build_type: [Debug, Release]
+    concurrency:
+      group: native-fast-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.os }}-${{ matrix.build_type }}
+      cancel-in-progress: true
 
     env:
       BUILD_TYPE: ${{ matrix.build_type }}
@@ -39,6 +86,37 @@ jobs:
         shell: bash
         run: python -m pip install "cmake==4.1.3" "ninja==1.13.0"
 
+      - name: Test wait report tooling
+        shell: bash
+        run: python -B -m unittest discover -s tools/ci/tests
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/sccache-disk-cache
+        with:
+          namespace: native-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.build_type }}
+
+      - name: Prepare vcpkg binary cache
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cache = (Join-Path $env:RUNNER_TEMP 'vcpkg-bincache').Replace('\', '/')
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          $files = @((Get-Item "$root/vcpkg.exe")) + @(Get-ChildItem "$root/ports/openssl" -File -Recurse | Sort-Object FullName)
+          $hashes = ($files | Get-FileHash -Algorithm SHA256 | ForEach-Object Hash) -join ''
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($hashes)))
+          "VCPKG_DEFAULT_BINARY_CACHE=$cache" >> $env:GITHUB_ENV
+          "VCPKG_BINARY_SOURCES=clear;files,$cache,readwrite" >> $env:GITHUB_ENV
+          "VCPKG_CACHE_KEY=$hash" >> $env:GITHUB_ENV
+
+      - name: Restore vcpkg binary cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: vcpkg-${{ runner.os }}-static-md-${{ env.VCPKG_CACHE_KEY }}-${{ hashFiles('.github/workflows/native-ci.yml') }}
+
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
@@ -49,19 +127,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $clang = (Get-Command clang-cl.exe -ErrorAction SilentlyContinue).Source
-          if (-not $clang) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $vs = & $vswhere -latest -products '*' -property installationPath
-            $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
-          }
-          if (-not (Test-Path $clang)) { throw 'clang-cl.exe was not found' }
+          & "$env:GITHUB_WORKSPACE/.github/ci/setup-clang-windows.ps1"
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static-md --classic
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $root = $env:VCPKG_INSTALLATION_ROOT.Replace('\', '/')
-          $compiler = $clang.Replace('\', '/')
-          "CI_CC=$compiler" >> $env:GITHUB_ENV
-          "CI_CXX=$compiler" >> $env:GITHUB_ENV
           "CI_VCPKG_TOOLCHAIN=$root/scripts/buildsystems/vcpkg.cmake" >> $env:GITHUB_ENV
 
       - name: Set up Linux toolchain and OpenSSL
@@ -71,8 +140,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y clang-22 g++-16 libssl-dev
-          echo 'CI_CC=clang-22' >> "$GITHUB_ENV"
-          echo 'CI_CXX=clang++-22' >> "$GITHUB_ENV"
+          cc="$(command -v clang-22)"
+          cxx="$(command -v clang++-22)"
+          "$cxx" --version | grep -E 'clang version 22\.'
+          dirname "$(readlink -f "$cxx")" >> "$GITHUB_PATH"
+          echo "CI_CC=$cc" >> "$GITHUB_ENV"
+          echo "CI_CXX=$cxx" >> "$GITHUB_ENV"
           echo 'CXXFLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16' >> "$GITHUB_ENV"
 
       - name: Set up macOS toolchain and OpenSSL
@@ -82,6 +155,8 @@ jobs:
           set -euo pipefail
           brew install llvm@22 openssl@3
           llvm="$(brew --prefix llvm@22)"
+          "$llvm/bin/clang++" --version | grep -E 'clang version 22\.'
+          echo "$llvm/bin" >> "$GITHUB_PATH"
           echo "CI_CC=$llvm/bin/clang" >> "$GITHUB_ENV"
           echo "CI_CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
           echo "CI_OPENSSL_ROOT=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
@@ -93,11 +168,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # System static OpenSSL can pull a non-PIC libz.a into Linux shared builds.
           args=(
             -S . -B build/native-ci -G Ninja
             "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
             "-DCMAKE_C_COMPILER=$CI_CC"
             "-DCMAKE_CXX_COMPILER=$CI_CXX"
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
             -DAKKARADB_BUILD_TESTS=ON
             -DAKKARADB_BUILD_SHARED_LIBS=ON
             -DAKKARADB_BUILD_JNI=ON
@@ -107,10 +185,10 @@ jobs:
             -DAKKARADB_BUILD_API_GRPC=ON
             -DAKKARADB_ENABLE_WINDOWS_PGO=OFF
             -DAKKARADB_FETCH_OPENSSL=OFF
-            -DOPENSSL_USE_STATIC_LIBS=ON
+            -DOPENSSL_USE_STATIC_LIBS=OFF
           )
           if [[ -n "${CI_VCPKG_TOOLCHAIN:-}" ]]; then
-            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md)
+            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DOPENSSL_USE_STATIC_LIBS=ON -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded)
           fi
           if [[ -n "${CI_OPENSSL_ROOT:-}" ]]; then
             args+=("-DOPENSSL_ROOT_DIR=$CI_OPENSSL_ROOT")
@@ -120,15 +198,39 @@ jobs:
       - name: Build native tests and backends
         shell: bash
         run: |
-          cmake --build build/native-ci --parallel 2 --target \
+          cmake --build build/native-ci --parallel 8 --target \
             akkaradb_tests akkaradb_tls_config_smoke_test akkaradb_jni \
             akkaradb_api_http akkaradb_api_tcp akkaradb_api_grpc
 
-      - name: Run all registered native tests
+      - name: Report and stop sccache
+        id: finalize-cache
+        continue-on-error: true
         shell: bash
         run: |
-          ctest --test-dir build/native-ci --no-tests=error --parallel 1 \
-            --timeout 600 --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+          sccache --show-stats
+          sccache --stop-server > /dev/null
+
+      - name: Save compiler cache
+        if: ${{ steps.compiler-cache.outputs.cache-hit != 'true' && steps.compiler-cache.outputs.cache-key != '' && steps.finalize-cache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/akkaradb-sccache
+          key: ${{ steps.compiler-cache.outputs.cache-key }}
+
+      - name: Run standard native tests
+        shell: bash
+        env:
+          AKKARADB_TEST_WAIT_METRICS: "1"
+        run: |
+          ctest --test-dir build/native-ci --no-tests=error --parallel 4 \
+            --timeout 300 -LE ci-long --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+
+      - name: Summarize cluster wait times
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: python -B tools/ci/summarize_wait_metrics.py build/native-ci/test-wait-metrics build/native-ci/ctest-results.xml build/native-ci/wait-summary.md
 
       - name: Upload CTest results and logs
         if: ${{ !cancelled() }}
@@ -139,5 +241,178 @@ jobs:
             build/native-ci/ctest-results.xml
             build/native-ci/Testing/Temporary/LastTest.log
             build/native-ci/Testing/Temporary/LastTestsFailed.log
+            build/native-ci/test-wait-metrics/**
+            build/native-ci/wait-summary.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+
+  native-long-tests:
+    needs: ci-scope
+    if: needs.ci-scope.outputs.run == 'true'
+    name: Native long tests (${{ matrix.os }}, ${{ matrix.build_type }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-26.04, macos-26]
+        build_type: [Debug, Release]
+    concurrency:
+      group: native-long-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.os }}-${{ matrix.build_type }}
+      cancel-in-progress: true
+    env:
+      BUILD_TYPE: ${{ matrix.build_type }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install CMake and Ninja
+        shell: bash
+        run: python -m pip install "cmake==4.1.3" "ninja==1.13.0"
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/sccache-disk-cache
+        with:
+          namespace: native-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.build_type }}
+
+      - name: Prepare vcpkg binary cache
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cache = (Join-Path $env:RUNNER_TEMP 'vcpkg-bincache').Replace('\', '/')
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          $files = @((Get-Item "$root/vcpkg.exe")) + @(Get-ChildItem "$root/ports/openssl" -File -Recurse | Sort-Object FullName)
+          $hashes = ($files | Get-FileHash -Algorithm SHA256 | ForEach-Object Hash) -join ''
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($hashes)))
+          "VCPKG_DEFAULT_BINARY_CACHE=$cache" >> $env:GITHUB_ENV
+          "VCPKG_BINARY_SOURCES=clear;files,$cache,readwrite" >> $env:GITHUB_ENV
+          "VCPKG_CACHE_KEY=$hash" >> $env:GITHUB_ENV
+
+      - name: Restore vcpkg binary cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: vcpkg-${{ runner.os }}-static-md-${{ env.VCPKG_CACHE_KEY }}-${{ hashFiles('.github/workflows/native-ci.yml') }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+
+      - name: Set up Windows toolchain and OpenSSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:GITHUB_WORKSPACE/.github/ci/setup-clang-windows.ps1"
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static-md --classic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = $env:VCPKG_INSTALLATION_ROOT.Replace('\', '/')
+          "CI_VCPKG_TOOLCHAIN=$root/scripts/buildsystems/vcpkg.cmake" >> $env:GITHUB_ENV
+
+      - name: Set up Linux toolchain and OpenSSL
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang-22 g++-16 libssl-dev
+          cc="$(command -v clang-22)"
+          cxx="$(command -v clang++-22)"
+          "$cxx" --version | grep -E 'clang version 22\.'
+          dirname "$(readlink -f "$cxx")" >> "$GITHUB_PATH"
+          echo "CI_CC=$cc" >> "$GITHUB_ENV"
+          echo "CI_CXX=$cxx" >> "$GITHUB_ENV"
+          echo 'CXXFLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/16' >> "$GITHUB_ENV"
+
+      - name: Set up macOS toolchain and OpenSSL
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm@22 openssl@3
+          llvm="$(brew --prefix llvm@22)"
+          "$llvm/bin/clang++" --version | grep -E 'clang version 22\.'
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          echo "CI_CC=$llvm/bin/clang" >> "$GITHUB_ENV"
+          echo "CI_CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
+          echo "CI_OPENSSL_ROOT=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          # Use matching LLVM libc++ headers and libraries for C++23.
+          echo "CXXFLAGS=-nostdinc++ -isystem $llvm/include/c++/v1 -D_LIBCPP_DISABLE_AVAILABILITY" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++ -L$llvm/lib/unwind -Wl,-rpath,$llvm/lib/unwind -lunwind" >> "$GITHUB_ENV"
+
+      - name: Configure
+        shell: bash
+        run: |
+          set -euo pipefail
+          # System static OpenSSL can pull a non-PIC libz.a into Linux shared builds.
+          args=(
+            -S . -B build/native-ci -G Ninja
+            "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
+            "-DCMAKE_C_COMPILER=$CI_CC"
+            "-DCMAKE_CXX_COMPILER=$CI_CXX"
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+            -DAKKARADB_BUILD_TESTS=ON
+            -DAKKARADB_BUILD_SHARED_LIBS=ON
+            -DAKKARADB_BUILD_JNI=OFF
+            -DAKKARADB_BUILD_API_SERVERS=OFF
+            -DAKKARADB_ENABLE_WINDOWS_PGO=OFF
+            -DAKKARADB_FETCH_OPENSSL=OFF
+            -DOPENSSL_USE_STATIC_LIBS=OFF
+          )
+          if [[ -n "${CI_VCPKG_TOOLCHAIN:-}" ]]; then
+            args+=("-DCMAKE_TOOLCHAIN_FILE=$CI_VCPKG_TOOLCHAIN" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DOPENSSL_USE_STATIC_LIBS=ON -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded)
+          fi
+          if [[ -n "${CI_OPENSSL_ROOT:-}" ]]; then
+            args+=("-DOPENSSL_ROOT_DIR=$CI_OPENSSL_ROOT")
+          fi
+          cmake "${args[@]}"
+
+      - name: Build long tests
+        shell: bash
+        run: >-
+          cmake --build build/native-ci --parallel 8 --target
+          akkaradb_cluster_smoke_test akkaradb_cluster_observability_test
+          akkaradb_engine_recovery_smoke_test akkaradb_transaction_smoke_test
+          akkaradb_sst_snapshot_visibility_smoke_test akkaradb_akkengine_latency_benchmark
+      # The standard job publishes the shared cache. Long tests only restore it.
+      - name: Report and stop sccache
+        id: finalize-cache
+        continue-on-error: true
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server > /dev/null
+
+      - name: Run long native tests
+        shell: bash
+        env:
+          AKKARADB_TEST_WAIT_METRICS: "1"
+        run: |
+          set -euo pipefail
+          ctest --test-dir build/native-ci --no-tests=error --parallel 4 \
+            -L ci-long --output-on-failure --output-junit "$PWD/build/native-ci/ctest-results.xml"
+      - name: Summarize cluster wait times
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: python -B tools/ci/summarize_wait_metrics.py build/native-ci/test-wait-metrics build/native-ci/ctest-results.xml build/native-ci/wait-summary.md
+      - name: Upload long test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-long-ctest-${{ matrix.os }}-${{ matrix.build_type }}
+          path: |
+            build/native-ci/ctest-results.xml
+            build/native-ci/Testing/Temporary/LastTest.log
+            build/native-ci/Testing/Temporary/LastTestsFailed.log
+            build/native-ci/test-wait-metrics/**
+            build/native-ci/wait-summary.md
           if-no-files-found: ignore
           retention-days: 7

@@ -407,7 +407,7 @@ void AkkEngine::Transaction::commit() {
     try {
         state.check(); state.validate();
         if (state.writes.empty()) { state.finish(); return; }
-        engine.applyWriteBackpressure();
+        engine.applyWriteBackpressure(true);
         pointVisibility.emplace(engine.pointReadGate.get());
         const auto count = state.writes.size();
         if (engine.memtable->lastSeq() > UINT64_MAX - count) { throw std::overflow_error("AkkEngine: transaction sequence exhausted"); }
