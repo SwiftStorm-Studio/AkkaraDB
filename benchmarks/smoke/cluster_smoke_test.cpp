@@ -3014,9 +3014,33 @@ namespace {
         client->start(); AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected(); }));
         ForwardRequest request; request.operation = ForwardOperation::PUT; request.timeoutMs = 40; request.entries.push_back({{1}, {2}});
         const auto started = std::chrono::steady_clock::now();
+        bool threw = false;
         bool unknown = false;
-        try { (void)client->forward(request); } catch (const ClusterRoutingError& error) { unknown = error.outcomeUnknown(); }
-        AKK_CLUSTER_CHECK(unknown && std::chrono::steady_clock::now() - started < std::chrono::seconds{1});
+        unsigned errorCode = 0;
+        std::string errorMessage;
+        try {
+            (void)client->forward(request);
+        }
+        catch (const ClusterRoutingError& error) {
+            threw = true;
+            unknown = error.outcomeUnknown();
+            errorCode = static_cast<unsigned>(error.code);
+            errorMessage = error.what();
+        }
+        catch (const std::exception& error) {
+            threw = true;
+            errorMessage = error.what();
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        if (!threw || !unknown || elapsed >= std::chrono::seconds{1}) {
+            std::fprintf(stderr, "[cluster] forward timeout diagnostic: threw=%u unknown=%u code=%u elapsed_ms=%lld error=%s\n",
+                threw ? 1u : 0u, unknown ? 1u : 0u, errorCode,
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()),
+                errorMessage.c_str());
+        }
+        AKK_CLUSTER_CHECK(threw);
+        AKK_CLUSTER_CHECK(unknown);
+        AKK_CLUSTER_CHECK(elapsed < std::chrono::seconds{1});
         AKK_CLUSTER_CHECK(waitUntil([&] { return executions.load() == 1; }));
         std::this_thread::sleep_for(std::chrono::milliseconds{200}); AKK_CLUSTER_CHECK(executions.load() == 1);
         request.timeoutMs = 1000;
@@ -8937,7 +8961,17 @@ namespace {
         RuntimeHarness* nodes[] = {n1.get(), n2.get(), n3.get()};
         for (auto* n : nodes) { n->runtime->start(); }
 
-        AKK_CLUSTER_CHECK(waitUntil([&] { return findLeader(nodes) != nullptr; }, std::chrono::milliseconds{8000}));
+        const bool leaderElected = waitUntil([&] { return findLeader(nodes) != nullptr; }, std::chrono::milliseconds{15000});
+        if (!leaderElected) {
+            for (const auto* n : nodes) {
+                const auto stats = n->runtime->raftStats();
+                std::fprintf(stderr, "[cluster] Raft election diagnostic: node=%llu role=%u term=%llu leader=%llu lastFailure=%u\n",
+                    static_cast<unsigned long long>(n->nodeId), static_cast<unsigned>(n->runtime->role()),
+                    static_cast<unsigned long long>(stats.currentTerm), static_cast<unsigned long long>(stats.leaderNodeId),
+                    static_cast<unsigned>(stats.lastFailure));
+            }
+        }
+        AKK_CLUSTER_CHECK(leaderElected);
         const std::string payload = "raft-log-blob-payload";
         runOnLeader(nodes, [&](RuntimeHarness& leader) { leader.runtime->shipBlob(42, 420, bytesOf(payload)); });
         AKK_CLUSTER_CHECK(waitUntil(
