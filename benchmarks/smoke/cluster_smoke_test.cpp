@@ -10027,8 +10027,10 @@ int main(int argc, char** argv) {
             if (argc == 2 && !smokeFirst) { return 0; }
         }
         if (argc == 1 || smokeFirst || (argc == 2 && std::string_view{argv[1]} == "--cluster-hardening")) {
-            runClusterAuthorityContractTests();
-            runClusterQueryResourceTests();
+            if (!smokeFirst) {
+                runClusterAuthorityContractTests();
+                runClusterQueryResourceTests();
+            }
             std::fprintf(stderr, "[cluster] endpoint and pin validation\n");
             testClusterEndpointAndPinValidation();
             testSecureReplicationRequiresPeerPins();
@@ -10104,8 +10106,11 @@ int main(int argc, char** argv) {
         }
         if (argc != 1 && !smokeFirst && !smokeTail) { throw std::invalid_argument("Unknown cluster test argument"); }
         if (!smokeTail) {
-        std::fprintf(stderr, "[cluster] testStripePublicationCrashRecovery\n");
-        testStripePublicationCrashRecovery(executable);
+        // The ci-long stripe-crash-recovery case runs these fault points.
+        if (!smokeFirst) {
+            std::fprintf(stderr, "[cluster] testStripePublicationCrashRecovery\n");
+            testStripePublicationCrashRecovery(executable);
+        }
         if (!smokeFirst) {
             std::fprintf(stderr, "[cluster] testStripeFailureAndConcurrentReads\n");
             testStripeFailureAndConcurrentReads();
@@ -10149,26 +10154,36 @@ int main(int argc, char** argv) {
         testStripeRuntimeStartsActivePlacement();
         std::fprintf(stderr, "[cluster] testPartitionedRuntimeOwnerOnlyReplication\n");
         testPartitionedRuntimeOwnerOnlyReplication();
-        std::fprintf(stderr, "[cluster] testPartitionedEngineOwnerLinearizableRead\n");
-        testForwardFraming();
-        testNativePartitionRouting(false);
-        testNativePartitionRouting(true);
-        testNativeRaftRouting(false);
-        testNativeRaftRouting(true);
-        testNativeMirrorAckForwarding();
-        testForwardTimeoutNeverReplays();
-        testRaftForwardAdmissionBudget();
-        runClusterP1RegressionTests();
+        // The routing and P1 regression cases run these same operations.
+        if (!smokeFirst) {
+            testForwardFraming();
+            testNativePartitionRouting(false);
+            testNativePartitionRouting(true);
+            testNativeRaftRouting(false);
+            testNativeRaftRouting(true);
+            testNativeMirrorAckForwarding();
+            testForwardTimeoutNeverReplays();
+            testRaftForwardAdmissionBudget();
+            runClusterP1RegressionTests();
+        }
         runClusterRecoveryFencingTests();
         runClusterReconnectIntegrityTests();
-        runClusterIntegrityRegressionTests();
+        if (!smokeFirst) {
+            runClusterIntegrityRegressionTests();
+        }
         runClusterConnectionDeadlineTests();
-        runNonRaftLivenessTests();
+        if (!smokeFirst) {
+            runNonRaftLivenessTests();
+        }
+        std::fprintf(stderr, "[cluster] testPartitionedEngineOwnerLinearizableRead\n");
         testPartitionedEngineOwnerLinearizableRead();
         std::fprintf(stderr, "[cluster] testPartitionedDistributedRollback\n");
         testPartitionedDistributedRollback();
-        std::fprintf(stderr, "[cluster] testStripeEngineOwnerOnlyWritesAndCoordinatorReads\n");
-        testStripeEngineOwnerOnlyWritesAndCoordinatorReads();
+        // The ci-long routing case also covers the STRIPE owner path.
+        if (!smokeFirst) {
+            std::fprintf(stderr, "[cluster] testStripeEngineOwnerOnlyWritesAndCoordinatorReads\n");
+            testStripeEngineOwnerOnlyWritesAndCoordinatorReads();
+        }
         std::fprintf(stderr, "[cluster] testStripeDistributedRollback\n");
         testStripeDistributedRollback();
         std::fprintf(stderr, "[cluster] testGlobalStreamDistributedRollback\n");
@@ -10203,12 +10218,15 @@ int main(int argc, char** argv) {
         testErsCodecRecovery();
         std::fprintf(stderr, "[cluster] testRaftElectionAndLoopbackReplication\n");
         testRaftElectionAndLoopbackReplication();
-        std::fprintf(stderr, "[cluster] Raft pre-vote\n");
-        testRaftPreVoteWireContract();
-        testRaftPreVoteRejectsStaleLog();
-        testRaftPreVoteDiscardsProbeAfterHeartbeat();
-        testRaftPreVoteIsolationAndRecovery();
-        testRaftPreVoteIsolationAndRecovery(true);
+        // The ci-long pre-vote case covers this block and explicit leadership transfer.
+        if (!smokeTail) {
+            std::fprintf(stderr, "[cluster] Raft pre-vote\n");
+            testRaftPreVoteWireContract();
+            testRaftPreVoteRejectsStaleLog();
+            testRaftPreVoteDiscardsProbeAfterHeartbeat();
+            testRaftPreVoteIsolationAndRecovery();
+            testRaftPreVoteIsolationAndRecovery(true);
+        }
         std::fprintf(stderr, "[cluster] testRaftRejectsForeignClusterIdentity\n");
         testRaftRejectsForeignClusterIdentity();
         std::fprintf(stderr, "[cluster] testRaftRejectsBlobPolicyMismatch\n");
@@ -10222,22 +10240,30 @@ int main(int argc, char** argv) {
         testRaftRejectsForeignHardState();
         std::fprintf(stderr, "[cluster] testRaftDoesNotReplayAppliedEntryAfterRestart\n");
         testRaftDoesNotReplayAppliedEntryAfterRestart();
-        std::fprintf(stderr, "[cluster] testRaftSnapshotCompactionThresholds\n");
-        testRaftSnapshotCompactionThresholds();
-        std::fprintf(stderr, "[cluster] testRaftSnapshotInstallForCompactedFollower\n");
-        testRaftSnapshotInstallForCompactedFollower();
-        runRaftSnapshotBoundaryTests();
-        std::fprintf(stderr, "[cluster] testRaftLeaderTransfer\n");
-        testRaftLeaderTransfer();
+        // The snapshot-boundary case covers this entire block.
+        if (!smokeTail) {
+            std::fprintf(stderr, "[cluster] testRaftSnapshotCompactionThresholds\n");
+            testRaftSnapshotCompactionThresholds();
+            std::fprintf(stderr, "[cluster] testRaftSnapshotInstallForCompactedFollower\n");
+            testRaftSnapshotInstallForCompactedFollower();
+            runRaftSnapshotBoundaryTests();
+        }
+        if (!smokeTail) {
+            std::fprintf(stderr, "[cluster] testRaftLeaderTransfer\n");
+            testRaftLeaderTransfer();
+        }
         std::fprintf(stderr, "[cluster] testRaftOnlineMembershipChange\n");
         testRaftOnlineMembershipChange();
-        std::fprintf(stderr, "[cluster] Raft learner lifecycle and quorum\n");
-        testRaftLearnerValidationAndStaticMembership();
-        testRaftLearnerEngineApi();
-        testRaftLearnerLifecycle();
-        testRaftLearnerLifecycle(true);
-        testRaftLearnersNeverSupplyQuorum();
-        testRaftLearnerPromotionCrashRecovery(executable);
+        // The learner case includes both transports and the crash child.
+        if (!smokeTail) {
+            std::fprintf(stderr, "[cluster] Raft learner lifecycle and quorum\n");
+            testRaftLearnerValidationAndStaticMembership();
+            testRaftLearnerEngineApi();
+            testRaftLearnerLifecycle();
+            testRaftLearnerLifecycle(true);
+            testRaftLearnersNeverSupplyQuorum();
+            testRaftLearnerPromotionCrashRecovery(executable);
+        }
         std::fprintf(stderr, "[cluster] testPrimaryAckPathStillUsesLegacyRuntime\n");
         testPrimaryAckPathStillUsesLegacyRuntime();
         std::fprintf(stderr, "[cluster] testReplicationServerStreamsSnapshotCatchupThroughBoundedQueue\n");
@@ -10276,21 +10302,24 @@ int main(int argc, char** argv) {
         testNonRaftPrimaryBacksUpCorruptGroupState();
         std::fprintf(stderr, "[cluster] testNonRaftPrimaryReusesGroupStateAfterRestart\n");
         testNonRaftPrimaryReusesGroupStateAfterRestart();
-        std::fprintf(stderr, "[cluster] testNonRaftMirrorOfflinePromotion\n");
-        testNonRaftMirrorOfflinePromotion();
-        testMirrorFencingValidation();
-        testMirrorQuorumFencing();
-        testMirrorQuorumFencing(true);
-        testMirrorQuorumPromotion(false);
-        testMirrorQuorumPromotion(true);
-        testMirrorQuorumCompletionRecovery();
-        testMirrorQuorumCompletionRecovery(false);
-        testMirrorFencingEngineApi();
-        testMirrorRecoveryValidation();
-        testMirrorManualRecovery(ConsistencyMode::ASYNC);
-        testMirrorManualRecovery(ConsistencyMode::PRIMARY_ACK);
-        testMirrorAutomaticRecovery();
-        testMirrorRecoveryEngineApi();
+        // The mirror fencing and recovery cases cover this block.
+        if (!smokeTail) {
+            std::fprintf(stderr, "[cluster] testNonRaftMirrorOfflinePromotion\n");
+            testNonRaftMirrorOfflinePromotion();
+            testMirrorFencingValidation();
+            testMirrorQuorumFencing();
+            testMirrorQuorumFencing(true);
+            testMirrorQuorumPromotion(false);
+            testMirrorQuorumPromotion(true);
+            testMirrorQuorumCompletionRecovery();
+            testMirrorQuorumCompletionRecovery(false);
+            testMirrorFencingEngineApi();
+            testMirrorRecoveryValidation();
+            testMirrorManualRecovery(ConsistencyMode::ASYNC);
+            testMirrorManualRecovery(ConsistencyMode::PRIMARY_ACK);
+            testMirrorAutomaticRecovery();
+            testMirrorRecoveryEngineApi();
+        }
         std::fprintf(stderr, "[cluster] testClusterRuntimeRejectsUnknownReplicaFromAckQuorum\n");
         testClusterRuntimeRejectsUnknownReplicaFromAckQuorum();
         std::fprintf(stderr, "[cluster] testClusterRuntimeRejectsDuplicateReplicaFromAckQuorum\n");
@@ -10307,9 +10336,12 @@ int main(int argc, char** argv) {
         testRaftLogBlobPolicyReplicatesPayload();
         std::fprintf(stderr, "[cluster] testRaftLogBlobPolicyExternalizesEngineValue\n");
         testRaftLogBlobPolicyExternalizesEngineValue();
-        std::fprintf(stderr, "[cluster] testRaftEngineLeaderAppliesMutationOnce\n");
-        testRaftEngineLeaderAppliesMutationOnce();
-        runNativeClusterQueryTests();
+        // The queries-core case and eight transport/topology cases exercise these assertions.
+        if (!smokeTail) {
+            std::fprintf(stderr, "[cluster] testRaftEngineLeaderAppliesMutationOnce\n");
+            testRaftEngineLeaderAppliesMutationOnce();
+            runNativeClusterQueryTests();
+        }
         std::fprintf(stderr, "[cluster] testRaftEngineLeadershipTransferApi\n");
         testRaftEngineLeadershipTransferApi();
         std::fprintf(stderr, "[cluster] testRaftEngineLargeBlobSnapshotCatchUp\n");

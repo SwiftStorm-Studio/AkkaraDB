@@ -718,7 +718,7 @@ if (AKKARADB_BUILD_TESTS)
     set_tests_properties(akkaradb_cluster_smoke_test PROPERTIES TIMEOUT 3600)
     set_tests_properties(akkaradb_akkengine_latency_benchmark_smoke PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
     # Durable cluster fixtures start several engines and many I/O threads.
-    # Account for their cost in CTest's eight-slot scheduler.
+    # Account for their cost in CTest's scheduler.
     set_tests_properties(akkaradb_raft_storage_contract_test akkaradb_raft_snapshot_boundary_test
             akkaradb_stripe_read_consistency_test akkaradb_cluster_transaction_visibility_test
             akkaradb_cluster_transaction_capacity_test akkaradb_cluster_transaction_reservations_test
@@ -765,7 +765,11 @@ if (AKKARADB_BUILD_TESTS)
     set_property(TEST akkaradb_cluster_transaction_storage_test akkaradb_cluster_transaction_storage_partitioned_test
             akkaradb_cluster_transaction_storage_blobs_test akkaradb_cluster_transaction_storage_seal_test PROPERTY PROCESSORS 6)
     foreach (point IN LISTS recovery_points)
-        set_property(TEST akkaradb_cluster_transaction_recovery_${point}_test PROPERTY PROCESSORS 6)
+        # Each crash/reopen case owns separate paths and ports. In the
+        # pre-decision cases most wall time is the durable transaction lease
+        # expiring with no further writes, so allow two recovery cases to
+        # overlap within the four-slot CI budget without changing the lease.
+        set_property(TEST akkaradb_cluster_transaction_recovery_${point}_test PROPERTY PROCESSORS 2)
     endforeach ()
     set_property(TEST akkaradb_cluster_node_resources_partition_plain_test akkaradb_cluster_node_resources_partition_secure_test PROPERTY PROCESSORS 6)
     set_property(TEST akkaradb_cluster_global_query_delivery_streaming_test akkaradb_cluster_global_query_delivery_partitioned_test
@@ -782,6 +786,15 @@ if (AKKARADB_BUILD_TESTS)
     set_property(TEST akkaradb_mirror_fencing_test akkaradb_raft_contract_test akkaradb_cluster_recovery_fencing_test
             akkaradb_raft_sequence_gap_test akkaradb_raft_state_recovery_test akkaradb_cluster_query_resource_test
             PROPERTY PROCESSORS 6)
+    # These scenarios spend most of their time waiting for independent
+    # replicas or use three-node read fixtures. Keep the full four-slot
+    # budget for timing assertions, high-concurrency cases and heavy writers.
+    set_property(TEST akkaradb_stripe_state_recovery_test akkaradb_raft_log_retention_test
+            akkaradb_cluster_queries_mirror_plain_test akkaradb_cluster_queries_mirror_secure_test
+            akkaradb_cluster_queries_partitioned_plain_test akkaradb_cluster_queries_partitioned_secure_test
+            akkaradb_cluster_queries_stripe_plain_test akkaradb_cluster_queries_raft_plain_test
+            akkaradb_cluster_global_query_mirror_test akkaradb_cluster_global_query_stripe_test
+            PROPERTY PROCESSORS 2)
     # These also took a minute or more in the Windows Debug run.
     set_tests_properties(akkaradb_cluster_local_request_test akkaradb_sst_snapshot_visibility_smoke_test
             PROPERTIES TIMEOUT 600)
