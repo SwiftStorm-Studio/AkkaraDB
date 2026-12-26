@@ -121,7 +121,8 @@ void testStripePlacementOptions(bool secure) {
         if (state.leaderNodeId != leader) { throw std::runtime_error("placement authority changed during observation"); }
         return state;
     };
-    const auto waitForPlacement = [&](uint64_t active, uint64_t pending, uint64_t lastIssued) {
+    const auto waitForPlacement = [&](uint64_t active, uint64_t pending, uint64_t lastIssued,
+        std::chrono::milliseconds budget = 15s, std::source_location site = std::source_location::current()) {
         ClusterPlacementState observed;
         std::string error;
         bool superseded = false;
@@ -134,7 +135,7 @@ void testStripePlacementOptions(bool secure) {
                     observed.lastIssuedGeneration == lastIssued);
             }
             catch (const std::exception& failure) { error = failure.what(); return false; }
-        }, 15s);
+        }, budget, site);
         if (!reached || superseded) {
             std::fprintf(stderr, "[placement options] expected active=%llu pending=%llu issued=%llu; got %llu/%llu/%llu: %s\n",
                 static_cast<unsigned long long>(active), static_cast<unsigned long long>(pending),
@@ -183,7 +184,7 @@ void testStripePlacementOptions(bool secure) {
             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
     }
     AKK_CLUSTER_CHECK(sawCopy && interrupted && elapsed < 5s);
-    (void)waitForPlacement(1, 0, 2);
+    (void)waitForPlacement(1, 0, 2, 10s);
     AKK_CLUSTER_CHECK(textOf(*engines[0]->get(key)) == "during-copy");
     AKK_CLUSTER_CHECK(!engines[0]->cancelClusterReconfiguration());
     for (auto& engine : engines) { engine->close(); engine.reset(); }
