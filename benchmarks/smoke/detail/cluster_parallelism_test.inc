@@ -154,10 +154,14 @@ void testStripeMetadataParallelism(bool secure) {
 void testStripeEngineIndependentKeys(bool secure) {
     using Engine = akkaradb::engine::AkkEngine;
     const auto dir = makeTempDir(secure ? "stripe-engine-parallel-secure" : "stripe-engine-parallel-plain");
-    const ClusterConfig config{{node(1, 25641, 25651), node(2, 25642, 25652), node(3, 25643, 25653), node(4, 25644, 25654)},
+    // The synthetic peer holds shards and votes but cannot replace a real
+    // engine as the metadata coordinator while its shard callback is blocked.
+    const ClusterConfig config{{node(1, 25641, 25651), node(2, 25642, 25652, DATA_BEARING),
+        node(3, 25643, 25653), node(4, 25644, 25654)},
         ReplicationMode::STRIPE, AckPolicy{.stage = AckStage::DURABLE}, ConsistencyOptions{.ackTimeoutMs = 3000}, {},
         StripeOptions{.dataShards = 2, .parityShards = 1}, 0, testClusterId(9562)};
     ClusterRuntimeOptions runtime; runtime.clusterGroupId = 9562; runtime.transportMode = secure ? TransportMode::SECURE : TransportMode::PLAIN;
+    runtime.stripeAutoRebuild = false;
     if (secure) {
         for (uint64_t id = 1; id <= 4; ++id) {
             const auto identity = akkaradb::crypto::IdentityStore{dir / ("identity-" + std::to_string(id))}.loadOrCreate();
@@ -195,18 +199,36 @@ void testStripeEngineIndependentKeys(bool secure) {
         };
         const auto apply = callbacks.apply;
         callbacks.apply = [&, apply](auto seq, auto op, auto key, auto value, auto flags, auto source, auto timestamp) {
-            if (enabled.load()) { gate.pause(); }
+            constexpr std::array<uint8_t, 6> shardPrefix{0, 'A', 'K', 'S', 'S', '1'};
+            constexpr size_t shardKeyHeaderBytes = 20;
+            if (enabled.load() && op == ReplOpType::PUT && key.size() >= shardKeyHeaderBytes &&
+                std::ranges::starts_with(key, shardPrefix) &&
+                std::ranges::equal(key.subspan(shardKeyHeaderBytes), bytesOf(slowKey))) { gate.pause(); }
             apply(seq, op, key, value, flags, source, timestamp);
         };
     });
     slowPeer->runtime->start(); auto three = Engine::open(optionsFor(3)), four = Engine::open(optionsFor(4));
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { one->put(bytesOf(fastKey), bytesOf("before")); return true; } catch (...) { return false; } }, std::chrono::seconds{20}));
+    const std::array peers{one.get(), three.get(), four.get()};
+    waitForStripeReady(peers, std::chrono::seconds{20});
+    AKK_CLUSTER_CHECK(waitUntil([&] { return runtimePeerConnected(*slowPeer->runtime, 1); }, std::chrono::seconds{20}));
+    const auto warmStarted = std::chrono::steady_clock::now();
+    one->put(bytesOf(fastKey), bytesOf("before"));
+    const auto warmElapsed = std::chrono::steady_clock::now() - warmStarted;
+    AKK_CLUSTER_CHECK(textOf(*one->get(bytesOf(fastKey))) == "before");
     enabled.store(true);
     auto slow = std::async(std::launch::async, [&] { one->put(bytesOf(slowKey), bytesOf("slow-value")); });
     ReleaseParallelismGate release{gate};
     AKK_CLUSTER_CHECK(gate.await());
+    const auto fastStarted = std::chrono::steady_clock::now();
     auto fast = std::async(std::launch::async, [&] { one->put(bytesOf(fastKey), bytesOf("after")); });
-    AKK_CLUSTER_CHECK(fast.wait_for(std::chrono::milliseconds{1500}) == std::future_status::ready); fast.get();
+    const auto fastReady = fast.wait_for(std::chrono::milliseconds{1500}) == std::future_status::ready;
+    if (!fastReady) {
+        std::fprintf(stderr, "[parallelism] secure=%d warm-up=%lldms independent write pending after %lldms\n", secure,
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(warmElapsed).count()),
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fastStarted).count()));
+    }
+    AKK_CLUSTER_CHECK(fastReady);
+    fast.get();
     AKK_CLUSTER_CHECK(textOf(*one->get(bytesOf(fastKey))) == "after");
     AKK_CLUSTER_CHECK(slow.wait_for(std::chrono::milliseconds{0}) == std::future_status::timeout);
     gate.release(); slow.get();

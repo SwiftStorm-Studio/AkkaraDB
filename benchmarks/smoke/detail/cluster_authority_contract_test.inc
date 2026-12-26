@@ -40,6 +40,18 @@ void testNonRaftReplicationContract(bool secure) {
         if (secure) { clientOptions.secure.identitySeedPath = dir / "identity-2"; }
         clientOptions.replicationClusterId = identity;
         clientOptions.replicationConfigFingerprint = config.replicationFingerprint();
+        std::unique_ptr<ReplicationServer> peerListener;
+        if (mode != ReplicationMode::MIRROR) {
+            // The runtime exposes bidirectional readiness for these modes.
+            // Supply the reverse endpoint so readiness requires the real
+            // write target to be LIVE as well as the client receiving Hello.
+            peerListener = ReplicationServer::create(members[1].replPort, 2, [] { return uint64_t{0}; }, {}, {}, 1,
+                {1}, clientOptions);
+            peerListener->start();
+        }
+        const auto waitForAdmission = [&](const ReplicationClient& client) {
+            AKK_CLUSTER_CHECK(waitUntil([&] { return client.connected() && runtimePeerConnected(*source->runtime, 2); }));
+        };
         const auto makeClient = [&](const ClusterRuntimeOptions& contract, std::atomic<uint64_t>& applied) {
             auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25311), 2, [] { return uint64_t{0}; }, {}, contract,
                 mode == ReplicationMode::STRIPE);
@@ -52,7 +64,7 @@ void testNonRaftReplicationContract(bool secure) {
         // testing rejection, so an unavailable listener cannot pass the test.
         std::atomic<uint64_t> matchingApplied{0};
         auto matching = makeClient(clientOptions, matchingApplied);
-        AKK_CLUSTER_CHECK(waitUntil([&] { return matching->connected(); }));
+        waitForAdmission(*matching);
         const auto key = keyOwnedBy(config, 1, "contract-value");
         source->runtime->shipEntryTo(2, 1, ReplOpType::PUT, bytesOf(key), bytesOf("admitted"), 0, 1, false);
         AKK_CLUSTER_CHECK(waitUntil([&] { return matchingApplied.load() != 0; }));
@@ -110,8 +122,9 @@ void testNonRaftReplicationContract(bool secure) {
         }
         // Admission recovers immediately when the contract is corrected.
         matching = makeClient(clientOptions, matchingApplied);
-        AKK_CLUSTER_CHECK(waitUntil([&] { return matching->connected(); }));
+        waitForAdmission(*matching);
         matching->close(); source->runtime->close();
+        if (peerListener) { peerListener->close(); }
     }
 }
 
