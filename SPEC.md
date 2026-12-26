@@ -2785,8 +2785,10 @@ unchanged, and no data migration or compatibility shim is required.
 
 An unfinished intent blocks a different plan. Repeating the same configuration
 is idempotent. `runtime.reconfiguration.resumePendingChanges` defaults to true:
-a surviving authority leader retries after interruption, restart or leadership
-change. Set it to false to require an explicit `reconfigureCluster` retry.
+a surviving authority leader retries the committed generation after interruption,
+restart or leadership change. The recovery pass rechecks the observed pending
+generation after acquiring local serialization.
+Set `resumePendingChanges` to false to require an explicit `reconfigureCluster` retry.
 `stripeInterruptionPolicy = RETAIN` (default) retains interrupted intents and
 source data. `CANCEL` asks the authority recovery worker to cancel an interrupted
 STRIPE plan before authority membership activation starts, even when

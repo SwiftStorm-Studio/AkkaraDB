@@ -98,11 +98,11 @@ cluster::ForwardResponse receivePartitionAdmin(const cluster::ForwardRequest& re
     cluster::ForwardResponse response;
     response.success = true;
     if (action == PartitionAdmin::CANCEL) {
-        response.value = {static_cast<uint8_t>(cancelPlacement(generation))};
+        response.value = {static_cast<uint8_t>(cancelPlacement(generation, false))};
         return response;
     }
     if (action == PartitionAdmin::RECONFIGURE) {
-        reconfigurePlacement(cluster::ClusterConfig::decode(std::span{bytes}.subspan(11)));
+        reconfigurePlacement(cluster::ClusterConfig::decode(std::span{bytes}.subspan(11)), 0, false);
         return response;
     }
     if (clusterReplicationMode == cluster::ReplicationMode::STRIPE) {
@@ -191,7 +191,7 @@ cluster::ForwardResponse receivePartitionAdmin(const cluster::ForwardRequest& re
     throw std::invalid_argument("Cluster placement: unsupported partition action");
 }
 
-bool cancelPlacement(uint64_t expected = 0) {
+bool cancelPlacement(uint64_t expected = 0, bool allowForward = true) {
     if (!clusterRuntime || clusterReplicationMode != cluster::ReplicationMode::STRIPE) {
         throw std::logic_error("AkkEngine: cancellation requires STRIPE placement");
     }
@@ -201,7 +201,7 @@ bool cancelPlacement(uint64_t expected = 0) {
     if (state.pendingGeneration == 0) { return false; }
     if (expected != 0 && state.pendingGeneration != expected) { throw std::runtime_error("Cluster placement: stale cancellation"); }
     if (state.leaderNodeId != nodeId) {
-        if (opts.cluster.runtime.routingMode != cluster::ClusterRoutingMode::FORWARD) {
+        if (!allowForward || opts.cluster.runtime.routingMode != cluster::ClusterRoutingMode::FORWARD) {
             cluster::ClusterRouteTarget destination; destination.nodeId = state.leaderNodeId;
             throw cluster::ClusterRoutingError(cluster::ClusterRoutingCode::NOT_OWNER, destination);
         }
@@ -212,15 +212,15 @@ bool cancelPlacement(uint64_t expected = 0) {
     return true;
 }
 
-void reconfigurePlacement(cluster::ClusterConfig target, bool recovery = false) {
+void reconfigurePlacement(cluster::ClusterConfig target, uint64_t recoveryGeneration = 0, bool allowForward = true) {
     std::unique_lock<std::timed_mutex> transactionsAdmission;
     cluster::detail::ReconfigurationDeadline budget{opts.cluster.runtime.reconfiguration.timeoutMs, [this] { return placementClosing(); }};
     std::unique_lock serialization{clusterReconfigurationMu, std::defer_lock};
-    if (recovery) { if (!serialization.try_lock()) { return; } }
+    if (recoveryGeneration != 0) { if (!serialization.try_lock()) { return; } }
     else { serialization = cluster::detail::ReconfigurationDeadline::lock(clusterReconfigurationMu); }
-    if (recovery) {
+    if (recoveryGeneration != 0) {
         const auto pending = clusterRuntime->placementState(true);
-        if (pending.pendingGeneration == 0 || pending.leaderNodeId != nodeId) { return; }
+        if (pending.pendingGeneration != recoveryGeneration || pending.leaderNodeId != nodeId) { return; }
         if (pending.cancelOnInterruption && !pending.activationStarted) {
             clusterRuntime->cancelPlacementChange(pending.pendingGeneration);
             return;
@@ -230,7 +230,10 @@ void reconfigurePlacement(cluster::ClusterConfig target, bool recovery = false) 
         [this] { return placementClosing() || (opts.cluster.runtime.reconfiguration.cancelled && opts.cluster.runtime.reconfiguration.cancelled()); }};
     if (!clusterRuntime) { throw std::logic_error("AkkEngine: cluster mode is disabled"); }
     target.validate();
-    if (clusterReplicationMode == cluster::ReplicationMode::STRIPE) { reconfigureStripePlacement(std::move(target)); return; }
+    if (clusterReplicationMode == cluster::ReplicationMode::STRIPE) {
+        reconfigureStripePlacement(std::move(target), recoveryGeneration, allowForward);
+        return;
+    }
     if (!usesPartitionRaft()) {
         if (clusterReplicationMode != cluster::ReplicationMode::MIRROR ||
             !clusterConfig.usesDataConsensus() ||
@@ -244,7 +247,7 @@ void reconfigurePlacement(cluster::ClusterConfig target, bool recovery = false) 
     }
     auto state = clusterRuntime->placementState(true);
     if (state.leaderNodeId != nodeId) {
-        if (opts.cluster.runtime.routingMode != cluster::ClusterRoutingMode::FORWARD) {
+        if (!allowForward || opts.cluster.runtime.routingMode != cluster::ClusterRoutingMode::FORWARD) {
             cluster::ClusterRouteTarget destination; destination.nodeId = state.leaderNodeId;
             throw cluster::ClusterRoutingError(cluster::ClusterRoutingCode::NOT_OWNER, destination);
         }
@@ -262,6 +265,7 @@ void reconfigurePlacement(cluster::ClusterConfig target, bool recovery = false) 
     for (uint16_t partition = 0; partition < target.partition().partitionCount; ++partition) {
         (void)partitionConfig(target, partition);
     }
+    if (recoveryGeneration != 0 && state.pendingGeneration != recoveryGeneration) { return; }
     const auto generation = clusterRuntime->beginPlacementChange(target);
     state = clusterRuntime->placementState(true);
     if (state.pendingGeneration == 0) { return; }
@@ -302,7 +306,7 @@ void startPlacementRecovery() {
                     acceptPlacement(cluster::ClusterConfig::decode(state.activeConfig), state.generation);
                 }
                 if ((opts.cluster.runtime.reconfiguration.resumePendingChanges || (state.cancelOnInterruption && !state.activationStarted)) && state.leaderNodeId == nodeId && state.pendingGeneration != 0) {
-                    reconfigurePlacement(cluster::ClusterConfig::decode(state.pendingConfig), true);
+                    reconfigurePlacement(cluster::ClusterConfig::decode(state.pendingConfig), state.pendingGeneration, false);
                 }
             }
             catch (const std::exception& error) {

@@ -33,11 +33,34 @@ void testReconfigurationDeadlineBudget() {
     AKK_CLUSTER_CHECK(Budget::current().deadline == Budget::Clock::time_point::max());
 }
 
+// Observe the real runtime's durable placement counters without widening the public status API.
+struct StripePlacementFixture {
+    static inline std::array<ClusterRuntime*, 4> authorities{};
+
+    StripePlacementFixture() {
+        AKK_CLUSTER_CHECK(registerClusterRuntimeFactory([](auto dir, auto config, uint64_t id, auto callbacks,
+            auto options) -> std::unique_ptr<IClusterRuntime> {
+            auto runtime = ClusterRuntime::create(std::move(dir), std::move(config), id, std::move(callbacks), std::move(options));
+            authorities.at(id - 1) = runtime.get();
+            return runtime;
+        }));
+    }
+
+    ~StripePlacementFixture() {
+        (void)registerClusterRuntimeFactory([](auto dir, auto config, uint64_t id, auto callbacks,
+            auto options) -> std::unique_ptr<IClusterRuntime> {
+            return ClusterRuntime::create(std::move(dir), std::move(config), id, std::move(callbacks), std::move(options));
+        });
+        authorities.fill(nullptr);
+    }
+};
+
 void testStripePlacementOptions(bool secure) {
     using akkaradb::engine::AkkEngine;
     using akkaradb::engine::AkkEngineOptions;
     using namespace std::chrono_literals;
     std::fprintf(stderr, "[placement options] %s live copy / cancellation / deadline\n", secure ? "SECURE" : "PLAIN");
+    StripePlacementFixture fixture;
     const auto dir = makeTempDir("stripe-placement-options");
     std::vector<NodeInfo> members;
     for (uint64_t id = 1; id <= 4; ++id) { members.push_back(node(id, 28600 + id, 28610 + id)); }
@@ -86,25 +109,44 @@ void testStripePlacementOptions(bool secure) {
     const auto keyText = keyOwnedBy(configFor(initial), 3, "live-copy-");
     const auto key = bytesOf(keyText);
     const std::vector<uint8_t> original(2048, 73);
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(key, original); return true; } catch (...) { return false; } }, 15s));
     waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
+    engines[2]->put(key, original);
     const auto checkpoint = engines[0]->createClusterCheckpoint();
     engines[3] = AkkEngine::open(options[3]);
     waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { const auto id = engines[0]->clusterReconfigurationStatus().authorityNodeId; return id >= 1 && id <= 3; }
-        catch (...) { return false; }
-    }, 15s));
-    uint64_t authority = 0;
-    auto authorityStableSince = std::chrono::steady_clock::now();
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try {
-            const auto current = engines[0]->clusterReconfigurationStatus().authorityNodeId;
-            if (current == 0) { authority = 0; return false; }
-            if (current != authority) { authority = current; authorityStableSince = std::chrono::steady_clock::now(); return false; }
-            return std::chrono::steady_clock::now() - authorityStableSince >= 200ms;
-        } catch (...) { authority = 0; return false; }
-    }, 15s));
+    const auto stateAtAuthority = [&] {
+        const auto leader = engines[0]->stats().cluster.stripeMetadataLeaderNodeId;
+        if (leader == 0 || leader > engines.size()) { throw std::runtime_error("placement authority is unavailable"); }
+        auto state = StripePlacementFixture::authorities[leader - 1]->placementState(true);
+        if (state.leaderNodeId != leader) { throw std::runtime_error("placement authority changed during observation"); }
+        return state;
+    };
+    const auto waitForPlacement = [&](uint64_t active, uint64_t pending, uint64_t lastIssued) {
+        ClusterPlacementState observed;
+        std::string error;
+        bool superseded = false;
+        const bool reached = waitUntil([&] {
+            try {
+                observed = stateAtAuthority();
+                error.clear();
+                superseded = observed.generation > active || observed.lastIssuedGeneration > lastIssued;
+                return superseded || (observed.generation == active && observed.pendingGeneration == pending &&
+                    observed.lastIssuedGeneration == lastIssued);
+            }
+            catch (const std::exception& failure) { error = failure.what(); return false; }
+        }, 15s);
+        if (!reached || superseded) {
+            std::fprintf(stderr, "[placement options] expected active=%llu pending=%llu issued=%llu; got %llu/%llu/%llu: %s\n",
+                static_cast<unsigned long long>(active), static_cast<unsigned long long>(pending),
+                static_cast<unsigned long long>(lastIssued), static_cast<unsigned long long>(observed.generation),
+                static_cast<unsigned long long>(observed.pendingGeneration), static_cast<unsigned long long>(observed.lastIssuedGeneration),
+                error.c_str());
+        }
+        AKK_CLUSTER_CHECK(reached && !superseded);
+        return observed.leaderNodeId;
+    };
+    const auto authority = waitForPlacement(1, 0, 1);
+    AKK_CLUSTER_CHECK(authority >= 1 && authority <= 3);
     // Exercise forwarding with a shorter caller budget than shard ACK timeout.
     const auto caller = authority == 1 ? 1u : 0u;
     const auto started = std::chrono::steady_clock::now();
@@ -115,29 +157,18 @@ void testStripePlacementOptions(bool secure) {
             migrationFinishedTicks.store(PlacementClock::now().time_since_epoch().count(), std::memory_order_release);
             return interrupted;
         };
-        const auto authorityDeadline = started + 3s;
-        for (;;) {
-            try { engines[caller]->reconfigureCluster(configFor(members)); return finishMigration(false); }
-            catch (const std::exception& error) {
-                if (std::string_view{error.what()} == "Cluster placement: authority unavailable" &&
-                    std::chrono::steady_clock::now() < authorityDeadline) {
-                    std::this_thread::sleep_for(25ms);
-                    continue;
-                }
-                if (std::string_view{error.what()} == "Cluster placement: authority unavailable") {
-                    std::fprintf(stderr, "[placement options] authority did not stabilize before migration\n");
-                    return finishMigration(false);
-                }
-                std::fprintf(stderr, "[placement options] interrupted: %s\n", error.what());
-                return finishMigration(true);
-            }
+        try { engines[caller]->reconfigureCluster(configFor(members)); return finishMigration(false); }
+        catch (const ClusterRoutingError& error) {
+            if (!error.outcomeUnknown()) { throw; }
+            return finishMigration(true);
         }
     });
     auto copyStarted = std::chrono::steady_clock::time_point{};
     const bool sawCopy = waitUntil([&] {
         try {
-            const auto status = engines[0]->clusterReconfigurationStatus();
-            if (status.pendingGeneration == 0 || status.stripeWritesBlocked) { return false; }
+            const auto state = stateAtAuthority();
+            if (state.generation != 1 || state.pendingGeneration != 2 || state.lastIssuedGeneration != 2 ||
+                state.stripeWritesBlocked) { return false; }
             copyStarted = std::chrono::steady_clock::now();
             return true;
         } catch (...) { return false; }
@@ -152,10 +183,7 @@ void testStripePlacementOptions(bool secure) {
             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
     }
     AKK_CLUSTER_CHECK(sawCopy && interrupted && elapsed < 5s);
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration == 0 && status.activeGeneration == 1; }
-        catch (...) { return false; }
-    }, 10s));
+    (void)waitForPlacement(1, 0, 2);
     AKK_CLUSTER_CHECK(textOf(*engines[0]->get(key)) == "during-copy");
     AKK_CLUSTER_CHECK(!engines[0]->cancelClusterReconfiguration());
     for (auto& engine : engines) { engine->close(); engine.reset(); }
@@ -167,36 +195,12 @@ void testStripePlacementOptions(bool secure) {
         engines[i] = AkkEngine::open(options[i]);
     }
     waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
-    const auto waitForAuthorityPlacement = [&](uint64_t generation) {
-        akkaradb::engine::ClusterReconfigurationStatus observed;
-        std::string error;
-        const bool reached = waitUntil([&] {
-            try {
-                const auto leader = engines[0]->stats().cluster.stripeMetadataLeaderNodeId;
-                if (leader == 0 || leader > engines.size()) { return false; }
-                observed = engines[leader - 1]->clusterReconfigurationStatus();
-                error.clear();
-                return observed.authorityNodeId == leader && observed.activeGeneration == generation &&
-                    observed.pendingGeneration == 0;
-            }
-            catch (const std::exception& failure) { error = failure.what(); return false; }
-        }, 15s);
-        if (!reached) {
-            std::fprintf(stderr, "[placement options] expected generation %llu, observed active=%llu pending=%llu authority=%llu: %s\n",
-                static_cast<unsigned long long>(generation), static_cast<unsigned long long>(observed.activeGeneration),
-                static_cast<unsigned long long>(observed.pendingGeneration), static_cast<unsigned long long>(observed.authorityNodeId),
-                error.c_str());
-        }
-        AKK_CLUSTER_CHECK(reached);
-        return observed;
-    };
-    const auto secondAuthority = waitForAuthorityPlacement(1).authorityNodeId;
-    migration = std::async(std::launch::async, [&] {
-        try { engines[secondAuthority - 1]->reconfigureCluster(configFor(members)); return false; }
-        catch (const std::exception& error) { std::fprintf(stderr, "[placement options] activation failed: %s\n", error.what()); return true; }
+    const auto secondAuthority = waitForPlacement(1, 0, 2);
+    auto activation = std::async(std::launch::async, [&] {
+        engines[secondAuthority - 1]->reconfigureCluster(configFor(members));
     });
     const bool sawSecondCopy = waitUntil([&] {
-        try { const auto status = engines[0]->clusterReconfigurationStatus(); return status.pendingGeneration != 0 && !status.stripeWritesBlocked; }
+        try { const auto state = stateAtAuthority(); return state.generation == 1 && state.pendingGeneration == 3 && !state.stripeWritesBlocked; }
         catch (...) { return false; }
     }, 5s);
     if (sawSecondCopy) {
@@ -205,15 +209,12 @@ void testStripePlacementOptions(bool secure) {
         engines[0]->put(bytesOf("deleted-during-copy"), bytesOf("old"));
         engines[0]->remove(bytesOf("deleted-during-copy"));
     }
-    const auto activationInterrupted = migration.get();
-    std::string activationError;
-    const bool resumed = !activationInterrupted || waitUntil([&] {
-        try { engines[0]->reconfigureCluster(configFor(members)); return true; }
-        catch (const std::exception& error) { activationError = error.what(); return false; }
-    }, 15s);
-    if (!resumed) { std::fprintf(stderr, "[placement options] resume failed: %s\n", activationError.c_str()); }
-    AKK_CLUSTER_CHECK(resumed && sawSecondCopy);
-    const auto status = waitForAuthorityPlacement(3); // Aborted generation 2 is never reused.
+    activation.get();
+    AKK_CLUSTER_CHECK(sawSecondCopy);
+    const auto activatedBy = waitForPlacement(3, 0, 3); // Aborted generation 2 is never reused.
+    const auto status = engines[activatedBy - 1]->clusterReconfigurationStatus();
+    engines[activatedBy - 1]->reconfigureCluster(configFor(members));
+    (void)waitForPlacement(3, 0, 3); // Repeating the active configuration is idempotent.
     AKK_CLUSTER_CHECK(textOf(*engines[3]->get(key)) == "tail");
     AKK_CLUSTER_CHECK(textOf(*engines[3]->get(bytesOf("new-during-copy"))) == "new");
     AKK_CLUSTER_CHECK(!engines[3]->get(bytesOf("deleted-during-copy")));
@@ -228,8 +229,11 @@ void testStripePlacementOptions(bool secure) {
     // The previous active aliases must remain readable on every participant.
     const auto retainedHistory = akk_test::collectHistory(engines[3]->history(key));
     migration = std::async(std::launch::async, [&] {
-        try { engines[0]->reconfigureCluster(configFor(initial)); return false; }
-        catch (const std::exception&) { return true; }
+        try { engines[activatedBy - 1]->reconfigureCluster(configFor(initial)); return false; }
+        catch (const std::runtime_error& error) {
+            if (std::string_view{error.what()} != "Cluster reconfiguration: cancelled") { throw; }
+            return true;
+        }
     });
     const bool staged = waitUntil([&] {
         try {
@@ -240,20 +244,27 @@ void testStripePlacementOptions(bool secure) {
     }, 5s);
     cancelled->store(true);
     AKK_CLUSTER_CHECK(migration.get() && staged);
-    AKK_CLUSTER_CHECK(engines[0]->clusterReconfigurationStatus().pendingGeneration == 4);
-    AKK_CLUSTER_CHECK(engines[0]->cancelClusterReconfiguration());
+    (void)waitForPlacement(3, 4, 4);
+    for (auto& engine : engines) { engine->close(); engine.reset(); }
     cancelled->store(false);
-    AKK_CLUSTER_CHECK(engines[0]->clusterReconfigurationStatus().activeGeneration == 3);
+    for (size_t i = 0; i < engines.size(); ++i) { engines[i] = AkkEngine::open(options[i]); }
+    const auto recoveredAuthority = waitForPlacement(3, 4, 4);
+    AKK_CLUSTER_CHECK(*engines[3]->get(key) == original);
+    AKK_CLUSTER_CHECK(engines[recoveredAuthority - 1]->cancelClusterReconfiguration());
+    const auto afterCancel = waitForPlacement(3, 0, 4);
     AKK_CLUSTER_CHECK(*engines[3]->get(key) == original && akk_test::collectHistory(engines[3]->history(key)).size() == retainedHistory.size());
-    // A different plan can now replace the cancelled plan.
-    auto different = members; different.erase(different.begin() + 1);
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        try { engines[0]->reconfigureCluster(configFor(different)); return true; } catch (...) { return false; }
-    }, 30s));
-    (void)waitForAuthorityPlacement(5);
+    // Replace the cancelled plan without introducing an unrelated authority handoff.
+    const size_t retired = afterCancel == 2 ? 2 : 1;
+    auto different = members; different.erase(different.begin() + retired);
+    engines[afterCancel - 1]->reconfigureCluster(configFor(different));
+    (void)waitForPlacement(5, 0, 5);
     AKK_CLUSTER_CHECK(*engines[3]->get(key) == original);
     for (auto& engine : engines) { engine->close(); engine.reset(); }
-    for (const size_t i : {size_t{0}, size_t{2}, size_t{3}}) { options[i].cluster.config.reset(); engines[i] = AkkEngine::open(options[i]); }
+    for (size_t i = 0; i < engines.size(); ++i) {
+        if (i == retired) { continue; }
+        options[i].cluster.config.reset();
+        engines[i] = AkkEngine::open(options[i]);
+    }
     AKK_CLUSTER_CHECK(waitUntil([&] { try { const auto value = engines[3]->get(key); return value && *value == original; } catch (...) { return false; } }, 15s));
     for (auto& engine : engines) { if (engine) { engine->close(); } }
     std::filesystem::remove_all(dir);
