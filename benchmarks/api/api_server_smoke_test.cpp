@@ -1278,8 +1278,13 @@ namespace {
     }
 }
 
+namespace {
+    const char* apiServerSmokeStage = "initializing";
+}
+
 int main(int argc, char** argv) try {
     akkaradb::test::installMsvcTestErrorHandlers();
+    apiServerSmokeStage = "opening engine";
 
     const uint16_t httpPort = basePort();
     if (argc == 2 && std::string_view{argv[1]} == "--standalone") {
@@ -1305,6 +1310,7 @@ int main(int argc, char** argv) try {
     options.api.tcpWriteTimeoutMs = kSmokeIoTimeoutMs;
 
     auto engine = AkkEngine::open(options);
+    apiServerSmokeStage = "rejecting incorrect TCP PSK";
     {
         auto wrongKey = kTestPsk;
         wrongKey[0] ^= 1;
@@ -1323,13 +1329,18 @@ int main(int argc, char** argv) try {
     const auto history = akk_test::collectHistory(engine->history(bytes("history")));
     AKK_TEST_CHECK(history.size() == 2);
 
+    apiServerSmokeStage = "TCP TLS operations";
     testTcp(tcpPort, history);
+    apiServerSmokeStage = "TCP protocol error";
     testTcpProtocolError(tcpPort);
+    apiServerSmokeStage = "HTTP operations";
     testHttp(httpPort);
 #ifdef AKKARADB_TEST_HAS_GRPC
+    apiServerSmokeStage = "gRPC operations";
     auto grpcServer = startGrpcTestServer(*engine, grpcPort); testGrpc(grpcPort); grpcServer->close();
     #endif
 
+    apiServerSmokeStage = "TCP statistics";
     const auto stats = engine->stats();
     AKK_TEST_CHECK(stats.api.tcpEnabled);
     AKK_TEST_CHECK(stats.api.tcpRequestsTotal >= 24);
@@ -1337,18 +1348,23 @@ int main(int argc, char** argv) try {
     AKK_TEST_CHECK(stats.api.tcpProtocolErrorsTotal >= 1);
 
     engine->close();
+    apiServerSmokeStage = "SST scan responses";
     testSstScanResponses(options.paths.dataDir, static_cast<uint16_t>(httpPort + 20), static_cast<uint16_t>(httpPort + 21));
+    apiServerSmokeStage = "standalone operations";
     testStandaloneOperations(options.paths.dataDir, static_cast<uint16_t>(httpPort + 70));
 #ifdef AKKARADB_TEST_HAS_GRPC
+    apiServerSmokeStage = "gRPC independent of TCP limit";
     testGrpcIndependentOfTcpLimit(options);
 #endif
+    apiServerSmokeStage = "cluster routing errors";
     testClusterRoutingErrors(options.paths.dataDir, static_cast<uint16_t>(httpPort + 30));
+    apiServerSmokeStage = "cluster public queries";
     testClusterPublicQueries(options.paths.dataDir, static_cast<uint16_t>(httpPort + 50));
     return 0;
 }
 catch (const std::exception& e) {
-    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", e.what());
+    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", std::string{apiServerSmokeStage} + ": " + e.what());
 }
 catch (...) {
-    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", "unknown exception");
+    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", std::string{apiServerSmokeStage} + ": unknown exception");
 }

@@ -77,10 +77,13 @@ namespace akkaradb::net {
         }
 
         void ensurePsaCryptoInitialized() {
-            const psa_status_t status = psa_crypto_init();
-            if (status != PSA_SUCCESS && status != PSA_ERROR_BAD_STATE) {
-                throw std::runtime_error("psa_crypto_init failed: " + std::to_string(static_cast<int>(status)));
-            }
+            static std::once_flag initialized;
+            std::call_once(initialized, [] {
+                const psa_status_t status = psa_crypto_init();
+                if (status != PSA_SUCCESS && status != PSA_ERROR_BAD_STATE) {
+                    throw std::runtime_error("psa_crypto_init failed: " + std::to_string(static_cast<int>(status)));
+                }
+            });
         }
 
         [[nodiscard]] bool socketValid(NativeSocket socket) noexcept {
