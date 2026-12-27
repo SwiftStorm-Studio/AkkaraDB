@@ -1363,8 +1363,10 @@ int main(int argc, char** argv) try {
     return 0;
 }
 catch (const std::exception& e) {
-    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", std::string{apiServerSmokeStage} + ": " + e.what());
+    std::fprintf(stderr, "[API SERVER SMOKE STAGE] %s\n", apiServerSmokeStage);
+    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", e.what());
 }
 catch (...) {
-    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", std::string{apiServerSmokeStage} + ": unknown exception");
+    std::fprintf(stderr, "[API SERVER SMOKE STAGE] %s\n", apiServerSmokeStage);
+    akkaradb::test::failFastExit("API SERVER SMOKE EXCEPTION", "unknown exception");
 }
