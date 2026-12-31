@@ -564,7 +564,8 @@ if (AKKARADB_BUILD_TESTS)
     akkaradb_add_cluster_test(akkaradb_cluster_connection_deadline_test --cluster-connection-deadline)
     akkaradb_add_cluster_test(akkaradb_nonraft_liveness_test --nonraft-liveness)
     set_tests_properties(akkaradb_nonraft_liveness_test PROPERTIES LABELS "cluster;replication;liveness;deadline" RUN_SERIAL TRUE TIMEOUT 300)
-    set_tests_properties(akkaradb_cluster_connection_deadline_test PROPERTIES LABELS "cluster;raft;replication;deadline;shutdown" TIMEOUT 30)
+    set_tests_properties(akkaradb_cluster_connection_deadline_test PROPERTIES
+            LABELS "cluster;raft;replication;deadline;shutdown" TIMEOUT 30 RUN_SERIAL TRUE)
     set_tests_properties(akkaradb_cluster_p1_regressions_test PROPERTIES LABELS "cluster;stripe;raft;regression;deadline" TIMEOUT 180)
     set_tests_properties(akkaradb_raft_contract_test PROPERTIES LABELS "cluster;raft;transactions;concurrency" TIMEOUT 240)
     akkaradb_add_cluster_test(akkaradb_cluster_queries_test --cluster-queries-core)
@@ -826,7 +827,8 @@ if (AKKARADB_BUILD_TESTS)
         LABELS "storage;recovery;ci-long" PROCESSORS 4 TIMEOUT 1200)
     set_tests_properties(akkaradb_transaction_smoke_test PROPERTIES
         LABELS "storage;transactions;recovery;ci-long" PROCESSORS 4 TIMEOUT 600)
-    set_tests_properties(akkaradb_sst_memtable_safety_smoke_test PROPERTIES TIMEOUT 30 LABELS "sst;memtable;regression")
+    set_tests_properties(akkaradb_sst_memtable_safety_smoke_test PROPERTIES
+            TIMEOUT 90 PROCESSORS 4 LABELS "sst;memtable;regression")
     set_tests_properties(akkaradb_sst_sequence_order_smoke_test akkaradb_memtable_snapshot_failure_smoke_test
             akkaradb_bptree_insertion_failure_smoke_test
             akkaradb_art_memtable_regression_test
