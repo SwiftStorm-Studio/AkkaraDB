@@ -158,11 +158,31 @@ void testStripePlacementOptions(bool secure) {
             migrationFinishedTicks.store(PlacementClock::now().time_since_epoch().count(), std::memory_order_release);
             return interrupted;
         };
-        try { engines[caller]->reconfigureCluster(configFor(members)); return finishMigration(false); }
-        catch (const ClusterRoutingError& error) {
-            if (!error.outcomeUnknown()) { throw; }
-            return finishMigration(true);
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            try { engines[caller]->reconfigureCluster(configFor(members)); return finishMigration(false); }
+            catch (const ClusterRoutingError& error) {
+                if (!error.outcomeUnknown()) { throw; }
+                auto observed = stateAtAuthority();
+                if (observed.generation == 1 && observed.pendingGeneration == 0 && observed.lastIssuedGeneration == 1) {
+                    // A linearizable read confirms the ambiguous request never began. Reissuing now is safe.
+                    std::this_thread::sleep_for(25ms);
+                    continue;
+                }
+                if (observed.generation == 1 && observed.pendingGeneration == 2 && observed.lastIssuedGeneration == 2) {
+                    const bool settled = waitUntil([&] {
+                        try {
+                            const auto current = stateAtAuthority();
+                            return current.generation != 1 || current.pendingGeneration != 2 || current.lastIssuedGeneration != 2;
+                        } catch (...) { return false; }
+                    }, 10s);
+                    if (!settled) { return finishMigration(false); }
+                    observed = stateAtAuthority();
+                }
+                return finishMigration(observed.generation == 1 && observed.pendingGeneration == 0 &&
+                    observed.lastIssuedGeneration == 2);
+            }
         }
+        return finishMigration(false);
     });
     auto copyStarted = std::chrono::steady_clock::time_point{};
     const bool sawCopy = waitUntil([&] {

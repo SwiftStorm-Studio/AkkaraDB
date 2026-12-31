@@ -137,6 +137,34 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
     const auto close = [&] {
         for (auto& engine : engines) { engine->close(); engine.reset(); }
     };
+    const auto waitForReady = [&] {
+        std::vector<AkkEngine*> active;
+        for (const auto& engine : engines) { active.push_back(engine.get()); }
+        waitForStripeReady(active);
+    };
+    const auto putAndResolve = [&](std::span<const uint8_t> key, std::span<const uint8_t> value) {
+        try { engines[0]->put(key, value); }
+        catch (const ClusterRoutingError& error) {
+            if (!error.outcomeUnknown()) { throw; }
+            const bool committed = waitUntil([&] {
+                try {
+                    const auto stored = engines[0]->get(key);
+                    return stored && std::ranges::equal(*stored, value);
+                } catch (...) { return false; }
+            }, std::chrono::seconds{10});
+            if (!committed) { throw; }
+        }
+    };
+    const auto removeAndResolve = [&](std::span<const uint8_t> key) {
+        try { engines[0]->remove(key); }
+        catch (const ClusterRoutingError& error) {
+            if (!error.outcomeUnknown()) { throw; }
+            const bool removed = waitUntil([&] {
+                try { return !engines[0]->get(key); } catch (...) { return false; }
+            }, std::chrono::seconds{10});
+            if (!removed) { throw; }
+        }
+    };
     for (size_t i = 0; i < count; ++i) {
         auto& opt = options[i]; opt.paths.dataDir = dir / std::to_string(i + 1);
         opt.components.clusterEnabled = true;
@@ -151,12 +179,10 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
     }
     open();
     const auto key = bytesOf("stripe-boundary");
-    std::vector<AkkEngine*> active;
-    for (const auto& engine : engines) { active.push_back(engine.get()); }
-    waitForStripeReady(active);
-    engines[0]->put(key, bytesOf("ready"));
+    waitForReady();
+    putAndResolve(key, bytesOf("ready"));
     const std::vector<uint8_t> boundary((UINT16_MAX - 20 - 35 - key.size()) * dataShards, 0x71);
-    engines[0]->put(key, boundary);
+    putAndResolve(key, boundary);
     // Successful publication returns before follower metadata application and
     // background retirement of its durable intent have necessarily finished.
     AKK_CLUSTER_CHECK(waitUntil([&] {
@@ -195,8 +221,8 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
         } catch (const std::runtime_error&) { return false; }
     }, std::chrono::seconds{30}));
     const std::vector<uint8_t> intentBoundary(UINT16_MAX - 18 - 13 - 2 * metadataSize, 0x62);
-    engines[0]->put(intentBoundary, {}); engines[0]->put(intentBoundary, {});
-    close(); open();
+    putAndResolve(intentBoundary, {}); putAndResolve(intentBoundary, {});
+    close(); open(); waitForReady();
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { return engines[0]->get(key) == std::optional{boundary}; } catch (...) { return false; }
     }, std::chrono::seconds{20}));
@@ -209,8 +235,8 @@ void testStripeStorageLimits(uint8_t dataShards, uint8_t parityShards, uint8_t c
             return true;
         } catch (const std::runtime_error&) { return false; }
     }, std::chrono::seconds{30}));
-    engines[0]->remove(key); engines[0]->put(bytesOf("after-rejection"), bytesOf("healthy"));
-    close(); open();
+    removeAndResolve(key); putAndResolve(bytesOf("after-rejection"), bytesOf("healthy"));
+    close(); open(); waitForReady();
     AKK_CLUSTER_CHECK(waitUntil([&] {
         try { return !engines[0]->get(key) && textOf(*engines[0]->get(bytesOf("after-rejection"))) == "healthy"; } catch (...) { return false; }
     }, std::chrono::seconds{20}));
