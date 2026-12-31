@@ -146,8 +146,25 @@ void testStripePlacementOptions(bool secure) {
         AKK_CLUSTER_CHECK(reached && !superseded);
         return observed.leaderNodeId;
     };
-    const auto authority = waitForPlacement(1, 0, 1);
-    AKK_CLUSTER_CHECK(authority >= 1 && authority <= 3);
+    auto authority = waitForPlacement(1, 0, 1);
+    auto authorityStableSince = std::chrono::steady_clock::now();
+    const bool authorityStable = waitUntil([&] {
+        try {
+            const auto state = stateAtAuthority();
+            if (state.leaderNodeId != authority || state.generation != 1 || state.pendingGeneration != 0 ||
+                state.lastIssuedGeneration != 1) {
+                authority = state.leaderNodeId;
+                authorityStableSince = std::chrono::steady_clock::now();
+                return false;
+            }
+            return std::chrono::steady_clock::now() - authorityStableSince >= 200ms;
+        } catch (...) {
+            authority = 0;
+            authorityStableSince = std::chrono::steady_clock::now();
+            return false;
+        }
+    }, 15s);
+    AKK_CLUSTER_CHECK(authorityStable && authority >= 1 && authority <= 3);
     // Exercise forwarding with a shorter caller budget than shard ACK timeout.
     const auto caller = authority == 1 ? 1u : 0u;
     const auto started = std::chrono::steady_clock::now();
