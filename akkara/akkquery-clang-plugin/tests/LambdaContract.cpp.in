@@ -27,18 +27,18 @@ namespace akkaradb {
         template <typename T>
         inline constexpr bool isIndexProbe = std::is_same_v<std::remove_cvref_t<T>, IndexProbe>;
         enum class IndexOp { equal, less, lessEqual, greater, greaterEqual, prefix };
-        template <auto Field, typename T>
-        int makeIndexBound(IndexOp, const T&) { return 0; }
+        template <auto Field, IndexOp Operation, typename T>
+        int makeIndexBound(const T&) { return 0; }
         template <typename Entity, typename Field>
         auto collectionElementType(Field Entity::*) -> typename Field::value_type;
         template <auto Field>
         using CollectionElement = decltype(collectionElementType(Field));
-        template <auto Field, auto Member = nullptr, typename T>
-        int makeCollectionIndexBound(IndexOp, const T&) { return 0; }
+        template <auto Field, IndexOp Operation, auto Member = nullptr, size_t Quantifier = 0, typename T>
+        int makeCollectionIndexBound(const T&) { return 0; }
         template <typename... T> int makeIndexUnion(T...) { return 0; }
 
-        template <typename Row, bool ReuseDecoded = false, typename Predicate>
-        auto makeIndexedAotPredicate(Predicate predicate, bool) {
+        template <typename Row, bool ReuseDecoded, typename Predicate, bool GuardsOnly>
+        auto makeIndexedAotPredicate(Predicate predicate, std::bool_constant<GuardsOnly>) {
             (void)predicate(IndexProbe{});
             (void)predicate(Row{});
             return predicate;
@@ -896,5 +896,11 @@ void exercise(akkaradb::PackedTable<ContractRow>& table, int key, int& touched) 
         return std::ranges::all_of(row.values, [](ObservedEnum) { return ++globalState > 0; });
 #endif
     });
+#elif CONTRACT_CASE == 106
+    table.query([key](const ContractRow& row) { return row.id == key || row.age < 20; });
+    table.query([key](const ContractRow& row) {
+        return std::ranges::any_of(row.scores, [key](int score) { return score >= key && score < 20; });
+    });
+    table.query([key](const ContractRow& row) { return row.id == key && row.level.value() > 0; });
 #endif
 }

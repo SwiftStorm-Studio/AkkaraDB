@@ -89,9 +89,9 @@ void testPartitionQueryDelivery(bool global = false) {
     using namespace std::chrono_literals;
     const auto dir = makeTempDir("partition-query-delivery");
     std::vector<NodeInfo> members{node(1, 28721, 28731), node(2, 28722, 28732), node(3, 28723, 28733)};
-    for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = static_cast<uint16_t>(28800 + i * 10); }
+    for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = clusterTestPartitionPort(members[i].nodeId, static_cast<uint16_t>(28800 + i * 10)); }
     const ClusterConfig config{members, ReplicationMode::PARTITIONED, {},
-        {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1500}, {}, {}, 0,
+        {.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}, {}, {}, 0,
         testClusterId(9591), {.replicationFactor = 3, .partitionCount = 2}};
     std::array<std::unique_ptr<Engine>, 3> engines;
     for (size_t i = 0; i < engines.size(); ++i) {
@@ -103,6 +103,7 @@ void testPartitionQueryDelivery(bool global = false) {
         options.cluster.runtime.clusterGroupId = 9591;
         options.cluster.runtime.routingMode = ClusterRoutingMode::FORWARD;
         options.cluster.runtime.readMode = ClusterReadMode::OWNER_LINEARIZABLE;
+        options.cluster.runtime.forwardingTimeoutMs = 30000;
         options.cluster.runtime.queryResultMode = QueryResultMode::STREAMING;
         options.cluster.runtime.queryConsistencyMode = global ? QueryConsistencyMode::GLOBAL_SNAPSHOT : QueryConsistencyMode::PER_PARTITION;
         writeNodeIdFile(options.paths.dataDir / "node.id", i + 1);

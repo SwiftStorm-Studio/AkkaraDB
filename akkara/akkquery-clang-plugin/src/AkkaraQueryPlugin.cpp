@@ -1267,14 +1267,13 @@ namespace akkara::query_plugin {
                             indexCode_ += bound.collection ? "::akkaradb::query::detail::makeCollectionIndexBound<&" :
                                 "::akkaradb::query::detail::makeIndexBound<&";
                             const auto member = entityType + "::" + bound.field;
-                            indexCode_ += member;
-                            if (!bound.elementMember.empty()) {
-                                indexCode_ += ", &::akkaradb::query::detail::CollectionElement<&" + member +
-                                    ">::" + bound.elementMember;
+                            indexCode_ += member + ", ::akkaradb::query::detail::IndexOp::" + bound.op;
+                            if (bound.collection && (!bound.elementMember.empty() || bound.quantifier != 0)) {
+                                indexCode_ += bound.elementMember.empty() ? ", nullptr" :
+                                    ", &::akkaradb::query::detail::CollectionElement<&" + member + ">::" + bound.elementMember;
+                                if (bound.quantifier != 0) { indexCode_ += ", " + std::to_string(bound.quantifier); }
                             }
-                            indexCode_ += ">(::akkaradb::query::detail::IndexOp::" + bound.op + ", " + bound.value;
-                            if (bound.quantifier) { indexCode_ += ", " + std::to_string(bound.quantifier); }
-                            indexCode_ += "),";
+                            indexCode_ += ">(" + bound.value + "),";
                         }
                         if (activeUnion != 0) { indexCode_.back() = ')'; indexCode_ += ','; }
                         indexCode_ += "}; } else { ";
@@ -1319,7 +1318,7 @@ namespace akkara::query_plugin {
                     }
                     const auto declarations = indexCode_ + fieldDeclarations();
                     if (!indexCode_.empty() && rewriter.InsertTextBefore(lambda_.getBody()->getEndLoc(), " } ")) { return false; }
-                    const char* suffix = indexCode_.empty() ? ")" : guardsOnly_ ? ", true)" : ", false)";
+                    const char* suffix = indexCode_.empty() ? ")" : guardsOnly_ ? ", ::std::true_type{})" : ", ::std::false_type{})";
                     return !rewriter.InsertTextAfterToken(lambda_.getBody()->getBeginLoc(), declarations) &&
                         !rewriter.InsertTextBefore(range_.getBegin(), prefix_) &&
                         !rewriter.InsertTextBefore(range_.getEnd(), suffix);

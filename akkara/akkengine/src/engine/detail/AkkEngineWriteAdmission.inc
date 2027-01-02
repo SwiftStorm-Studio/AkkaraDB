@@ -70,9 +70,9 @@ void recordBackpressureWait(std::chrono::steady_clock::duration elapsed) const n
     throw std::runtime_error(message);
 }
 
-void applyWriteBackpressure() const {
+void applyWriteBackpressure(bool finishingTransaction = false) const {
     if (!writeBackpressureEnabled) {
-        if (closed.load(std::memory_order_acquire)) { throw std::runtime_error("AkkEngine: engine is closed"); }
+        if (closed.load(std::memory_order_acquire) && !finishingTransaction) { throw std::runtime_error("AkkEngine: engine is closed"); }
         throwIfBackgroundFailed();
         if (memtable) { memtable->throwIfFlushFailed(); }
         return;
@@ -85,6 +85,13 @@ void applyWriteBackpressure() const {
     while (true) {
         if (closed.load(std::memory_order_acquire)) {
             if (waited) { recordBackpressureWait(std::chrono::steady_clock::now() - started); }
+            // An admitted transaction holds an operation lease while close
+            // drains it. Waiting for backpressure here could block shutdown.
+            if (finishingTransaction) {
+                throwIfBackgroundFailed();
+                if (memtable) { memtable->throwIfFlushFailed(); }
+                return;
+            }
             throw std::runtime_error("AkkEngine: engine is closed");
         }
         throwIfBackgroundFailed();

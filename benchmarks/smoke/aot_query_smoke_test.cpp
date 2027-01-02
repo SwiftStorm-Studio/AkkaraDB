@@ -864,6 +864,13 @@ namespace {
     }
 
     void checkDifferential() {
+        using namespace akkaradb::query::detail;
+        using Scalar = decltype(makeIndexBound<&Record::age, IndexOp::greaterEqual>(0U));
+        using Collection = decltype(makeCollectionIndexBound<&LibraryRecord::scores, IndexOp::less, nullptr, 2>(0));
+        static_assert(Scalar::member == &Record::age && Scalar::op == IndexOp::greaterEqual);
+        static_assert(std::same_as<decltype(Scalar::value), unsigned>);
+        static_assert(Collection::collection == &LibraryRecord::scores && Collection::op == IndexOp::less && Collection::quantifier == 2);
+
         auto db = akkaradb::AkkaraDB::open({}, akkaradb::StartupMode::ULTRA_FAST);
         auto table = db->table<&Record::id>("query_differential");
         table.indexed<&Record::age>().prefixIndexed<&Record::name>();
@@ -900,9 +907,17 @@ namespace {
             }
         }
 
-        table.analyzeQueryStatistics();
         const auto broad = table.query([lower = 0U](const Record& row) { return row.age >= lower; });
-        const auto narrow = table.query([](const Record& row) { return row.age == 20U; });
+        const auto lookup = [&](unsigned wanted) {
+            return table.query([wanted](const Record& row) { return row.age == wanted; });
+        };
+        const auto narrow = lookup(20U);
+        const auto absent = lookup(37U);
+        AKK_TEST_CHECK(narrow.explain().find("statistics=unavailable") != std::string::npos);
+        table.analyzeQueryStatistics();
+        AKK_TEST_CHECK(narrow.explain().find("statistics=sampled") != std::string::npos);
+        AKK_TEST_CHECK(narrow.count() == static_cast<size_t>(std::ranges::count(records, 20U, &Record::age)));
+        AKK_TEST_CHECK(!absent.any());
         AKK_TEST_CHECK(broad.count() == 128 && broad.explain().starts_with("access=table_scan"));
 #ifdef AKKARADB_EXPECT_AOT_REWRITE
         AKK_TEST_CHECK(narrow.explain().starts_with("access=secondary_index"));

@@ -10,6 +10,7 @@
 // akkengine/private/include/akk/engine/detail/AkkEngineImpl.hpp
 #pragma once
 
+#include "akk/core/memory/AtomicSharedPtr.hpp"
 #include "AkkEngineSupport.hpp"
 #include "akk/engine/detail/ApiTransactions.hpp"
 #include "akk/engine/detail/QueryIndexReader.hpp"

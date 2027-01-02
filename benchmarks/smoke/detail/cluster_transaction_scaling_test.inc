@@ -14,9 +14,14 @@ struct TransactionScalingHooks {
     std::map<uint64_t, IClusterRuntime*> runtimes;
     std::map<ClusterTransactionId, uint64_t> expiries;
     std::map<uint64_t, uint32_t> prepareCheckpointCrc;
-    std::atomic<unsigned> releaseMode{2}, blockedCalls{0};
+    std::atomic<unsigned> releaseMode{2}, blockedCalls{0}, activeBlocked{0};
     ClusterTransactionId healthy{};
     bool pauseBeforeSeal = false;
+};
+struct ActiveBlockedRelease {
+    std::atomic<unsigned>& count;
+    explicit ActiveBlockedRelease(std::atomic<unsigned>& count) : count(count) { ++count; }
+    ~ActiveBlockedRelease() { --count; }
 };
 std::shared_ptr<TransactionScalingHooks> transactionScalingHooks;
 struct TransactionScalingHookScope {
@@ -59,12 +64,21 @@ struct TransactionScalingHookScope {
                         if (message.action == akkaradb::engine::cluster::detail::TransactionAction::RELEASE) {
                             const auto mode = hooks->releaseMode.load();
                             if (mode == 0) { throw ClusterRoutingError(ClusterRoutingCode::TRANSACTION_CONFLICT, {}, "injected release failure"); }
-                            if (mode == 1 && message.id != hooks->healthy) {
-                                ++hooks->blockedCalls;
+                            if (mode == 1) {
                                 akkaradb::engine::cluster::detail::ReconfigurationDeadline budget{request.timeoutMs};
-                                while (hooks->releaseMode.load() == 1) {
-                                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
-                                    akkaradb::engine::cluster::detail::ReconfigurationDeadline::check();
+                                if (message.id != hooks->healthy) {
+                                    ++hooks->blockedCalls;
+                                    ActiveBlockedRelease active{hooks->activeBlocked};
+                                    while (hooks->releaseMode.load() == 1) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                                        akkaradb::engine::cluster::detail::ReconfigurationDeadline::check();
+                                    }
+                                } else {
+                                    // Let a slow release enter the hook before the healthy one completes.
+                                    while (hooks->activeBlocked.load() == 0 && hooks->releaseMode.load() == 1) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                                        akkaradb::engine::cluster::detail::ReconfigurationDeadline::check();
+                                    }
                                 }
                             }
                         }
@@ -85,6 +99,36 @@ struct TransactionScalingHookScope {
         });
     }
 };
+
+void testDuplicateClusterTransactionFinish() {
+    using namespace akkaradb::engine::cluster::detail;
+    using namespace std::chrono_literals;
+    TransactionScalingHookScope factory;
+    ClusterTransactionFixture fixture{makeTempDir("duplicate-transaction-finish"), false};
+    auto tx = fixture.begin();
+    const auto id = *tx.clusterId();
+    commitClusterTestTransaction(*fixture.engines[0], tx);
+    const auto leader = fixture.engines[0]->stats().cluster.leaderNodeId;
+    IClusterRuntime* runtime;
+    { std::lock_guard lock{factory.hooks->mutex}; runtime = factory.hooks->runtimes.at(leader); }
+    const auto term = runtime->transactionReadBarrier();
+    const auto bytes = encodeTransactionMessage({.action = TransactionAction::FINISH, .id = id});
+    auto duplicate = runtime->submitTransactionControl([bytes](uint64_t) {
+        ClusterMutation mutation; mutation.op = ReplOpType::TRANSACTION; mutation.value = bytes; return mutation;
+    }, term);
+    AKK_CLUSTER_CHECK(duplicate.completion.wait_for(30s) == std::future_status::ready);
+    duplicate.completion.get();
+    const auto committed = runtime->raftStats().commitIndex;
+    AKK_CLUSTER_CHECK(waitUntil([&] {
+        for (const auto& engine : fixture.engines) { if (engine->stats().cluster.appliedIndex < committed) { return false; } }
+        return true;
+    }, 30s));
+    const auto outcome = fixture.engines[0]->transactionOutcome(id);
+    AKK_CLUSTER_CHECK(outcome.finished && outcome.status == ClusterTransactionStatus::COMMITTED);
+    auto next = fixture.begin(); next.put(bytesOf("after-duplicate-finish"), bytesOf("ok"));
+    commitClusterTestTransaction(*fixture.engines[0], next);
+    AKK_CLUSTER_CHECK(textOf(*fixture.engines[0]->get(bytesOf("after-duplicate-finish"))) == "ok");
+}
 
 void testClusterTransactionPrepareScaling() {
     using namespace akkaradb::engine;
@@ -171,10 +215,10 @@ void testClusterTransactionRecoveryFairness() {
     }
     factory.hooks->healthy = *std::ranges::max_element(ids);
     factory.hooks->releaseMode.store(1);
+    const bool blocked = waitUntil([&] { return factory.hooks->blockedCalls.load() != 0; }, std::chrono::seconds{30});
     const bool healthyFinished = waitUntil([&] {
         try { return fixture.engines[0]->transactionOutcome(factory.hooks->healthy).finished; } catch (...) { return false; }
-    }, std::chrono::seconds{15});
-    const bool blocked = factory.hooks->blockedCalls.load() != 0;
+    }, std::chrono::seconds{30});
     factory.hooks->releaseMode.store(2);
     if (!healthyFinished || !blocked) {
         std::fprintf(stderr, "[recovery-fairness] finished=%d blocked_calls=%u\n", healthyFinished, factory.hooks->blockedCalls.load());

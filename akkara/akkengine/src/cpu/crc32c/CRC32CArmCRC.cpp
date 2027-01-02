@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <armAcle.h>
+#include <arm_acle.h>
 
 namespace akkaradb::cpu {
     /**

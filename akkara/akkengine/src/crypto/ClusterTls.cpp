@@ -35,9 +35,35 @@ namespace akkaradb::crypto {
         using engine::cluster::ClusterSecureOptions;
         using engine::cluster::ClusterPeerPublicKeyPin;
 
+        // Cluster transport security contract (CURRENT_ISSUE.md P2 "Crypto / Handshake"):
+        //
+        // - Key derivation: the transport delegates every traffic key to the
+        //   standard TLS 1.3 key schedule (RFC 8446 sections 2.2 and 4; HKDF
+        //   as specified by RFC 5869).  With TLS_AES_256_GCM_SHA384 the
+        //   schedule uses HKDF-SHA384, derives independent keys per
+        //   communication direction, and binds the handshake transcript into
+        //   every key.  There is intentionally no application-level KDF: the
+        //   former custom Noise-style schedule was removed by the ML-KEM-1024
+        //   migration, and no proprietary derivation is reintroduced here.
+        // - Mutual authentication completion: the TLS 1.3 Finished messages
+        //   are the explicit client/server Finished exchange (RFC 8446 section
+        //   4.4.4).  Each side verifies the peer's Finished over the complete
+        //   transcript hash before any application frame is exchanged, so a
+        //   connection becomes usable only after mutual authentication has
+        //   completed.  A failed or truncated handshake (including a missing
+        //   client Finished) fails the session here and is never admitted.
+        // - Identity binding: on top of the transport-level mutual
+        //   authentication, the application layer binds the authenticated
+        //   remote key to the claimed cluster node id (Hello checks plus
+        //   pinnedPeerKey verification) before admitting the peer.
         constexpr std::string_view ALPN = "akkaradb-cluster/1";
         constexpr std::string_view ALPN_WIRE = "\x12" "akkaradb-cluster/1";
         static_assert(ALPN_WIRE.size() == ALPN.size() + 1 && ALPN_WIRE[0] == ALPN.size());
+        // The negotiated protocol and cipher suite are re-checked per session
+        // (fail-closed) so a future configuration change cannot silently
+        // weaken the standard key schedule.
+        constexpr std::string_view EXPECTED_PROTOCOL = "TLSv1.3";
+        constexpr std::string_view EXPECTED_CIPHER = "TLS_AES_256_GCM_SHA384";
         constexpr size_t TLS_RECORD_PAYLOAD = 16 * 1024;
         constexpr size_t TLS_BIO_CAPACITY = 32 * 1024;
         constexpr size_t MAX_HANDSHAKE_INPUT = 64 * 1024;
@@ -426,6 +452,13 @@ namespace akkaradb::crypto {
         const bool established = transport.transfer(Operation::HANDSHAKE, nullptr, nullptr, 0, deadline);
         (void)SSL_set_app_data(ssl, nullptr);
         if (!established) { return {}; }
+
+        // Fail closed unless the session negotiated the standard TLS 1.3
+        // configuration that provides the HKDF-based key schedule.
+        const auto* version = SSL_get_version(ssl);
+        const auto* cipher = SSL_get_current_cipher(ssl);
+        if (!version || std::string_view{version} != EXPECTED_PROTOCOL || !cipher ||
+            std::string_view{SSL_CIPHER_get_name(cipher)} != EXPECTED_CIPHER) { return {}; }
 
         const auto* group = SSL_get0_group_name(ssl);
         const unsigned char* selected = nullptr;

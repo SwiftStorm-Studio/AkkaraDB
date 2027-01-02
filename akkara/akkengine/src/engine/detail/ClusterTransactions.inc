@@ -205,6 +205,9 @@ cluster::ForwardResponse receiveDistributedCoordinator(DistributedMessage messag
         }
         if (message.action != DistributedAction::DECIDE_ABORT && message.action != DistributedAction::READY && message.action != DistributedAction::FINISH && record.expires <= distributedNowMs()) { reject(); }
     }
+    // Carry the expiry so a delayed duplicate FINISH can also be fenced after
+    // its archived receipt has been retired.
+    if (message.action == DistributedAction::FINISH) { message.expires = record.expires; }
     proposeDistributed(message, true, validationTerm);
     response.value = encodeDistributedRecord(localDistributedRecord(message.id)); return response;
 }

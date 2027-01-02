@@ -23,7 +23,7 @@ void testNonRaftEngineRequests() {
     bool missingAuthority = false;
     try { options.cluster.config->validateRuntime(1, invalid); } catch (const std::invalid_argument&) { missingAuthority = true; }
     AKK_CLUSTER_CHECK(missingAuthority);
-    invalid = options.cluster.runtime; invalid.requests.authorityNodes.front().replPort = 32411;
+    invalid = options.cluster.runtime; invalid.requests.authorityNodes.front().replPort = clusterTestPort(32411);
     bool conflictingPort = false;
     try { options.cluster.config->validateRuntime(1, invalid); } catch (const std::invalid_argument&) { conflictingPort = true; }
     AKK_CLUSTER_CHECK(conflictingPort);
@@ -131,7 +131,7 @@ void testIndependentRequestAuthority(bool secure) {
     std::array<uint8_t, 32> fingerprint{}; fingerprint[0] = 7; unsigned applications = 0;
     const auto write = [&] { ++applications; return uint64_t{77}; };
     AKK_CLUSTER_CHECK(nodes[3]->runtime->executeRequest(success, fingerprint, write).status == ClusterRequestStatus::APPLIED);
-    auto invalid = options.requests.authorityNodes; invalid.front().replPort = 32811;
+    auto invalid = options.requests.authorityNodes; invalid.front().replPort = clusterTestPort(32811);
     bool rejected = false;
     try { nodes[3]->runtime->reconfigureRequestAuthority(invalid); } catch (const std::invalid_argument&) { rejected = true; }
     AKK_CLUSTER_CHECK(rejected);
@@ -174,7 +174,7 @@ void testIndependentRequestAuthority(bool secure) {
 void testRequestAuthorityRetiringPlacementCaller() {
     const auto dir = makeTempDir("request-authority-retiring-placement-caller");
     auto physical = std::vector{node(1, 33101, 33111), node(2, 33102, 33112), node(3, 33103, 33113)};
-    for (auto& member : physical) { member.stripeMetadataPort = static_cast<uint16_t>(33130 + member.nodeId); }
+    for (auto& member : physical) { member.stripeMetadataPort = clusterTestPort(static_cast<uint16_t>(33130 + member.nodeId)); }
     const ClusterConfig config{physical, ReplicationMode::STRIPE, {},
         ConsistencyOptions{.mode = ConsistencyMode::ASYNC, .ackTimeoutMs = 5000}, {},
         StripeOptions{.dataShards = 1, .parityShards = 1}, 0, testClusterId(9638)};

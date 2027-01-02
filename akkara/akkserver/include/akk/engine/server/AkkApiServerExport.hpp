@@ -22,6 +22,8 @@
 #  else
 #    define AKKARADB_API_SERVER_API __declspec(dllimport)
 #  endif
+#elif defined(__GNUC__) && !defined(AKKARADB_STATIC)
+#  define AKKARADB_API_SERVER_API __attribute__((visibility("default")))
 #else
 #  define AKKARADB_API_SERVER_API
 #endif

@@ -8,6 +8,7 @@
  */
 
 // akkengine/src/engine/sstable/SSTManager.cpp
+#include "akk/core/memory/AtomicSharedPtr.hpp"
 #include "akk/engine/sstable/SSTManager.hpp"
 
 #include <algorithm>
@@ -785,7 +786,8 @@ namespace akkaradb::engine::sst {
                 std::vector<LevelStats> out;
                 if (!snap) { return out; }
                 out.reserve(snap->levels.size());
-                for (const auto& [i, level] : std::views::enumerate(snap->levels)) {
+                for (size_t i = 0; i < snap->levels.size(); ++i) {
+                    const auto& level = snap->levels[i];
                     const auto bytes = std::ranges::fold_left(level | std::views::transform(&Meta::file_size), uint64_t{0}, std::plus{});
                     out.push_back(LevelStats{.level = static_cast<int>(i), .fileCount = level.size(), .bytes = bytes, .budgetBytes = i == 0 ? 0 : levelBudget(static_cast<int>(i))});
                 }
@@ -1239,7 +1241,8 @@ namespace akkaradb::engine::sst {
                     publishLocked();
                 }
 
-                for (auto&& [i, input] : std::views::enumerate(work.inputs)) {
+                for (size_t i = 0; i < work.inputs.size(); ++i) {
+                    auto& input = work.inputs[i];
                     // A cached descriptor can be evicted and reopened. Keep the
                     // path until the last snapshot/iterator releases its reader.
                     { std::lock_guard lock{retiredMu_}; retiredFiles_.push_back(input.path); }
@@ -1303,7 +1306,7 @@ namespace akkaradb::engine::sst {
 
             mutable std::shared_mutex levelsMu_;
             Levels levels_;
-            std::atomic<std::shared_ptr<const ReadState>> snapshot_;
+            akkaradb::core::AtomicSharedPtr<const ReadState> snapshot_;
             std::atomic<const ReadState*> pointReadState_{nullptr};
             std::atomic<bool> hasEverPublishedFiles_{false};
             mutable std::mutex retirementMu_;

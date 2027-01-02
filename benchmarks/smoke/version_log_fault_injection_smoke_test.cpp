@@ -12,6 +12,7 @@
 #include "TestErrorHandlers.hpp"
 
 #include "akk/cpu/CRC32C.hpp"
+#include "akk/core/record/KeyFingerprint.hpp"
 #include "akk/engine/vlog/VersionLog.hpp"
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -182,6 +184,50 @@ namespace {
         log->close();
     }
 
+    void verifyV1WireCompatibility(const fs::path& dir) {
+        // V1 stores 64-bit fields at offsets 4, 12, 20 and 29. Build the
+        // fixture independently of the in-memory header representation.
+        std::vector<uint8_t> wire;
+        appendU32Le(wire, 0x31564B41u);
+        appendU16Le(wire, 1);
+        wire.push_back(0); wire.push_back(0);
+        appendU64Le(wire, 100); appendU64Le(wire, 0);
+        appendU32Le(wire, 0); appendU32Le(wire, 0);
+        writeU32LeAt(wire, 24, akkaradb::cpu::CRC32C(reinterpret_cast<const std::byte*>(wire.data()), wire.size()));
+        const auto key = bytes("k");
+        const auto fingerprint = akkaradb::core::computeKeyFp64(key.data(), key.size());
+        constexpr uint64_t source = 0x0102030405060708ULL, timestamp = 0x1112131415161718ULL;
+        for (uint64_t seq = 1; seq <= 2; ++seq) {
+            const auto start = wire.size();
+            appendU32Le(wire, 49);
+            appendU64Le(wire, seq); appendU64Le(wire, source); appendU64Le(wire, timestamp + seq);
+            wire.push_back(0); appendU64Le(wire, fingerprint);
+            appendU16Le(wire, 1); appendU32Le(wire, 1);
+            wire.push_back('k'); wire.push_back(seq == 1 ? 'a' : 'b');
+            appendU32Le(wire, akkaradb::cpu::CRC32C(reinterpret_cast<const std::byte*>(wire.data() + start), wire.size() - start));
+        }
+        const auto path = dir / "v1-wire.akvlog";
+        writeBytes(path, wire);
+        writeValidTail(path, wire.size());
+        auto recovered = vlog::VersionLog::create(path, serialSyncOptions());
+        const auto history = akk_test::collectHistory(recovered->history(key));
+        require(history.size() == 2 && history[0].seq == 1 && history[1].seq == 2 &&
+                    history[0].sourceNodeId == source && history[1].timestampNs == timestamp + 2 &&
+                    history[0].value == std::vector<uint8_t>{'a'} && history[1].value == std::vector<uint8_t>{'b'},
+                "V1 wire fixture must recover both unaligned entries");
+        recovered->close();
+
+        const auto writtenPath = dir / "v1-written.akvlog";
+        auto written = vlog::VersionLog::create(writtenPath, serialSyncOptions());
+        written->append(key, 1, source, timestamp + 1, 0, bytes("a"));
+        written->append(key, 2, source, timestamp + 2, 0, bytes("b"));
+        written->close();
+        std::ifstream input(writtenPath, std::ios::binary);
+        input.seekg(32);
+        const std::vector<uint8_t> entries{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        require(std::ranges::equal(entries, std::span{wire}.subspan(32)), "V1 writer changed the persisted entry layout");
+    }
+
     void verifyCorruptTailFailsRecovery(const fs::path& dir) {
         const auto path = dir / "corrupt-tail.akvlog";
         createLog(path, serialSyncOptions());
@@ -314,6 +360,8 @@ int main(int argc, char** argv) {
             runPostSyncCrashWriter(fs::path{argv[3]}, argv[2]);
         }
         TempDir dir;
+        verifyV1WireCompatibility(dir.path());
+        if (argc == 2 && std::string_view{argv[1]} == "--wire-compat") { return 0; }
         verifyPostSyncCrashRecovery(fs::absolute(argv[0]), dir.path());
         verifyCorruptTailFailsRecovery(dir.path());
         verifyInvalidTailBeyondSegmentFailsRecovery(dir.path());

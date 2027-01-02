@@ -584,7 +584,13 @@ void applyDistributedCommand(uint64_t sequence, std::span<const uint8_t> bytes) 
     if (reservation && !message.expires) { throw std::runtime_error("Cluster transaction: missing replicated reservation expiry"); }
     // The replicated floor fences expired reservations after receipt cleanup.
     // APPLY is deliberately excluded so decided commits remain recoverable.
-    const bool obsolete = reservation && (message.expires <= distributedResults(false)->floor() || distributedCompleted(message.id));
+    // A FINISH proposal can be committed twice when recovery races a caller
+    // after an uncertain reply. The first application archives the decision.
+    const bool finishedDecision = message.action == DistributedAction::FINISH &&
+        !distributedState.decisions.contains(message.id) && (distributedResults(true)->get(message.id).has_value() ||
+            (message.expires != 0 && message.expires <= distributedResults(true)->floor()));
+    const bool obsolete = finishedDecision ||
+        (reservation && (message.expires <= distributedResults(false)->floor() || distributedCompleted(message.id)));
     if (message.action == DistributedAction::APPEND && !obsolete) {
         const auto it = distributedState.participants.find(message.id);
         if (it == distributedState.participants.end()) { throw std::runtime_error("Cluster transaction: unknown replicated participant"); }
@@ -614,7 +620,10 @@ void applyDistributedCommand(uint64_t sequence, std::span<const uint8_t> bytes) 
     };
     const auto find = [&]() -> DistributedRecord& {
         auto it = next.decisions.find(message.id);
-        if (it == next.decisions.end()) { throw std::runtime_error("Cluster transaction: unknown replicated decision"); }
+        if (it == next.decisions.end()) {
+            throw std::runtime_error("Cluster transaction: unknown replicated decision (action " +
+                std::to_string(static_cast<unsigned>(message.action)) + ", sequence " + std::to_string(sequence) + ")");
+        }
         return it->second;
     };
     if (!obsolete) {

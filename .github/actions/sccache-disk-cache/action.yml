@@ -1,0 +1,43 @@
+name: sccache disk cache
+description: Restore a bundled compiler cache for native builds
+inputs:
+  namespace:
+    description: Cache namespace for the toolchain and build configuration
+    required: true
+outputs:
+  cache-hit:
+    description: Whether the exact cache key was restored
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-key:
+    description: Primary key used to save the cache
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: v0.22.0
+        disable_annotations: "true"
+    - name: Configure sccache disk storage
+      shell: pwsh
+      run: |
+        $workspace = $env:GITHUB_WORKSPACE.Replace('\', '/')
+        $temporary = $env:RUNNER_TEMP.Replace('\', '/')
+        $separator = [IO.Path]::PathSeparator
+        @(
+          "SCCACHE_DIR=$temporary/akkaradb-sccache"
+          "SCCACHE_BASEDIRS=$workspace$separator$temporary"
+          "SCCACHE_CACHE_SIZE=1G"
+          "SCCACHE_IDLE_TIMEOUT=0"
+          "SCCACHE_GHA_ENABLED=false"
+        ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    - name: Restore sccache disk cache
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/akkaradb-sccache
+        key: sccache-disk-v1-${{ inputs.namespace }}-${{ github.sha }}
+        restore-keys: |
+          sccache-disk-v1-${{ inputs.namespace }}-

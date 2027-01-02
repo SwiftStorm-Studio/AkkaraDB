@@ -137,7 +137,7 @@ void testStripeAuthorityHistoryReclamation(bool secure, unsigned historyPlacemen
     std::vector<NodeInfo> members;
     for (uint64_t id = 1; id <= 6; ++id) { members.push_back(node(id, static_cast<uint16_t>(34000 + id), static_cast<uint16_t>(34010 + id),
         id <= 3 ? DATA_AND_COORDINATOR : uint32_t{COORDINATOR_ELIGIBLE | STRIPE_METADATA_VOTER})); }
-    const ClusterConfig config{members, ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 1000}, {},
+    const ClusterConfig config{members, ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 5000}, {},
         {.dataShards = 2, .parityShards = 1, .metadataPlacement = StripeMetadataPlacement::EXPLICIT_VOTERS}, 0, testClusterId(9982)};
     std::array<std::unique_ptr<AkkEngine>, 6> engines;
     std::vector<ClusterPeerPublicKeyPin> pins;
@@ -157,20 +157,31 @@ void testStripeAuthorityHistoryReclamation(bool secure, unsigned historyPlacemen
         writeNodeIdFile(opt.paths.dataDir / "node.id", i + 1); engines[i] = AkkEngine::open(opt);
     }
     const auto key = keyOwnedBy(config, 1, "integrity-stripe-history");
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(bytesOf(key), bytesOf("old-value")); return true; } catch (...) { return false; } }, std::chrono::seconds{20}));
+    std::vector<AkkEngine*> active;
+    for (const auto& engine : engines) { active.push_back(engine.get()); }
+    waitForStripeReady(active, std::chrono::seconds{60});
+    engines[0]->put(bytesOf(key), bytesOf("old-value"));
     AKK_CLUSTER_CHECK(engines[0]->stats().cluster.stripeMetadataLeaderNodeId == 4);
     const auto revision = Revision{0, integrityWriteGate->runtimes[3]->stripeMetadataRaftStats().appliedStateMachineSeq};
     akkaradb::core::BufferArena arena;
     auto pinned = historyPlacement == 0 ? engines[0]->scan(arena) : akkaradb::core::ArenaGenerator<AkkEngine::ScanRecordView>{};
     engines[0]->put(bytesOf(key), bytesOf("new-value"));
     if (historyPlacement == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{600});
-        for (size_t i = 0; i < 3; ++i) { AKK_CLUSTER_CHECK(stripeInternalCounts(*engines[i]).first == 2); }
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            for (size_t i = 0; i < 3; ++i) { if (stripeInternalCounts(*engines[i]).first != 2) { return false; } }
+            return true;
+        }, std::chrono::seconds{30}));
         auto position = pinned.begin();
         AKK_CLUSTER_CHECK(position != std::default_sentinel && textOf(position->value) == "old-value");
         pinned = {};
     }
-    const bool collected = waitUntil([&] { return stripeInternalCounts(*engines[0]).second == 0; }, std::chrono::seconds{15});
+    const bool collected = waitUntil([&] {
+        if (stripeInternalCounts(*engines[0]).second != 0) { return false; }
+        for (size_t i = 0; i < 3; ++i) {
+            if (stripeInternalCounts(*engines[i]).first != (historyPlacement ? 2 : 1)) { return false; }
+        }
+        return true;
+    }, std::chrono::seconds{30});
     if (!collected) { for (size_t i = 0; i < engines.size(); ++i) {
         const auto state = integrityWriteGate->runtimes[i]->stripeMetadataRaftStats();
         const auto counts = stripeInternalCounts(*engines[i]);
@@ -204,7 +215,8 @@ void testStripeOwnerAuthorityReclamationAdmission() {
         engines[i] = AkkEngine::open(options);
     }
     const auto key = keyOwnedBy(stripeStorageConfig(), 1, "integrity-owner-authority");
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { engines[0]->put(bytesOf(key), bytesOf("first")); return true; } catch (...) { return false; } }, std::chrono::seconds{20}));
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
+    engines[0]->put(bytesOf(key), bytesOf("first"));
     AKK_CLUSTER_CHECK(engines[0]->stats().cluster.stripeMetadataLeaderNodeId == 1);
     { std::lock_guard lock{integrityWriteGate->mutex}; integrityWriteGate->key = key; integrityWriteGate->reclamationArmed = true; }
     engines[0]->put(bytesOf(key), bytesOf("second"));

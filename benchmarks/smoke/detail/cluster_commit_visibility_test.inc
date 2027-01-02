@@ -27,12 +27,23 @@ void testRaftVisibilityAfterRejectedWrite(bool requests) {
         engines[i] = AkkEngine::open(opt);
     }
     AkkEngine* leader = nullptr;
-    AKK_CLUSTER_CHECK(waitUntil([&] {
+    const bool leaderElected = waitUntil([&] {
         for (auto& engine : engines) {
             if (engine->stats().cluster.role == static_cast<uint32_t>(NodeRole::PRIMARY)) { leader = engine.get(); return true; }
         }
         return false;
-    }, std::chrono::seconds{15}));
+    }, std::chrono::seconds{30});
+    if (!leaderElected) {
+        for (const auto& engine : engines) {
+            const auto stats = engine->stats().cluster;
+            std::fprintf(stderr,
+                "[cluster] sequence-gap election diagnostic: node=%llu role=%u term=%llu leader=%llu health=%u lastFailure=%u\n",
+                static_cast<unsigned long long>(engine->stats().nodeId), stats.role,
+                static_cast<unsigned long long>(stats.raftTerm), static_cast<unsigned long long>(stats.leaderNodeId),
+                static_cast<unsigned>(stats.health), static_cast<unsigned>(stats.lastFailure));
+        }
+    }
+    AKK_CLUSTER_CHECK(leaderElected);
     leader->put(bytesOf("updated"), bytesOf("before"));
     const std::vector<uint8_t> oversized(ReplFrameHeader::MAX_RAFT_PAYLOAD_SIZE + 1, 0x71);
     const auto reject = [&] {

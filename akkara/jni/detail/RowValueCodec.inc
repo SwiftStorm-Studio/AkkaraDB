@@ -8,6 +8,8 @@
  */
 
 // jni/detail/RowValueCodec.inc
+struct ValueEntry;
+
 struct Value {
     enum Kind {
         MISSING, NULL_VALUE, BOOL, INT, DOUBLE, STRING, LIST, MAP
@@ -18,61 +20,75 @@ struct Value {
     double d = 0.0;
     std::string s;
     std::vector<Value> list;
-    std::vector<std::pair<Value, Value>> map;
+    std::vector<ValueEntry> map;
 
-    [[nodiscard]] static Value missing() { return {}; }
-
-    [[nodiscard]] static Value null() {
-        Value v;
-        v.kind = NULL_VALUE;
-        return v;
-    }
-
-    [[nodiscard]] static Value boolean(bool value) {
-        Value v;
-        v.kind = BOOL;
-        v.b = value;
-        return v;
-    }
-
-    [[nodiscard]] static Value integer(int64_t value) {
-        Value v;
-        v.kind = INT;
-        v.i = value;
-        return v;
-    }
-
-    [[nodiscard]] static Value floating(double value) {
-        Value v;
-        v.kind = DOUBLE;
-        v.d = value;
-        return v;
-    }
-
-    [[nodiscard]] static Value string(std::string value) {
-        Value v;
-        v.kind = STRING;
-        v.s = std::move(value);
-        return v;
-    }
-
-    [[nodiscard]] static Value listValue(std::vector<Value> values) {
-        Value v;
-        v.kind = LIST;
-        v.list = std::move(values);
-        return v;
-    }
-
-    [[nodiscard]] static Value mapValue(std::vector<std::pair<Value, Value>> values) {
-        Value v;
-        v.kind = MAP;
-        v.map = std::move(values);
-        return v;
-    }
+    [[nodiscard]] static Value missing();
+    [[nodiscard]] static Value null();
+    [[nodiscard]] static Value boolean(bool value);
+    [[nodiscard]] static Value integer(int64_t value);
+    [[nodiscard]] static Value floating(double value);
+    [[nodiscard]] static Value string(std::string value);
+    [[nodiscard]] static Value listValue(std::vector<Value> values);
+    [[nodiscard]] static Value mapValue(std::vector<ValueEntry> values);
 
     [[nodiscard]] bool isNumeric() const noexcept { return kind == INT || kind == DOUBLE; }
     [[nodiscard]] double asDouble() const noexcept { return kind == INT ? static_cast<double>(i) : d; }
 };
+
+struct ValueEntry {
+    Value first;
+    Value second;
+};
+
+[[nodiscard]] inline Value Value::missing() { return {}; }
+
+[[nodiscard]] inline Value Value::null() {
+    Value v;
+    v.kind = NULL_VALUE;
+    return v;
+}
+
+[[nodiscard]] inline Value Value::boolean(bool value) {
+    Value v;
+    v.kind = BOOL;
+    v.b = value;
+    return v;
+}
+
+[[nodiscard]] inline Value Value::integer(int64_t value) {
+    Value v;
+    v.kind = INT;
+    v.i = value;
+    return v;
+}
+
+[[nodiscard]] inline Value Value::floating(double value) {
+    Value v;
+    v.kind = DOUBLE;
+    v.d = value;
+    return v;
+}
+
+[[nodiscard]] inline Value Value::string(std::string value) {
+    Value v;
+    v.kind = STRING;
+    v.s = std::move(value);
+    return v;
+}
+
+[[nodiscard]] inline Value Value::listValue(std::vector<Value> values) {
+    Value v;
+    v.kind = LIST;
+    v.list = std::move(values);
+    return v;
+}
+
+[[nodiscard]] inline Value Value::mapValue(std::vector<ValueEntry> values) {
+    Value v;
+    v.kind = MAP;
+    v.map = std::move(values);
+    return v;
+}
 
 [[nodiscard]] Value readBinpackValue(BytesReader& in, const TypeDesc& type);
 
@@ -144,7 +160,7 @@ void skipBinpackValue(BytesReader& in, const TypeDesc& type) {
         }
         case TypeDesc::MAP: {
             const auto count = in.u32();
-            std::vector<std::pair<Value, Value>> values;
+            std::vector<ValueEntry> values;
             values.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
                 Value key = readBinpackValue(in, *type.key);

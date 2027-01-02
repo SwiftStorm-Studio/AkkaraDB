@@ -38,10 +38,10 @@ core::ArenaGenerator<OwnedQueryRecord> stripeMigrationRevisionStream(FixedQueryS
     }
 }
 
-void reconfigureStripePlacement(cluster::ClusterConfig target) {
+void reconfigureStripePlacement(cluster::ClusterConfig target, uint64_t recoveryGeneration, bool allowForward) {
     auto state = clusterRuntime->placementState(true);
     if (state.leaderNodeId != nodeId) {
-        if (opts.cluster.runtime.routingMode != cluster::ClusterRoutingMode::FORWARD) {
+        if (!allowForward || opts.cluster.runtime.routingMode != cluster::ClusterRoutingMode::FORWARD) {
             cluster::ClusterRouteTarget destination; destination.nodeId = state.leaderNodeId;
             throw cluster::ClusterRoutingError(cluster::ClusterRoutingCode::NOT_OWNER, destination);
         }
@@ -57,22 +57,40 @@ void reconfigureStripePlacement(cluster::ClusterConfig target) {
         for (const auto& node : target.stripeMetadataNodes()) { if (node.nodeId != nodeId) { ids.push_back(node.nodeId); } }
         opts.cluster.runtime.secure.validatePins(ids);
     }
+    // A later cancellation or replacement invalidates this recovery pass.
+    if (recoveryGeneration != 0 && state.pendingGeneration != recoveryGeneration) { return; }
     const auto generation = clusterRuntime->beginPlacementChange(target);
     state = clusterRuntime->placementState(true);
-    if (state.pendingGeneration == 0) { return; }
+    if (state.pendingGeneration == 0 && state.generation == generation) { return; }
+    if (state.pendingGeneration != generation) { throw std::runtime_error("Cluster placement: stripe intent was superseded"); }
     auto participants = active.stripeMetadataNodes();
     for (const auto& node : target.stripeMetadataNodes()) {
         if (std::ranges::none_of(participants, [&](const auto& old) { return old.nodeId == node.nodeId; })) { participants.push_back(node); }
     }
     for (const auto& node : participants) {
-        try { (void)partitionRpc(node.nodeId, partitionAdminHeader(PartitionAdmin::PREPARE, 0, generation)); }
-        catch (const cluster::ClusterRoutingError& error) {
-            const auto* retained = target.findById(node.nodeId);
-            if (retained ||
-                (error.code != cluster::ClusterRoutingCode::FORWARD_UNAVAILABLE &&
-                 error.code != cluster::ClusterRoutingCode::OUTCOME_UNKNOWN)) { throw; }
-            // An unavailable retired node need not prepare. The committed intent
-            // already fences publication, and reconstruction checks source availability.
+        const bool retained = target.findById(node.nodeId) != nullptr;
+        for (;;) {
+            try {
+                (void)partitionRpc(node.nodeId, partitionAdminHeader(PartitionAdmin::PREPARE, 0, generation));
+                break;
+            }
+            catch (const cluster::ClusterRoutingError& error) {
+                if (!retained && (error.code == cluster::ClusterRoutingCode::FORWARD_UNAVAILABLE ||
+                    error.code == cluster::ClusterRoutingCode::OUTCOME_UNKNOWN)) {
+                    // An unavailable retired node need not prepare. The committed intent
+                    // already fences publication, and reconstruction checks source availability.
+                    break;
+                }
+                if (error.code != cluster::ClusterRoutingCode::FORWARD_UNAVAILABLE &&
+                    error.code != cluster::ClusterRoutingCode::OUTCOME_UNKNOWN) { throw; }
+                if (clusterRuntime->placementState(true).pendingGeneration != generation) {
+                    throw std::runtime_error("Cluster placement: stripe preparation was superseded");
+                }
+                // PREPARE is idempotent for a committed generation. Reconcile a lost
+                // response by sending the same generation while its intent remains active.
+                cluster::detail::ReconfigurationDeadline::check();
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
         }
     }
     if (state.stripeWritesBlocked) { clusterRuntime->waitForStripeOperations(); }

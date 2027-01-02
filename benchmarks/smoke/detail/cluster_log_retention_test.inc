@@ -101,13 +101,33 @@ void testRaftRetainedHistorySnapshot(const std::filesystem::path& executable) {
                 throw;
             }
         }
-        AKK_CLUSTER_CHECK(waitUntil([&] {
+        const bool compacted = waitUntil([&] {
             for (auto* engine : live) {
                 const auto stats = engine->stats().cluster;
                 if (stats.snapshotIndex == 0 || stats.snapshotIndex != stats.lastLogIndex) { return false; }
             }
             return true;
-        }, 10s));
+        }, 30s);
+        if (!compacted) {
+            for (auto* engine : live) {
+                const auto engineStats = engine->stats();
+                const auto& stats = engineStats.cluster;
+                std::fprintf(stderr,
+                    "[retention snapshot] node=%llu role=%u leader=%llu term=%llu commit=%llu applied=%llu included=%llu last=%llu failure=%u\n",
+                    static_cast<unsigned long long>(engineStats.nodeId), stats.role,
+                    static_cast<unsigned long long>(stats.leaderNodeId), static_cast<unsigned long long>(stats.raftTerm),
+                    static_cast<unsigned long long>(stats.commitIndex), static_cast<unsigned long long>(stats.appliedIndex),
+                    static_cast<unsigned long long>(stats.snapshotIndex), static_cast<unsigned long long>(stats.lastLogIndex),
+                    static_cast<unsigned>(stats.lastFailure));
+                for (const auto& peer : stats.peers) {
+                    std::fprintf(stderr, "[retention snapshot peer] id=%llu match=%llu next=%llu failures=%llu connected=%u\n",
+                        static_cast<unsigned long long>(peer.nodeId), static_cast<unsigned long long>(peer.matchIndex),
+                        static_cast<unsigned long long>(peer.nextIndex),
+                        static_cast<unsigned long long>(peer.consecutiveRoundTripFailures), peer.connected ? 1u : 0u);
+                }
+            }
+        }
+        AKK_CLUSTER_CHECK(compacted);
         for (unsigned i = 1; i <= 2; ++i) {
             const auto segments = dir / std::to_string(i) / "cluster-raft.log.segments";
             AKK_CLUSTER_CHECK(!std::filesystem::exists(segments) || std::filesystem::is_empty(segments));

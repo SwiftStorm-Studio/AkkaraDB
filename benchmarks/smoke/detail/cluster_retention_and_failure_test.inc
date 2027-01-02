@@ -349,7 +349,10 @@ void testRetainedTransactionsBeyondOldLimit() {
     options.wal.shardCount = 1;
     options.cluster.runtime.readMode = ClusterReadMode::OWNER_LINEARIZABLE;
     options.transactions.maxLifetimeMs = 3'600'000;
-    options.cluster.runtime.raftSnapshot.minLogEntries = 32;
+    // Build the complete retained set before snapshotting it. Snapshotting
+    // prefixes of this fixture repeatedly rewrites the same receipts.
+    options.cluster.runtime.raftSnapshot.minLogEntries = 1'000'000;
+    options.cluster.runtime.raftSnapshot.maxIntervalMs = 3'600'000;
     writeNodeIdFile(dir / "node.id", 1);
     auto engine = AkkEngine::open(options);
     AKK_CLUSTER_CHECK(waitUntil([&] { return engine->stats().cluster.role == static_cast<uint32_t>(NodeRole::PRIMARY); }));
@@ -362,8 +365,16 @@ void testRetainedTransactionsBeyondOldLimit() {
         if (n % 250 == 249) { std::fprintf(stderr, "[retained transactions] %u\n", n + 1); }
     }
     AKK_CLUSTER_CHECK(engine->transactionOutcome(ids.front()).status == ClusterTransactionStatus::COMMITTED);
+    const auto retainedCut = engine->stats().cluster.commitIndex;
+    AKK_CLUSTER_CHECK(retainedCut != 0 && engine->stats().cluster.snapshotIndex == 0);
+    engine->close();
+    options.cluster.runtime.raftSnapshot.minLogEntries = 1;
+    engine = AkkEngine::open(options);
+    AKK_CLUSTER_CHECK(waitUntil([&] { return engine->stats().cluster.snapshotIndex >= retainedCut; }));
+    const auto snapshotIndex = engine->stats().cluster.snapshotIndex;
     engine->close(); engine = AkkEngine::open(options);
     AKK_CLUSTER_CHECK(waitUntil([&] { try { return engine->transactionOutcome(ids.front()).finished; } catch (...) { return false; } }));
+    AKK_CLUSTER_CHECK(engine->stats().cluster.snapshotIndex >= snapshotIndex);
     AKK_CLUSTER_CHECK(engine->transactionOutcome(ids.back()).status == ClusterTransactionStatus::COMMITTED);
     AKK_CLUSTER_CHECK(textOf(*engineGet(*engine, "retained")) == "1049"); engine->close();
 }

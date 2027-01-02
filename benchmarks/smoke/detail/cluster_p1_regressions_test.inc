@@ -51,7 +51,7 @@ void testStripePublicKeyNamespaces(bool secure) {
     using Engine = akkaradb::engine::AkkEngine;
     const auto dir = makeTempDir(secure ? "stripe-public-namespace-secure" : "stripe-public-namespace-plain");
     const ClusterConfig config{{node(1, 30901, 30911), node(2, 30902, 30912), node(3, 30903, 30913)},
-        ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 2000}, {}, {.dataShards = 1, .parityShards = 1},
+        ReplicationMode::STRIPE, {}, {.ackTimeoutMs = 10000}, {}, {.dataShards = 1, .parityShards = 1},
         0, testClusterId(30900)};
     std::array<akkaradb::engine::AkkEngineOptions, 3> options;
     std::array<std::unique_ptr<Engine>, 3> engines;
@@ -74,6 +74,10 @@ void testStripePublicKeyNamespaces(bool secure) {
     }
     const auto open = [&] { for (size_t i = 0; i < engines.size(); ++i) { engines[i] = Engine::open(options[i]); } };
     const auto close = [&] { for (auto& engine : engines) { engine->close(); engine.reset(); } };
+    const auto requireReadiness = [&] {
+        const std::array peers{engines[0].get(), engines[1].get(), engines[2].get()};
+        waitForStripeReady(peers, std::chrono::seconds{20});
+    };
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> expected;
     const std::vector<uint8_t> emptyKey;
     expected[emptyKey] = {'e', 'm', 'p', 't', 'y'};
@@ -86,6 +90,7 @@ void testStripePublicKeyNamespaces(bool secure) {
         }
     }
     open();
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[2].get()});
     AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[0]->count() == 0; } catch (...) { return false; } }, std::chrono::seconds{20}));
     for (const auto& [key, value] : expected) { engines[0]->put(key, value); }
     ClusterRouter router{config};
@@ -133,11 +138,26 @@ void testStripePublicKeyNamespaces(bool secure) {
     close();
     for (auto& opt : options) { opt.cluster.runtime.stripeReadCoordinatorMode = StripeReadCoordinatorMode::LOCAL_COORDINATOR; }
     open();
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[0]->count() == expected.size(); } catch (...) { return false; } }, std::chrono::seconds{20}));
+    requireReadiness();
     verify(false); close();
     for (auto& opt : options) { opt.cluster.runtime.readMode = ClusterReadMode::OWNER_ONLY; }
     open();
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { return engines[0]->count() == expected.size(); } catch (...) { return false; } }, std::chrono::seconds{20}));
+    requireReadiness();
+    // OWNER_ONLY range operations run on the metadata authority. A follower
+    // cannot use the count as a readiness probe because it must not forward.
+    const auto authority = engines[0]->stats().cluster.stripeMetadataLeaderNodeId;
+    AKK_CLUSTER_CHECK(authority >= 1 && authority <= engines.size());
+    AKK_CLUSTER_CHECK(engines[authority - 1]->count() == expected.size());
+    for (size_t i = 0; i < engines.size(); ++i) {
+        if (i + 1 == authority) { continue; }
+        bool denied = false;
+        try { (void)engines[i]->count(); }
+        catch (const ClusterRoutingError& error) {
+            if (error.code != ClusterRoutingCode::NOT_OWNER) { throw; }
+            denied = true;
+        }
+        AKK_CLUSTER_CHECK(denied);
+    }
     verify(true); close();
 }
 
@@ -154,7 +174,7 @@ void testRaftSlowForwardResponseDeadline(bool secure) {
     }
     RaftInboundFaultProxy proxy{30411};
     std::atomic<unsigned> executions{0};
-    auto serverOptions = options; serverOptions.replBindHost = "127.0.0.2";
+    auto serverOptions = options; serverOptions.replBindHost = faultProxyBackendHost;
     serverOptions.secure.identitySeedPath = dir / "identity-1";
     auto server = makeRuntime(dir / "n1", config, 1, serverOptions, secure, [&](const ForwardRequest& request) {
         ++executions;

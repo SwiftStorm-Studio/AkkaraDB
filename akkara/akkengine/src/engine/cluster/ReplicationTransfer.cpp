@@ -367,35 +367,7 @@ namespace akkaradb::engine::cluster::detail {
             {
                 std::lock_guard lock{budget_->mutex_};
                 if (budget_->claimedPaths_.contains(key)) { throw std::runtime_error("replication: duplicate active transfer"); }
-                struct Candidate { std::filesystem::path path; std::filesystem::file_time_type modified; };
-                std::vector<Candidate> candidates;
-                std::error_code cleanupError;
-                const auto now = std::filesystem::file_time_type::clock::now();
-                for (std::filesystem::recursive_directory_iterator it{resumeDirectory(budget_->options), cleanupError};
-                    !cleanupError && it != std::filesystem::recursive_directory_iterator{}; it.increment(cleanupError)) {
-                    if (!it->is_regular_file(cleanupError) || !isPartial(it->path()) ||
-                        budget_->claimedPaths_.contains(it->path().string())) { cleanupError.clear(); continue; }
-                    const auto modified = it->last_write_time(cleanupError);
-                    if (cleanupError) { cleanupError.clear(); continue; }
-                    if (now - modified > std::chrono::milliseconds{budget_->options.resumeRetentionMs}) {
-                        std::filesystem::remove(it->path(), cleanupError);
-                        if (!cleanupError) { ++budget_->discardedPartials_; }
-                        cleanupError.clear();
-                    } else { candidates.push_back({it->path(), modified}); }
-                }
-                std::ranges::sort(candidates, {}, &Candidate::modified);
-                while (candidates.size() >= budget_->options.maxResumeTransfers &&
-                    !(candidates.size() == 1 && candidates.front().path == path_)) {
-                    auto oldest = candidates.begin();
-                    if (oldest->path == path_ && candidates.size() > 1) { ++oldest; }
-                    std::filesystem::remove(oldest->path, cleanupError);
-                    if (!cleanupError) { ++budget_->discardedPartials_; }
-                    cleanupError.clear();
-                    candidates.erase(oldest);
-                }
-                if (!std::filesystem::exists(path_, cleanupError) && partialCount(*budget_) >= budget_->options.maxResumeTransfers) {
-                    throw std::runtime_error("replication: retained transfer count limit exceeded");
-                }
+                prunePartialsLocked();
                 written_ = fileSize(path_);
                 if (written_ > size_) {
                     std::error_code ec;
@@ -452,6 +424,8 @@ namespace akkaradb::engine::cluster::detail {
             }
 #ifdef _WIN32
             if (!::FlushFileBuffers(file_)) { throw std::runtime_error("replication: spool sync failed"); }
+#elif defined(__APPLE__)
+            if (::fsync(file_) != 0) { throw std::runtime_error("replication: spool sync failed"); }
 #else
             if (::fdatasync(file_) != 0) { throw std::runtime_error("replication: spool sync failed"); }
 #endif
@@ -477,6 +451,45 @@ namespace akkaradb::engine::cluster::detail {
         }
         void commit() noexcept override { removeOnClose_ = true; }
     private:
+        struct PartialCandidate { std::filesystem::path path; std::filesystem::file_time_type modified; };
+
+        std::vector<PartialCandidate> collectRetainedPartialsLocked() {
+            std::vector<PartialCandidate> candidates;
+            std::error_code cleanupError;
+            const auto now = std::filesystem::file_time_type::clock::now();
+            for (std::filesystem::recursive_directory_iterator it{resumeDirectory(budget_->options), cleanupError};
+                !cleanupError && it != std::filesystem::recursive_directory_iterator{}; it.increment(cleanupError)) {
+                if (!it->is_regular_file(cleanupError) || !isPartial(it->path()) ||
+                    budget_->claimedPaths_.contains(it->path().string())) { cleanupError.clear(); continue; }
+                const auto modified = it->last_write_time(cleanupError);
+                if (cleanupError) { cleanupError.clear(); continue; }
+                if (now - modified > std::chrono::milliseconds{budget_->options.resumeRetentionMs}) {
+                    std::filesystem::remove(it->path(), cleanupError);
+                    if (!cleanupError) { ++budget_->discardedPartials_; }
+                    cleanupError.clear();
+                } else { candidates.push_back({it->path(), modified}); }
+            }
+            return candidates;
+        }
+
+        void prunePartialsLocked() {
+            auto candidates = collectRetainedPartialsLocked();
+            std::ranges::sort(candidates, {}, &PartialCandidate::modified);
+            std::error_code cleanupError;
+            while (candidates.size() >= budget_->options.maxResumeTransfers &&
+                !(candidates.size() == 1 && candidates.front().path == path_)) {
+                auto oldest = candidates.begin();
+                if (oldest->path == path_ && candidates.size() > 1) { ++oldest; }
+                std::filesystem::remove(oldest->path, cleanupError);
+                if (!cleanupError) { ++budget_->discardedPartials_; }
+                cleanupError.clear();
+                candidates.erase(oldest);
+            }
+            if (!std::filesystem::exists(path_, cleanupError) && partialCount(*budget_) >= budget_->options.maxResumeTransfers) {
+                throw std::runtime_error("replication: retained transfer count limit exceeded");
+            }
+        }
+
         void open() {
 #ifdef _WIN32
             file_ = ::CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
@@ -702,69 +715,90 @@ namespace akkaradb::engine::cluster::detail {
     MessagePtr receiveMessage(const std::shared_ptr<TransferBudget>& budget, const ReceiveFrame& receive) {
         return receiveMessage(budget, {}, receive, {});
     }
-    MessagePtr receiveMessage(const std::shared_ptr<TransferBudget>& budget, const std::shared_ptr<TransferSession>& session,
-        const ReceiveFrame& receive, const SendFrame& sendControl, const ReceiveInterleavedAck& receiveAck) {
-        auto receiveNext = [&](DecodedFrame& out, bool assembling = false) {
-            for (;;) {
-                if (!receive(out)) { return false; }
-                TransferId readyId{}; uint64_t readyOffset = 0;
-                if (decodeReady(out, readyId, readyOffset)) {
-                    if (!session) { return false; }
-                    if (!session->notifyReady(readyId, readyOffset)) { return false; }
-                    out = {};
-                    continue;
-                }
-                if (assembling && out.type == ReplMsgType::ACK && receiveAck) {
-                    if (!receiveAck(out)) { return false; }
-                    out = {};
-                    continue;
+    static bool receiveMessageFrame(DecodedFrame& out, const std::shared_ptr<TransferSession>& session,
+        const ReceiveFrame& receive, const ReceiveInterleavedAck& receiveAck = {}) {
+        for (;;) {
+            if (!receive(out)) { return false; }
+            TransferId readyId{}; uint64_t readyOffset = 0;
+            if (decodeReady(out, readyId, readyOffset)) {
+                if (!session) { return false; }
+                if (!session->notifyReady(readyId, readyOffset)) { return false; }
+                out = {};
+                continue;
+            }
+            if (out.type == ReplMsgType::ACK && receiveAck) {
+                if (!receiveAck(out)) { return false; }
+                out = {};
+                continue;
+            }
+            return true;
+        }
+    }
+
+    static bool receiveTransferPayload(SpoolBase& spool, uint64_t size, uint64_t offset,
+        const std::shared_ptr<TransferSession>& session, const ReceiveFrame& receive, const ReceiveInterleavedAck& receiveAck) {
+        for (;;) {
+            DecodedFrame frame;
+            if (!receiveMessageFrame(frame, session, receive, receiveAck)) { return false; }
+            if (frame.type == ReplMsgType::TRANSFER_END) {
+                if (frame.flags != 0 || frame.payload.size() != 8 || readLe(frame.payload, 0, 8) != size || offset != size) {
+                    spool.discard(); return false;
                 }
                 return true;
             }
-        };
+            if (frame.type != ReplMsgType::TRANSFER_CHUNK || frame.flags != 0 || frame.payload.size() <= 8 ||
+                readLe(frame.payload, 0, 8) != offset || frame.payload.size() - 8 > size - offset) {
+                spool.discard(); return false;
+            }
+            spool.append(std::span<const uint8_t>{frame.payload}.subspan(8));
+            offset += frame.payload.size() - 8;
+        }
+    }
+
+    struct TransferHeader {
+        ReplMsgType type;
+        uint64_t size;
+        uint32_t crc;
+        TransferId id;
+    };
+
+    static std::optional<TransferHeader> decodeTransferHeader(const DecodedFrame& frame) {
+        if (frame.flags != 0 || frame.payload.size() != TRANSFER_BEGIN_SIZE || frame.payload[1] != 0) { return std::nullopt; }
+        const auto type = static_cast<ReplMsgType>(frame.payload[0]);
+        const auto size = readLe(frame.payload, 2, 8);
+        if (!transferable(type) || size == 0 || size > logicalPayloadLimit(type)) { return std::nullopt; }
+        TransferHeader header{type, size, static_cast<uint32_t>(readLe(frame.payload, 10, 4)), {}};
+        std::copy_n(frame.payload.begin() + 14, header.id.size(), header.id.begin());
+        return header;
+    }
+
+    MessagePtr receiveMessage(const std::shared_ptr<TransferBudget>& budget, const std::shared_ptr<TransferSession>& session,
+        const ReceiveFrame& receive, const SendFrame& sendControl, const ReceiveInterleavedAck& receiveAck) {
         auto first = std::make_shared<DecodedFrame>();
-        if (!receiveNext(*first)) { return {}; }
+        if (!receiveMessageFrame(*first, session, receive)) { return {}; }
         auto result = std::make_shared<TransferMessage>();
         if (first->type != ReplMsgType::TRANSFER_BEGIN) {
             if (first->type == ReplMsgType::TRANSFER_CHUNK || first->type == ReplMsgType::TRANSFER_END) { return {}; }
             result->type = first->type; result->flags = first->flags; result->payload = first->payload; result->storage = std::move(first);
             return result;
         }
-        if (first->flags != 0 || first->payload.size() != TRANSFER_BEGIN_SIZE) { return {}; }
-        result->type = static_cast<ReplMsgType>(first->payload[0]); result->flags = first->payload[1];
-        const auto size = readLe(first->payload, 2, 8);
-        const auto expectedCrc = static_cast<uint32_t>(readLe(first->payload, 10, 4));
-        TransferId id{};
-        std::copy_n(first->payload.begin() + 14, id.size(), id.begin());
-        if (!transferable(result->type) || size == 0 || size > logicalPayloadLimit(result->type) || result->flags != 0) { return {}; }
+        const auto header = decodeTransferHeader(*first);
+        if (!header) { return {}; }
+        const auto& [type, size, expectedCrc, id] = *header;
+        result->type = type;
         first.reset();
         auto active = budget->reserve(TransferBudget::Resource::ACTIVE, 1);
         std::shared_ptr<SpoolBase> spool;
         if (budget->options.resumeEnabled && session && sendControl) { spool = std::make_shared<PersistentSpool>(size, id, session->scope(), budget); }
         else { spool = std::make_shared<EphemeralSpool>(size, budget); }
-        uint64_t offset = spool->written();
+        const uint64_t offset = spool->written();
         if (session && sendControl) {
             auto readyMemory = budget->reserve(TransferBudget::Resource::MEMORY, TRANSFER_READY_SIZE);
             std::vector<uint8_t> ready;
             ready.insert(ready.end(), id.begin(), id.end()); appendLe(ready, offset, 8);
             if (!sendEncoded(ReplMsgType::TRANSFER_READY, ready, budget, sendControl)) { return {}; }
         }
-        for (;;) {
-            DecodedFrame frame;
-            if (!receiveNext(frame, true)) { return {}; }
-            if (frame.type == ReplMsgType::TRANSFER_END) {
-                if (frame.flags != 0 || frame.payload.size() != 8 || readLe(frame.payload, 0, 8) != size || offset != size) {
-                    spool->discard(); return {};
-                }
-                break;
-            }
-            if (frame.type != ReplMsgType::TRANSFER_CHUNK || frame.flags != 0 || frame.payload.size() <= 8 ||
-                readLe(frame.payload, 0, 8) != offset || frame.payload.size() - 8 > size - offset) {
-                spool->discard(); return {};
-            }
-            spool->append(std::span<const uint8_t>{frame.payload}.subspan(8));
-            offset += frame.payload.size() - 8;
-        }
+        if (!receiveTransferPayload(*spool, size, offset, session, receive, receiveAck)) { return {}; }
         result->payload = spool->finish();
         if (checksum(result->payload) != expectedCrc) { spool->discard(); return {}; }
         TransferMessage identity;

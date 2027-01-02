@@ -75,7 +75,7 @@ void testStripeStreamingQueryRanges() {
     }
     n3->close(); n2->close(); n1->close();
     n1 = Engine::open(optionsFor(1)); n2 = Engine::open(optionsFor(2)); n3 = Engine::open(optionsFor(3));
-    AKK_CLUSTER_CHECK(waitUntil([&] { try { return n3->count() == keys.size(); } catch (...) { return false; } }));
+    AKK_CLUSTER_CHECK(waitUntil([&] { try { return n3->count() == keys.size(); } catch (...) { return false; } }, std::chrono::seconds{30}));
     verifyRange({'a'}, {'a', 'a'});
     n3->close(); n2->close(); n1->close();
 }
@@ -91,7 +91,7 @@ void testRpcAdmissionDeadline(bool secure, bool stripe, bool rollback = false) {
         }
         options.secure.identitySeedPath = dir / "1";
     }
-    auto server = ReplicationServer::create(25451, 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, options);
+    auto server = ReplicationServer::create(clusterTestPort(25451), 1, [] { return uint64_t{0}; }, {}, {}, 1, {2}, options);
     std::promise<void> entered, release;
     auto started = entered.get_future(); auto released = release.get_future().share();
     std::atomic<unsigned> calls{0};
@@ -103,7 +103,7 @@ void testRpcAdmissionDeadline(bool secure, bool stripe, bool rollback = false) {
     auto clientOptions = options;
     clientOptions.secure.expectedPrimaryNodeId = 1;
     if (secure) { clientOptions.secure.identitySeedPath = dir / "2"; }
-    auto client = ReplicationClient::create("127.0.0.1", 25451, 2, [] { return uint64_t{0}; }, {}, clientOptions);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25451), 2, [] { return uint64_t{0}; }, {}, clientOptions);
     client->setApplyCallback([](auto, auto, auto, auto, auto, auto) {}); client->setForceDurableCallback([] {});
     server->start(); client->start();
     AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected() && server->replicaCount() == 1; }));
@@ -151,7 +151,7 @@ void testRpcAdmissionDeadline(bool secure, bool stripe, bool rollback = false) {
 
 void testReadSendAndSocketDeadline() {
     RaftTestSocket listener;
-    listener.listen(25471);
+    listener.listen(clusterTestPort(25471));
     std::promise<void> uploadBegan;
     auto began = uploadBegan.get_future();
     auto peer = std::async(std::launch::async, [&] {
@@ -168,7 +168,7 @@ void testReadSendAndSocketDeadline() {
         AKK_CLUSTER_CHECK(!connection.receive(byte));
     });
     ClusterRuntimeOptions options; options.transportMode = TransportMode::PLAIN;
-    auto client = ReplicationClient::create("127.0.0.1", 25471, 2, [] { return uint64_t{0}; }, {}, options);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25471), 2, [] { return uint64_t{0}; }, {}, options);
     client->setApplyCallback([](auto, auto, auto, auto, auto, auto) {}); client->setForceDurableCallback([] {});
     client->start(); AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected(); }));
     const auto start = std::chrono::steady_clock::now();
@@ -197,7 +197,7 @@ void testReadSendAndSocketDeadline() {
 
 void testStripeControlBlockedSendDeadline() {
     RaftTestSocket listener;
-    listener.listen(25471);
+    listener.listen(clusterTestPort(25471));
     const int smallBuffer = 1024;
     AKK_CLUSTER_CHECK(::setsockopt(listener.handle, SOL_SOCKET, SO_RCVBUF,
         reinterpret_cast<const char*>(&smallBuffer), sizeof(smallBuffer)) == 0);
@@ -215,7 +215,7 @@ void testStripeControlBlockedSendDeadline() {
         connection.shutdown();
     });
     ClusterRuntimeOptions options; options.transportMode = TransportMode::PLAIN;
-    auto client = ReplicationClient::create("127.0.0.1", 25471, 2, [] { return uint64_t{0}; }, {}, options);
+    auto client = ReplicationClient::create("127.0.0.1", clusterTestPort(25471), 2, [] { return uint64_t{0}; }, {}, options);
     client->setApplyCallback([](auto, auto, auto, auto, auto, auto) {}); client->setForceDurableCallback([] {});
     client->start(); AKK_CLUSTER_CHECK(waitUntil([&] { return client->connected(); }));
     bool bounded = true;

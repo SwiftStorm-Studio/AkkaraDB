@@ -43,10 +43,10 @@ namespace akkaradb::engine {
 
     enum class TransactionIsolation : uint8_t { SERIALIZABLE, SNAPSHOT_ISOLATION };
     struct TransactionOptions { TransactionIsolation isolation = TransactionIsolation::SERIALIZABLE; };
-    class TransactionSnapshotUnavailable : public std::runtime_error { public: using std::runtime_error::runtime_error; };
-    class TransactionConflict : public std::runtime_error { public: using std::runtime_error::runtime_error; };
+    class AKDB_API TransactionSnapshotUnavailable : public std::runtime_error { public: using std::runtime_error::runtime_error; };
+    class AKDB_API TransactionConflict : public std::runtime_error { public: using std::runtime_error::runtime_error; };
     // A storage error after the commit decision may require recovery to determine the outcome.
-    class TransactionOutcomeUnknown : public std::runtime_error {
+    class AKDB_API TransactionOutcomeUnknown : public std::runtime_error {
         std::optional<cluster::ClusterTransactionId> id_;
     public:
         using std::runtime_error::runtime_error;

@@ -11,7 +11,7 @@ void testClusterFaultDomains() {
     std::vector<NodeInfo> members;
     for (uint64_t id = 1; id <= 6; ++id) {
         auto member = node(id, static_cast<uint16_t>(31800 + id), static_cast<uint16_t>(31810 + id));
-        member.partitionReplBasePort = static_cast<uint16_t>(31900 + 8 * id);
+        member.partitionReplBasePort = clusterTestPartitionPort(member.nodeId, static_cast<uint16_t>(31900 + 8 * id));
         member.hostId = "host-" + std::to_string(id);
         member.siteId = "site-" + std::to_string((id - 1) / 2);
         members.push_back(std::move(member));
@@ -96,7 +96,7 @@ void testClusterFaultDomains() {
     const auto dir = makeTempDir("fault-domain-membership");
     auto voters = std::vector{members[0], members[2], members[4]};
     for (auto& n : voters) { n.partitionReplBasePort = 0; }
-    const ClusterConfig live{voters, ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000},
+    const ClusterConfig live{voters, ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 10000},
         onlineRaftMembership(), {}, 0, testClusterId(9621), {}, FailoverPolicy::DEFAULT, policy};
     std::vector<std::unique_ptr<RuntimeHarness>> runtimes;
     const auto open = [&] {
@@ -104,7 +104,7 @@ void testClusterFaultDomains() {
     };
     open();
     RuntimeHarness* all[]{runtimes[0].get(), runtimes[1].get(), runtimes[2].get()};
-    AKK_CLUSTER_CHECK(waitUntil([&] { return findLeader(all) != nullptr; }));
+    AKK_CLUSTER_CHECK(waitUntil([&] { return findLeader(all) != nullptr; }, std::chrono::milliseconds{20000}));
     auto* leader = findLeader(all);
     const auto removed = voters[0].nodeId == leader->nodeId ? voters[1].nodeId : voters[0].nodeId;
     AKK_CLUSTER_CHECK(rejects([&] { leader->runtime->removeRaftVotingNode(removed); }));

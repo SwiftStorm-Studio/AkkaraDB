@@ -104,8 +104,12 @@ FixedQuerySource captureQuerySource(std::span<const uint8_t> start, std::span<co
             memtable::MemTable::KeyRange range{{start.begin(), start.end()}, {end.begin(), end.end()}};
             std::optional<memtable::MemTable::RangeIterator> mt;
             if (sstManager) { mt.emplace(memtable->sealAndPinIterator(range, seq)); }
-            else { mt = memtable->sealAndPinMemoryIterator(range, seq, false,
-                opts.cluster.runtime.queryMaxPinnedBytes, opts.cluster.runtime.queryMaxPinnedSnapshots); }
+            else {
+                // Reject actual pin exhaustion, but wait for the admission mutex so
+                // transient snapshot maintenance is not reported as full capacity.
+                mt = memtable->sealAndPinMemoryIterator(range, seq, false,
+                    opts.cluster.runtime.queryMaxPinnedBytes, opts.cluster.runtime.queryMaxPinnedSnapshots, true, true);
+            }
             if (mt) {
                 sst::SSTManager::Iterator st;
                 if (sstManager) { st = sstManager->scanIter(start, end, seq, true); }

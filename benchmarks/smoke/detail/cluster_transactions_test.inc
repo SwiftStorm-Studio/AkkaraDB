@@ -17,7 +17,7 @@ struct ClusterTransactionFixture {
         std::function<void(size_t, akkaradb::engine::AkkEngineOptions&)> configure = {}, uint16_t replicationFactor = 1)
         : dir{std::move(directory)} {
         auto members = std::vector{node(1, 31401, 31411), node(2, 31402, 31412), node(3, 31403, 31413)};
-        for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = static_cast<uint16_t>(31500 + 16 * i); }
+        for (size_t i = 0; i < members.size(); ++i) { members[i].partitionReplBasePort = clusterTestPartitionPort(members[i].nodeId, static_cast<uint16_t>(31500 + 16 * i)); }
         if (!partitioned) { for (auto& member : members) { member.partitionReplBasePort = 0; } }
         config = ClusterConfig{members, partitioned ? ReplicationMode::PARTITIONED : ReplicationMode::MIRROR, {},
             ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}, {}, {}, 0,
@@ -63,6 +63,25 @@ struct ClusterTransactionFixture {
         if (!opened) { throw std::runtime_error("Cluster transaction begin failed: " + lastFailure); } return std::move(*result);
     }
 };
+
+void resolveClusterTestCommit(akkaradb::engine::AkkEngine& observer, const akkaradb::engine::TransactionOutcomeUnknown& error) {
+    if (!error.transactionId()) { throw std::runtime_error("Cluster test commit has no transaction ID"); }
+    ClusterTransactionResult outcome;
+    const bool finished = waitUntil([&] {
+        try { outcome = observer.transactionOutcome(*error.transactionId()); return outcome.finished; }
+        catch (const std::runtime_error&) { return false; }
+    }, std::chrono::seconds{120});
+    AKK_CLUSTER_CHECK(finished && outcome.status == ClusterTransactionStatus::COMMITTED);
+}
+
+void commitClusterTestTransaction(akkaradb::engine::AkkEngine& observer, akkaradb::engine::AkkEngine::Transaction& tx) {
+    const auto id = tx.clusterId();
+    try { tx.commit(); }
+    catch (const akkaradb::engine::TransactionOutcomeUnknown& error) {
+        AKK_CLUSTER_CHECK(id && error.transactionId() == id);
+        resolveClusterTestCommit(observer, error);
+    }
+}
 
 std::pair<std::string, std::string> clusterTransactionKeys(const ClusterConfig& config, const std::string& prefix) {
     if (config.mode() != ReplicationMode::PARTITIONED) { return {prefix + "left", prefix + "right"}; }
@@ -297,9 +316,12 @@ int runClusterTransactionCrashWriter(const char* point, const std::filesystem::p
     setStorageCrashPoint(point);
     tx.commit(); return 99;
 }
-void testClusterTransactionRecovery(const std::filesystem::path& executable) {
+void testClusterTransactionRecovery(const std::filesystem::path& executable, std::string_view selected = {}) {
+    bool found = selected.empty();
     for (const char* point : {"cluster_transaction.after_prepare_chunk", "cluster_transaction.after_prepare_metadata", "cluster_transaction.after_prepare_checkpoint",
         "cluster_transaction.before_decision", "cluster_transaction.after_decision", "cluster_transaction.after_apply_record"}) {
+        if (!selected.empty() && selected != point) { continue; }
+        found = true;
         std::fprintf(stderr, "[transactions] crash recovery %s\n", point);
         const auto dir = makeTempDir(point);
         runStorageCrashChild(executable, "--cluster-transaction-crash-writer", point, dir);
@@ -322,6 +344,7 @@ void testClusterTransactionRecovery(const std::filesystem::path& executable) {
         if (committed) { AKK_CLUSTER_CHECK(textOf(*tx.get(bytesOf(left))) == "committed" && textOf(*tx.get(bytesOf(right))) == "committed"); }
         tx.commit();
     }
+    if (!found) { throw std::invalid_argument("Unknown cluster transaction crash point"); }
 }
 
 void testClusterTransactionSnapshots() {
