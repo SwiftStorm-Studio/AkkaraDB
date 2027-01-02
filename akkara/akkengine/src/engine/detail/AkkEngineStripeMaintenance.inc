@@ -12,7 +12,10 @@
 bool stripePlacementProtected() const {
     if (!clusterRuntime) { return false; }
     const auto state = clusterRuntime->placementState(false);
-    return state.pendingGeneration != 0 || stripeProtectionGeneration.load(std::memory_order_acquire) > state.lastIssuedGeneration;
+    // A local placement callback can lag the committed authority state briefly.
+    // Background maintenance must not validate or publish against that stale view.
+    return state.pendingGeneration != 0 || state.generation != activePlacementGeneration.load(std::memory_order_acquire) ||
+        stripeProtectionGeneration.load(std::memory_order_acquire) > state.lastIssuedGeneration;
 }
 
 bool stripeGenerationRetainedLocal(std::span<const uint8_t> publicKey, uint64_t generation) {
@@ -169,12 +172,16 @@ void rebuildStripeShardsBatch() {
     }
 
     for (auto& candidate : candidates) {
+        if (stripePlacementProtected()) { return; }
+        const auto placementGeneration = activePlacementGeneration.load(std::memory_order_acquire);
         auto keyLock = stripeKeys.lock(candidate.key);
         checkStripeHealthy();
         const auto latestBytes = getValueInternal(stripeMetaKey(candidate.key), false);
         auto latest = latestBytes ? decodeStripeMetadata(*latestBytes) : std::nullopt;
         if (latest) { *latest = effectiveStripeMetadata(candidate.key, *latest); }
         if (!latest || latest->version != candidate.metadata.version || latest->authorityNodeId != candidate.metadata.authorityNodeId) { continue; }
+        candidate.metadata = std::move(*latest);
+        if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
         auto shards = readStripeShards(candidate.key, candidate.metadata);
         bool missing = false;
         std::vector<uint8_t> observed(candidate.metadata.nodeIds.size(), 0);
@@ -248,16 +255,29 @@ void rebuildStripeShardsBatch() {
         }
 
         if (observed == candidate.metadata.shardPresent && candidate.metadata.nodeIds == originalNodes) { continue; }
+        if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
         checkStripeHealthy();
         const auto currentBytes = getValueInternal(stripeMetaKey(candidate.key), false);
-        const auto current = currentBytes ? decodeStripeMetadata(*currentBytes) : std::nullopt;
-        if (!current || current->version != candidate.metadata.version || current->authorityNodeId != candidate.metadata.authorityNodeId) {
+        auto current = currentBytes ? decodeStripeMetadata(*currentBytes) : std::nullopt;
+        if (current) { *current = effectiveStripeMetadata(candidate.key, *current); }
+        if (!current || current->version != candidate.metadata.version || current->authorityNodeId != candidate.metadata.authorityNodeId ||
+            current->nodeIds != candidate.metadata.nodeIds || current->shardPresent != candidate.metadata.shardPresent) {
             continue;
         }
-        cluster::detail::validateStripeFaultDomains(currentPlacement(), candidate.metadata.nodeIds);
+        if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
+        try { cluster::detail::validateStripeFaultDomains(currentPlacement(), current->nodeIds); }
+        catch (const std::invalid_argument&) {
+            if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
+            throw;
+        }
+        candidate.metadata = std::move(*current);
         candidate.metadata.shardPresent = std::move(observed);
         const auto encoded = encodeStripeMetadata(candidate.metadata);
-        (void)clusterRuntime->repairStripeMetadata(candidate.key, candidate.metadata.version, encoded);
+        try { (void)clusterRuntime->repairStripeMetadata(candidate.key, candidate.metadata.version, encoded); }
+        catch (const std::invalid_argument&) {
+            if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
+            throw;
+        }
     }
 }
 

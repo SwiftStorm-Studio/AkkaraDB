@@ -170,6 +170,7 @@ void testStripePlacementOptions(bool secure) {
     const auto started = std::chrono::steady_clock::now();
     using PlacementClock = std::chrono::steady_clock;
     std::atomic<PlacementClock::duration::rep> migrationFinishedTicks{0};
+    std::string reconfigurationError;
     auto migration = std::async(std::launch::async, [&] {
         const auto finishMigration = [&](bool interrupted) {
             migrationFinishedTicks.store(PlacementClock::now().time_since_epoch().count(), std::memory_order_release);
@@ -179,6 +180,7 @@ void testStripePlacementOptions(bool secure) {
             try { engines[caller]->reconfigureCluster(configFor(members)); return finishMigration(false); }
             catch (const ClusterRoutingError& error) {
                 if (!error.outcomeUnknown()) { throw; }
+                reconfigurationError = error.what();
                 auto observed = stateAtAuthority();
                 if (observed.generation == 1 && observed.pendingGeneration == 0 && observed.lastIssuedGeneration == 1) {
                     // A linearizable read confirms the ambiguous request never began. Reissuing now is safe.
@@ -219,6 +221,7 @@ void testStripePlacementOptions(bool secure) {
     if (!sawCopy || !interrupted || elapsed >= 5s) {
         std::fprintf(stderr, "[placement options] copy=%d interrupted=%d elapsed=%lldms\n", sawCopy, interrupted,
             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+        if (!reconfigurationError.empty()) { std::fprintf(stderr, "[placement options] forwarded outcome: %s\n", reconfigurationError.c_str()); }
     }
     AKK_CLUSTER_CHECK(sawCopy && interrupted && elapsed < 5s);
     (void)waitForPlacement(1, 0, 2, 10s);

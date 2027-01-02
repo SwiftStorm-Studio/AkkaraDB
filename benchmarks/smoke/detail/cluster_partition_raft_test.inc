@@ -523,23 +523,9 @@ void testStripeOnlinePlacement(bool secure = false) {
         catch (...) { return false; }
     }, 90s));
     engines[2]->close(); engines[2].reset();
-    // The retired node may still appear in peer observations. Wait for an
-    // applied metadata quorum among the remaining nodes before the rollback.
-    AKK_CLUSTER_CHECK(waitUntil([&] {
-        const std::array states{engines[0]->stats(), engines[1]->stats(), engines[3]->stats()};
-        for (const auto& candidate : states) {
-            const auto leader = candidate.cluster.stripeMetadataLeaderNodeId;
-            if (leader == 0 || candidate.cluster.stripeMetadataCommitIndex == 0 ||
-                candidate.cluster.stripeMetadataAppliedIndex < candidate.cluster.stripeMetadataCommitIndex ||
-                std::ranges::none_of(states, [leader](const auto& state) { return state.nodeId == leader; })) { continue; }
-            const auto ready = std::ranges::count_if(states, [leader](const auto& state) {
-                return state.cluster.stripeMetadataLeaderNodeId == leader && state.cluster.stripeMetadataCommitIndex != 0 &&
-                    state.cluster.stripeMetadataAppliedIndex >= state.cluster.stripeMetadataCommitIndex;
-            });
-            if (ready >= 2) { return true; }
-        }
-        return false;
-    }, 30s));
+    // The retired node may still appear in peer observations. Wait for every
+    // remaining node to apply the same metadata cut before reading old history.
+    waitForStripeReady({engines[0].get(), engines[1].get(), engines[3].get()});
     std::fprintf(stderr, "[stripe online] retired history source verified before removal\n");
     const auto after = akk_test::collectHistory(engines[3]->history(key));
     AKK_CLUSTER_CHECK(after.size() == before.size());

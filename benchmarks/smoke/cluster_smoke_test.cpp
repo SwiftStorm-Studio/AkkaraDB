@@ -6153,15 +6153,43 @@ namespace {
             writeNodeIdFile(options.paths.dataDir / "node.id", id);
             return options;
         };
+        const auto putWithRequestResolved = [&](std::span<akkaradb::engine::AkkEngine* const> nodes,
+            const ClusterRequestId& requestId, std::span<const uint8_t> key, std::span<const uint8_t> value) {
+            for (unsigned attempt = 0; attempt < 8; ++attempt) {
+                auto* leader = findEngineLeader(nodes);
+                if (!leader) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                    continue;
+                }
+                try { return leader->putWithRequest(requestId, key, value); }
+                catch (const ClusterRoutingError& error) {
+                    if (error.outcomeUnknown() && error.requestId && *error.requestId == requestId) {
+                        try {
+                            const auto receipt = leader->queryRequest(requestId);
+                            if (receipt.status == ClusterRequestStatus::APPLIED || receipt.status == ClusterRequestStatus::EXPIRED) {
+                                return receipt;
+                            }
+                        } catch (const std::runtime_error&) { }
+                    }
+                    else if (!isRetryableLeaderChange(error)) { throw; }
+                }
+                catch (const std::runtime_error& error) {
+                    if (!isRetryableLeaderChange(error)) { throw; }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            }
+            throw std::runtime_error("cluster smoke: retry-safe request did not settle after same-ID reconciliation");
+        };
         auto n1 = akkaradb::engine::AkkEngine::open(optionsFor(1));
         auto n2 = akkaradb::engine::AkkEngine::open(optionsFor(2));
         akkaradb::engine::AkkEngine* initial[] = {n1.get(), n2.get()};
         ClusterRequestId id;
         ClusterRequestResult first;
-        runOnEngineLeader(initial, [&](auto& leader) {
-            if (id.expiresAtUnixMs == 0) { id = leader.newRequestId(); }
-            first = leader.putWithRequest(id, bytesOf("snapshot-once"), bytesOf("first"));
-        });
+        akkaradb::engine::AkkEngine* initialLeader = nullptr;
+        AKK_CLUSTER_CHECK(waitUntil([&] { initialLeader = findEngineLeader(initial); return initialLeader != nullptr; }));
+        id = initialLeader->newRequestId();
+        first = putWithRequestResolved(initial, id, bytesOf("snapshot-once"), bytesOf("first"));
+        AKK_CLUSTER_CHECK(first.status == ClusterRequestStatus::APPLIED);
         runOnEngineLeader(initial, [&](auto& leader) { leader.put(bytesOf("snapshot-once"), bytesOf("later")); });
         AKK_CLUSTER_CHECK(waitUntil([&] {
             const auto* leader = findEngineLeader(initial);
@@ -6176,7 +6204,7 @@ namespace {
         akkaradb::engine::AkkEngine* all[] = {n1.get(), n2.get(), n3.get()};
         runOnEngineLeader(all, [&](auto& leader) { leader.transferClusterLeadership(3); });
         AKK_CLUSTER_CHECK(waitUntil([&] { return findEngineLeader(all) == n3.get(); }, std::chrono::milliseconds{20000}));
-        const auto retry = n3->putWithRequest(id, bytesOf("snapshot-once"), bytesOf("first"));
+        const auto retry = putWithRequestResolved(all, id, bytesOf("snapshot-once"), bytesOf("first"));
         AKK_CLUSTER_CHECK(retry.sequence == first.sequence && retry.logIndex == first.logIndex);
         AKK_CLUSTER_CHECK(textOf(*engineGet(*n3, "snapshot-once")) == "later");
         AKK_CLUSTER_CHECK(n3->queryRequest(id).status == ClusterRequestStatus::APPLIED);
@@ -6199,16 +6227,19 @@ namespace {
         n1 = akkaradb::engine::AkkEngine::open(optionsFor(1));
         n2 = akkaradb::engine::AkkEngine::open(optionsFor(2));
         akkaradb::engine::AkkEngine* recovered[] = {n1.get(), n2.get(), n3.get()};
-        ClusterRequestResult timedReceipt;
-        runOnEngineLeader(recovered, [&](auto& leader) {
-            timedReceipt = leader.putWithRequest(timedId, bytesOf("timeout-once"), bytesOf("first"));
-        });
-        runOnEngineLeader(recovered, [&](auto& leader) {
-            leader.put(bytesOf("timeout-once"), bytesOf("later"));
-            const auto result = leader.putWithRequest(timedId, bytesOf("timeout-once"), bytesOf("first"));
-            AKK_CLUSTER_CHECK(result.sequence == timedReceipt.sequence && result.logIndex == timedReceipt.logIndex);
-            AKK_CLUSTER_CHECK(textOf(*engineGet(leader, "timeout-once")) == "later");
-        });
+        const auto timedReceipt = putWithRequestResolved(recovered, timedId, bytesOf("timeout-once"), bytesOf("first"));
+        AKK_CLUSTER_CHECK(timedReceipt.status == ClusterRequestStatus::APPLIED);
+        runOnEngineLeader(recovered, [&](auto& leader) { leader.put(bytesOf("timeout-once"), bytesOf("later")); });
+        const auto result = putWithRequestResolved(recovered, timedId, bytesOf("timeout-once"), bytesOf("first"));
+        AKK_CLUSTER_CHECK(result.sequence == timedReceipt.sequence && result.logIndex == timedReceipt.logIndex);
+        AKK_CLUSTER_CHECK(waitUntil([&] {
+            auto* recoveredLeader = findEngineLeader(recovered);
+            if (!recoveredLeader) { return false; }
+            try {
+                const auto current = engineGet(*recoveredLeader, "timeout-once");
+                return current && textOf(*current) == "later";
+            } catch (...) { return false; }
+        }, std::chrono::seconds{10}));
         n3->close(); n2->close(); n1->close();
     }
 
