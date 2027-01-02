@@ -110,10 +110,11 @@ void testRaftRetainedHistorySnapshot(const std::filesystem::path& executable) {
         }, 30s);
         if (!compacted) {
             for (auto* engine : live) {
-                const auto stats = engine->stats().cluster;
+                const auto engineStats = engine->stats();
+                const auto& stats = engineStats.cluster;
                 std::fprintf(stderr,
                     "[retention snapshot] node=%llu role=%u leader=%llu term=%llu commit=%llu applied=%llu included=%llu last=%llu failure=%u\n",
-                    static_cast<unsigned long long>(stats.nodeId), stats.role,
+                    static_cast<unsigned long long>(engineStats.nodeId), stats.role,
                     static_cast<unsigned long long>(stats.leaderNodeId), static_cast<unsigned long long>(stats.raftTerm),
                     static_cast<unsigned long long>(stats.commitIndex), static_cast<unsigned long long>(stats.appliedIndex),
                     static_cast<unsigned long long>(stats.snapshotIndex), static_cast<unsigned long long>(stats.lastLogIndex),
