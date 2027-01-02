@@ -72,6 +72,10 @@ std::vector<uint8_t> snapshotBoundaryInstall(const ClusterConfig& config, uint64
 void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
     using namespace akkaradb::engine;
     const auto dir = makeTempDir("raft-snapshot-boundary-" + std::to_string(boundary) + "-" + std::to_string(interrupted));
+    const bool diagnose = boundary == 2 && interrupted;
+    const auto phase = [&](const char* name) {
+        if (diagnose) { std::fprintf(stderr, "[snapshot-boundary] phase=%s\n", name); }
+    };
     const ClusterConfig config{{node(1, 34101, 34111), node(2, 34102, 34112), node(3, 34103, 34113)},
         ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 5000}};
     ClusterRuntimeOptions options;
@@ -85,20 +89,24 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
             if (armed->exchange(false)) { throw std::runtime_error("snapshot boundary test: interrupted metadata finalization"); }
         };
     });
+    phase("start initial runtime");
     runtime->runtime->start();
     RaftTestSocket peer; openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(2, 0, 0, 0,
         {snapshotBoundaryMutation(2, 1, 'b', '1'), snapshotBoundaryMutation(2, 2, 'c', '2')})));
     auto response = peer.receiveFrame();
+    phase("initial append response");
     AKK_CLUSTER_CHECK(response.type == ReplMsgType::RAFT_APPEND_ENTRIES_RESPONSE && response.payload.at(8) == 1);
     AKK_CLUSTER_CHECK(runtime->runtime->raftStats().lastLogIndex == 2 && runtime->lastSeq.load() == 0);
     const uint64_t index = boundary == 2 ? 3 : 1, boundaryTerm = boundary == 0 ? 2 : 3;
     armed->store(interrupted);
     AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryInstall(config, index, boundaryTerm)));
     response = peer.receiveFrame();
+    phase("snapshot response");
     AKK_CLUSTER_CHECK(response.type == ReplMsgType::RAFT_INSTALL_SNAPSHOT_RESPONSE && response.payload.at(8) == !interrupted);
     AKK_CLUSTER_CHECK(runtime->hasState(index, "k", "v"));
     if (interrupted) { AKK_CLUSTER_CHECK(runtime->runtime->raftStats().health == ClusterHealthState::FAILED); }
+    phase("close interrupted runtime");
     peer.close(); runtime->runtime->close(); runtime.reset();
 
     runtime = makeRuntime(dir / "n1", config, 1, options, false, {}, [](ClusterEngineCallbacks& callbacks) {
@@ -106,6 +114,7 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
         // injected failure; recovery only needs to finalize its Raft metadata.
         callbacks.recoverSnapshot = [](uint64_t) {};
     });
+    phase("start recovered runtime");
     runtime->runtime->start();
     const uint64_t expectedLast = boundary == 0 ? 2 : index;
     AKK_CLUSTER_CHECK(runtime->runtime->raftStats().lastLogIndex == expectedLast);
@@ -114,19 +123,24 @@ void testRaftSnapshotBoundary(unsigned boundary, bool interrupted) {
     openRaftTestPeer(peer, clusterTestPort(34111), 2, config, '3', options);
     if (boundary == 0) {
         // A matching suffix remains usable, rather than only present on disk.
+        phase("send matching suffix");
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, 2, 2, 2)));
         response = peer.receiveFrame();
+        phase("matching suffix response");
         AKK_CLUSTER_CHECK(response.payload.at(8) == 1);
         // AppendEntries confirms durable log storage; application has its own worker.
         AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->hasState(2, "c", "2"); }));
     } else {
         // The replaced prefix cannot be used to commit an old mutation.
+        phase("send replaced suffix");
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, 2, 2, 2)));
         response = peer.receiveFrame(); AKK_CLUSTER_CHECK(response.payload.at(8) == 0);
         AKK_CLUSTER_CHECK(runtime->hasState(index, "k", "v"));
+        phase("send new suffix");
         AKK_CLUSTER_CHECK(peer.send(snapshotBoundaryAppend(3, index, boundaryTerm, index + 1,
             {snapshotBoundaryMutation(3, index + 1, 'n', '3')})));
         response = peer.receiveFrame();
+        phase("new suffix response");
         AKK_CLUSTER_CHECK(response.payload.at(8) == 1);
         AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->hasState(index + 1, "n", "3"); }));
     }

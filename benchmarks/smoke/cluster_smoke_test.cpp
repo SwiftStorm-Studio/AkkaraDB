@@ -3531,7 +3531,17 @@ namespace {
             const auto peer = std::ranges::find(stats.cluster.peers, uint64_t{2}, &akkaradb::engine::EngineStats::ClusterStats::PeerStats::nodeId);
             return peer != stats.cluster.peers.end() && !peer->connected;
         }));
-        owner->put(bytesOf(key), bytesOf("sequenced-degraded"));
+        try { owner->put(bytesOf(key), bytesOf("sequenced-degraded")); }
+        catch (const ClusterRoutingError& error) {
+            if (!error.outcomeUnknown()) { throw; }
+            const bool applied = waitUntil([&] {
+                try {
+                    const auto value = owner->get(bytesOf(key));
+                    return value && textOf(*value) == "sequenced-degraded";
+                } catch (...) { return false; }
+            }, std::chrono::seconds{10});
+            if (!applied) { throw; }
+        }
 
         shard = akkaradb::engine::AkkEngine::open(makeOptions(2));
         const bool rebuiltByMetadataLeader = waitUntil([&] {
