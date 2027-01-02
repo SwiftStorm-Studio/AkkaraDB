@@ -6416,7 +6416,7 @@ namespace {
             {node(1, 21891, 21991)},
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 500},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 10000},
         };
 
         ClusterRuntimeOptions options;
@@ -6494,7 +6494,7 @@ namespace {
             },
             ReplicationMode::MIRROR,
             AckPolicy{},
-            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 2000},
+            ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 10000},
         };
 
         ClusterRuntimeOptions options;

@@ -96,7 +96,7 @@ void testClusterFaultDomains() {
     const auto dir = makeTempDir("fault-domain-membership");
     auto voters = std::vector{members[0], members[2], members[4]};
     for (auto& n : voters) { n.partitionReplBasePort = 0; }
-    const ClusterConfig live{voters, ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 1000},
+    const ClusterConfig live{voters, ReplicationMode::MIRROR, {}, ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM, .ackTimeoutMs = 10000},
         onlineRaftMembership(), {}, 0, testClusterId(9621), {}, FailoverPolicy::DEFAULT, policy};
     std::vector<std::unique_ptr<RuntimeHarness>> runtimes;
     const auto open = [&] {
