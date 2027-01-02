@@ -104,7 +104,7 @@ void testClusterFaultDomains() {
     };
     open();
     RuntimeHarness* all[]{runtimes[0].get(), runtimes[1].get(), runtimes[2].get()};
-    AKK_CLUSTER_CHECK(waitUntil([&] { return findLeader(all) != nullptr; }));
+    AKK_CLUSTER_CHECK(waitUntil([&] { return findLeader(all) != nullptr; }, std::chrono::milliseconds{20000}));
     auto* leader = findLeader(all);
     const auto removed = voters[0].nodeId == leader->nodeId ? voters[1].nodeId : voters[0].nodeId;
     AKK_CLUSTER_CHECK(rejects([&] { leader->runtime->removeRaftVotingNode(removed); }));

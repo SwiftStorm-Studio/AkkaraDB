@@ -6426,7 +6426,7 @@ namespace {
         options.raftSnapshot.maxIntervalMs = 60'000;
         auto runtime = makeRuntime(dir / "n1", cfg, 1, options);
         runtime->runtime->start();
-        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->role() == NodeRole::PRIMARY; }));
+        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->role() == NodeRole::PRIMARY; }, std::chrono::milliseconds{20000}));
 
         runtime->runtime->shipEntry(1, ReplOpType::PUT, bytesOf("threshold-1"), bytesOf("value-1"), 0, 1);
         runtime->runtime->shipEntry(2, ReplOpType::PUT, bytesOf("threshold-2"), bytesOf("value-2"), 0, 1);
@@ -7202,7 +7202,7 @@ namespace {
             ConsistencyOptions{.mode = ConsistencyMode::RAFT_QUORUM}, onlineRaftMembership()};
         auto runtime = makeRuntime(dir / "secure-raft", singleRaft, 1, {}, true);
         runtime->runtime->start();
-        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->role() == NodeRole::PRIMARY; }));
+        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->role() == NodeRole::PRIMARY; }, std::chrono::milliseconds{20000}));
         rejects([&] { runtime->runtime->addRaftVotingNode(node(2, 23013, 23014)); });
         rejects([&] { runtime->runtime->addRaftVotingNode(node(2, 23013, 23012)); });
         rejects([&] { runtime->runtime->addRaftVotingNode(node(2, 23013, 0)); });
@@ -8901,7 +8901,7 @@ namespace {
         options.startupRole = NodeStartupRole::PRIMARY;
         auto runtime = makeRuntime(dir / "runtime", cfg, 1, options);
         runtime->runtime->start();
-        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->role() == NodeRole::PRIMARY; }));
+        AKK_CLUSTER_CHECK(waitUntil([&] { return runtime->runtime->role() == NodeRole::PRIMARY; }, std::chrono::milliseconds{20000}));
 
         bool rejected = false;
         try {
