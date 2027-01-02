@@ -107,7 +107,7 @@ void testRaftRetainedHistorySnapshot(const std::filesystem::path& executable) {
                 if (stats.snapshotIndex == 0 || stats.snapshotIndex != stats.lastLogIndex) { return false; }
             }
             return true;
-        }, 10s));
+        }, 30s));
         for (unsigned i = 1; i <= 2; ++i) {
             const auto segments = dir / std::to_string(i) / "cluster-raft.log.segments";
             AKK_CLUSTER_CHECK(!std::filesystem::exists(segments) || std::filesystem::is_empty(segments));

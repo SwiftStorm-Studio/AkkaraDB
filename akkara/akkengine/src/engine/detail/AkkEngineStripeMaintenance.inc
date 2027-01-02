@@ -261,7 +261,7 @@ void rebuildStripeShardsBatch() {
         auto current = currentBytes ? decodeStripeMetadata(*currentBytes) : std::nullopt;
         if (current) { *current = effectiveStripeMetadata(candidate.key, *current); }
         if (!current || current->version != candidate.metadata.version || current->authorityNodeId != candidate.metadata.authorityNodeId ||
-            current->nodeIds != candidate.metadata.nodeIds || current->shardPresent != candidate.metadata.shardPresent) {
+            current->nodeIds != originalNodes || current->shardPresent != candidate.metadata.shardPresent) {
             continue;
         }
         if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
@@ -270,7 +270,6 @@ void rebuildStripeShardsBatch() {
             if (stripePlacementProtected() || activePlacementGeneration.load(std::memory_order_acquire) != placementGeneration) { return; }
             throw;
         }
-        candidate.metadata = std::move(*current);
         candidate.metadata.shardPresent = std::move(observed);
         const auto encoded = encodeStripeMetadata(candidate.metadata);
         try { (void)clusterRuntime->repairStripeMetadata(candidate.key, candidate.metadata.version, encoded); }
